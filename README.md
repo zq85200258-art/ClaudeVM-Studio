@@ -76,15 +76,40 @@ Follow [bridge/README.md](bridge/README.md) to deploy the isolated VMBus MCP bri
 python -B -m unittest discover -s bridge -p "test_*.py" -v
 ```
 
+## Experimental Proposals (`rfcs/`) — Design Only
+
+> [!WARNING]
+> Proposals under [`rfcs/`](rfcs/README.md) are **draft architectural explorations only and are NOT implemented in v1.x**. Current `ClaudeVM Studio` remains strictly air-gapped at the host filesystem boundary (`fDisableCdm=1`, zero shared folders, explicit staged VMBus jobs via [`bridge/gate.py`](bridge/gate.py)).
+
+### [RFC-0001: Direct Host File Editing from Inside the VM](rfcs/0001-host-direct-edit.md)
+
+Explores aggressive designs for letting Claude Code / Claude Desktop inside the isolated Hyper-V guest directly read and edit host project files — without hiding the security and isolation trade-offs:
+
+| Approach | Transport | `gate.py` Airlock | Verdict |
+| :--- | :--- | :--- | :--- |
+| **Current Baseline (v1.x)** | VMBus / PowerShell Direct | Double preflight on staged jobs | **Keep as default** |
+| **Option 3: Scoped Filesystem MCP/RPC Broker** | `AF_HYPERV` (no TCP/IP) | Per-call read/write filtering | **First prototype candidate** (no guest OS mount; host `git worktree` + diff approval; shell forbidden) |
+| **Option 1: NTFS Shadow + Atomic Patch Broker** | `AF_HYPERV` | Inline on sync & apply | Consider only if native guest IDE/test tools are required |
+| **Option 2: Sanitizing Virtual Mount (WinFsp / 9P)** | `AF_HYPERV` | Per-operation policy & metadata strip | Heavy driver/oplock/cache complexity; IDE-in-VM only |
+| **Option 4: Internal-vSwitch SMB3 / SFTP Share** | Internal vSwitch TCP | **Bypassed** | **Reject** (lateral surface + raw host metadata/secret leak) |
+| **Option 5: RDP Drive Redirection (`\\tsclient\`) / Raw VHDX** | RDP channel / block device | **Bypassed** | **Reject** (broad drive exposure, instant pivot, NTFS corruption risk) |
+
+**Key Risks Documented in RFC-0001**:
+- **Indirect Host RCE from File-Edit-Only Access**: Even without a host shell, guest writes to `.git/hooks/*`, `.git/config`, `.vscode/tasks.json`, `package.json`, `Makefile`, `pyproject.toml`/`conftest.py`, or `.ps1`/`.lnk` execute code on the host the next time Git, an IDE, or tests run; symlinks, NTFS junctions, hardlinks, ADS, and TOCTOU races require handle-anchored root containment.
+- **Airlock Bypass & Host Identity Leakage**: Direct shares leak non-ASCII comments/filenames, real host paths/usernames, `.env` secrets, `git log` timezone offsets, NTFS owner SIDs, and `Zone.Identifier` ADS into guest Claude sessions.
+- **Data Loss & Concurrency**: Requires a dedicated throwaway `git worktree` (never the dirty primary checkout), explicit host diff approval, sharing-violation conflict handling, and a non-admin broker (never reusing the privileged `SYSTEM` job daemon).
+
+Read the full specification, threat model, and mandatory prototype guardrails in [rfcs/0001-host-direct-edit.md](rfcs/0001-host-direct-edit.md) or browse [rfcs/README.md](rfcs/README.md).
+
 ## Documentation
 
 - [System Architecture](docs/ARCHITECTURE.md)
-- [Host Direct Edit RFC](docs/RFC_HOST_DIRECT_EDIT.md) (**Draft RFC — Not Implemented**)
 - [Backend Guide](backend/README.md)
 - [iOS 27 Liquid Glass Design System](docs/DESIGN_SYSTEM_IOS27.md)
 - [Backend-Frontend API Contract](docs/API_CONTRACT.md)
 - [Turnkey MCP Bridge Setup Guide](bridge/README.md)
 - [Companion `claude-vm` Agent Skill](skills/claude-vm/SKILL.md)
+- [Experimental Proposals (`rfcs/`) — Draft Only](rfcs/README.md)
 
 ## License
 
