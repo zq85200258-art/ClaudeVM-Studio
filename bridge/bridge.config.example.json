@@ -1,0 +1,46 @@
+{
+  "vm": {
+    "name": "Claude-Sandbox-VM",
+    "id": "",
+    "guest_computer_name": "WORKSTATION-01",
+    "guest_username": "ClaudeUser",
+    "guest_profile_dir": "C:\\Users\\ClaudeUser",
+    "guest_work_root": "C:\\CCWork"
+  },
+  "host": {
+    "bridge_root": "",
+    "locked_dir": "C:\\ProgramData\\ClaudeVM-Bridge",
+    "credential_xml": "C:\\ProgramData\\ClaudeVM-Bridge\\guest-cred.xml",
+    "daemon_task_name": "ClaudeVM-Bridge",
+    "python_exe": ""
+  },
+  "gateway": {
+    "enabled": false,
+    "task_name": "VM-Gateway-Task",
+    "status_file": "C:\\ProgramData\\ClaudeVM-Network\\status.json",
+    "paused_file": "C:\\ProgramData\\ClaudeVM-Network\\paused",
+    "expected_exit_ip": "",
+    "probe_ports": [
+      {
+        "host": "127.0.0.1",
+        "port": 1080
+      },
+      {
+        "host": "172.16.0.1",
+        "port": 8080
+      }
+    ]
+  },
+  "airlock": {
+    "extra_forbidden_terms": [],
+    "extra_forbidden_ips": [],
+    "auto_protect_host_env": true
+  },
+  "policy": {
+    "default_model": "opus",
+    "cooldown_min_sec": 20,
+    "cooldown_max_sec": 35,
+    "budget_1h_max": 12,
+    "budget_5h_max": 30
+  }
+}

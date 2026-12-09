@@ -1,0 +1,959 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Headless Claude Code CLI runner.
+.DESCRIPTION
+    Verifies US network egress when an expected IP is configured. Runs claude.exe
+    inside a Windows Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) with hard
+    timeout enforcement, captures changed/new workspace files, and writes
+    <GuestWorkRoot>\runs\<JobId>\result.json.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$JobId,
+    [ValidateSet('ask', 'code')][string]$Mode = 'ask',
+    [string]$ProjectSlug = 'default',
+    [Parameter(Mandatory = $true)][string]$PromptFile,
+    [ValidateSet('opus', 'sonnet')][string]$Model = 'opus',
+    [string]$ResumeSessionId = '',
+    [int]$MaxTurns = 10,
+    [switch]$AllowBash,
+    [int]$TimeoutSec = 420,
+    [string]$ExpectedExitIP = '',
+    [string]$GuestProfileDir = $env:USERPROFILE,
+    [string]$GuestWorkRoot = 'C:\CCWork'
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+$runDir = Join-Path (Join-Path $GuestWorkRoot 'runs') $JobId
+$outputsDir = Join-Path $runDir 'outputs'
+$workspaceDir = Join-Path (Join-Path $GuestWorkRoot 'workspace') $ProjectSlug
+$resultPath = Join-Path $runDir 'result.json'
+$emptyMcpPath = Join-Path $runDir 'empty-mcp.json'
+$claudeBin = Join-Path $GuestProfileDir '.local\bin'
+$claudeExe = Join-Path $claudeBin 'claude.exe'
+$gitRoot = Join-Path $env:ProgramFiles 'Git'
+$gitBashPath = Join-Path $gitRoot 'bin\bash.exe'
+
+New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+New-Item -ItemType Directory -Force -Path $outputsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $workspaceDir | Out-Null
+
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $parent = Split-Path -Path $Path -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $enc)
+}
+
+function Get-QuotaField {
+    param($Object, [string]$Name)
+    if ($null -ne $Object) {
+        $property = $Object.PSObject.Properties[$Name]
+        if ($null -ne $property) { return ,$property.Value }
+    }
+}
+
+function Convert-QuotaPercent {
+    param($Value, [switch]$FractionAllowed, [string]$Status = '')
+    if ($Value -isnot [ValueType] -and -not ($FractionAllowed -and $Value -is [string])) { return }
+    if ($Value -is [bool]) { return }
+    $number = [double]0
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    if (-not [double]::TryParse([Convert]::ToString($Value, $culture), [Globalization.NumberStyles]::Float, $culture, [ref]$number)) { return }
+    if ([double]::IsNaN($number) -or $number -lt 0 -or $number -gt 100) { return }
+    if ($FractionAllowed) {
+        if ($number -gt 0 -and $number -lt 1) {
+            $number *= 100
+        } elseif ($number -eq 1 -and ($Status -ieq 'rejected' -or $Value -is [double] -or
+                $Value -is [decimal] -or ($Value -is [string] -and $Value -match '\.'))) {
+            $number = 100
+        }
+    }
+    $rounded = [Math]::Round($number, 1)
+    if ($rounded -eq [Math]::Truncate($rounded)) { return [int]$rounded }
+    return $rounded
+}
+
+function Convert-QuotaTime {
+    param($Value)
+    if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [DateTime]) { return [DateTimeOffset]($Value.ToUniversalTime()) }
+    if ($Value -isnot [string] -and ($Value -isnot [ValueType] -or $Value -is [bool])) { return }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $epoch = [double]0
+    if ([double]::TryParse([Convert]::ToString($Value, $culture), [Globalization.NumberStyles]::Float, $culture, [ref]$epoch)) {
+        if ([double]::IsNaN($epoch) -or [double]::IsInfinity($epoch) -or $epoch -le 0) { return }
+        try {
+            $ms = if ($epoch -ge 1e12) { $epoch } else { $epoch * 1000 }
+            return [DateTimeOffset]::FromUnixTimeMilliseconds([long][Math]::Truncate($ms))
+        } catch { return }
+    }
+    $time = [DateTimeOffset]::MinValue
+    if ($Value -is [string] -and $Value -match '^\d{4}-\d{2}-\d{2}T' -and
+        [DateTimeOffset]::TryParse($Value, $culture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$time)) {
+        return $time.ToUniversalTime()
+    }
+}
+
+function Get-QuotaWindow {
+    param($Object)
+    $percent = Convert-QuotaPercent (Get-QuotaField $Object 'used_percentage')
+    if ($null -eq $percent) { $percent = Convert-QuotaPercent (Get-QuotaField $Object 'used_percent') }
+    $reset = Convert-QuotaTime (Get-QuotaField $Object 'resets_at')
+    if ($null -eq $reset) { $reset = Convert-QuotaTime (Get-QuotaField $Object 'resetsAt') }
+    if ($null -ne $percent -or $null -ne $reset) {
+        return @{ used_percent = $percent; resets_at = $reset }
+    }
+}
+
+function Convert-QuotaStatus {
+    param($Value)
+    if ($Value -is [string] -and $Value -in @('allowed', 'allowed_warning', 'rejected')) { return $Value.ToLowerInvariant() }
+}
+
+function Test-SameQuotaWindow {
+    param([string]$Name, $OldReset, $OldSampledAt, $NewReset, [DateTimeOffset]$Now)
+    if ($null -ne $OldReset) {
+        return ($Now -lt $OldReset -and [Math]::Abs(($NewReset - $OldReset).TotalSeconds) -le 180)
+    }
+    $windowDurationSec = if ($Name -eq 'five_hour') { 5 * 3600 } else { 7 * 86400 }
+    return (($NewReset - $OldSampledAt).TotalSeconds -le ($windowDurationSec + 180))
+}
+
+function Set-AtomicFile {
+    param([string]$TempPath, [string]$Path)
+    if (-not [System.IO.File]::Exists($Path)) {
+        [System.IO.File]::Move($TempPath, $Path)
+        return
+    }
+    for ($attempt = 0; $attempt -le 3; $attempt++) {
+        try {
+            [System.IO.File]::Replace($TempPath, $Path, [NullString]::Value)
+            break
+        } catch [System.IO.IOException] {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
+
+function Write-QuotaCache {
+    param([string]$Path, [hashtable]$Windows, [DateTimeOffset]$Now)
+
+    $gate = New-Object System.Threading.Mutex($false, 'Global\ClaudeVMBridgeStreamQuota')
+    $held = $false
+    $tmp = $null
+    try {
+        try { $held = $gate.WaitOne(500) }
+        catch [System.Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { return }
+
+        $path = [System.IO.Path]::GetFullPath($Path)
+        $previous = $null
+        if ([System.IO.File]::Exists($path)) {
+            try { $previous = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop } catch {}
+        }
+        $stamp = $Now.ToString('o')
+        $previousStamp = Convert-QuotaTime (Get-QuotaField $previous 'sampled_at')
+        $cacheStamp = if ($null -ne $previousStamp -and $previousStamp -gt $Now -and $previousStamp -le $Now.AddSeconds(300)) {
+            $previousStamp.ToString('o')
+        } else { $stamp }
+        $cache = [ordered]@{ version = 1; source_kind = 'claude_code_stream'; sampled_at = $cacheStamp }
+        foreach ($name in @('five_hour', 'seven_day', 'seven_day_opus')) {
+            $old = Get-QuotaField $previous $name
+            $oldPercent = Convert-QuotaPercent (Get-QuotaField $old 'used_percent')
+            $oldReset = Convert-QuotaTime (Get-QuotaField $old 'resets_at')
+            $oldStamp = Convert-QuotaTime (Get-QuotaField $old 'sampled_at')
+            $maxAgeHours = if ($name -eq 'five_hour') { 5 } else { 168 }
+            $window = [ordered]@{ used_percent = $null; resets_at = $null; sampled_at = $null; status = $null }
+            if ($null -ne $oldStamp -and $oldStamp -ge $Now.AddHours(-$maxAgeHours) -and $oldStamp -le $Now.AddSeconds(300) -and
+                ($null -eq $oldReset -or $oldReset -ge $Now)) {
+                $window.used_percent = $oldPercent
+                $window.resets_at = if ($null -ne $oldReset) { $oldReset.ToString('o') } else { $null }
+                $window.sampled_at = $oldStamp.ToString('o')
+                $window.status = Convert-QuotaStatus (Get-QuotaField $old 'status')
+            }
+            if ($Windows.ContainsKey($name) -and ($null -eq $window.sampled_at -or $oldStamp -le $Now)) {
+                $update = $Windows[$name]
+                $reset = $update.resets_at
+                if (($null -eq $reset -or $reset -ge $Now) -and
+                    ($null -ne $update.used_percent -or $null -ne $reset)) {
+                    if ($null -eq $update.used_percent -and $null -ne $window.used_percent -and
+                        -not (Test-SameQuotaWindow $name $oldReset $oldStamp $reset $Now)) {
+                        $window.used_percent = $null
+                        $window.status = $null
+                    }
+                    if ($null -ne $update.used_percent) { $window.used_percent = $update.used_percent }
+                    if ($null -ne $update.used_percent -or $null -eq $window.used_percent) {
+                        $window.sampled_at = $stamp
+                    }
+                    if ($null -ne $reset) { $window.resets_at = $reset.ToString('o') }
+                    if ($update.status) { $window.status = $update.status }
+                }
+            }
+            $cache[$name] = $window
+        }
+
+        $null = [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($path))
+        $tmp = '{0}.{1}.tmp' -f $path, [guid]::NewGuid().ToString('N')
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmp, ($cache | ConvertTo-Json -Depth 5), $encoding)
+        Set-AtomicFile -TempPath $tmp -Path $path
+        return $cache
+    } finally {
+        if ($tmp -and [System.IO.File]::Exists($tmp)) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+        if ($held) { $gate.ReleaseMutex() }
+        $gate.Dispose()
+    }
+}
+
+function Add-StreamQuotaWindow {
+    param([hashtable]$Windows, [string]$Name, $Percent, $Reset, $Status, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    if ($null -eq $Percent -and $null -eq $Reset) { return }
+    if (-not $Windows.ContainsKey($Name)) {
+        $Windows[$Name] = @{ used_percent = $null; resets_at = $null; status = $null }
+    }
+    if ($null -ne $Reset -and $Reset -lt $Now) { return }
+    $window = $Windows[$Name]
+    if ($null -ne $Percent) {
+        $window.used_percent = $Percent
+    } elseif ($null -ne $window.used_percent -and -not (Test-SameQuotaWindow $Name $window.resets_at $Now $Reset $Now)) {
+        $window.used_percent = $null
+        $window.status = $null
+    }
+    if ($null -ne $Reset) { $window.resets_at = $Reset }
+    if ($Status) { $window.status = $Status }
+}
+
+function Read-ClaudeOutput {
+    param([string]$Text, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    $lines = $Text -split "\r?\n"
+    $frames = New-Object System.Collections.Generic.List[object]
+    $wholeJson = $false
+    if ($Text.TrimStart().StartsWith('[')) {
+        try {
+            $decoded = ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+            foreach ($frame in $decoded) { if ($null -ne $frame) { $frames.Add($frame) } }
+            $wholeJson = $true
+        } catch {}
+    }
+    if ($frames.Count -eq 0) {
+        foreach ($line in $lines) {
+            $line = $line.Trim()
+            if ($line.StartsWith('{') -and $line.EndsWith('}')) {
+                try {
+                    $frame = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                    if ($null -ne $frame) { $frames.Add($frame) }
+                } catch {}
+            }
+        }
+    }
+    if ($frames.Count -eq 0 -and $Text.TrimStart().StartsWith('{')) {
+        try {
+            $frame = ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+            if ($null -ne $frame) { $frames.Add($frame) }
+            $wholeJson = $true
+        } catch {}
+    }
+
+    $parsed = $null
+    $sessionId = ''
+    $lastText = ''
+    $rateLimitRejected = $false
+    $streamError = $false
+    $windows = @{}
+    $rateTypes = @{ fivehour = 'five_hour'; sevenday = 'seven_day'; sevendayopus = 'seven_day_opus' }
+    foreach ($frame in $frames) {
+        $type = Get-QuotaField $frame 'type'
+        $frameSessionId = Get-QuotaField $frame 'session_id'
+        if ($frameSessionId -is [string] -and -not [string]::IsNullOrWhiteSpace($frameSessionId)) {
+            $sessionId = $frameSessionId
+        }
+        if ($type -eq 'result' -or (-not $type -and $null -ne $frame.PSObject.Properties['result'])) {
+            $parsed = $frame
+        }
+
+        if ((Get-QuotaField $frame 'is_error') -eq $true) { $streamError = $true }
+        $message = Get-QuotaField $frame 'message'
+        if ($type -eq 'assistant') {
+            $content = Get-QuotaField $message 'content'
+            if ($null -eq $content) { $content = Get-QuotaField $frame 'content' }
+            $text = if ($content -is [string]) { $content } else {
+                $blocks = foreach ($block in $content) {
+                    if ((Get-QuotaField $block 'type') -eq 'text') { Get-QuotaField $block 'text' }
+                }
+                $blocks -join "`n"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($text)) { $lastText = $text }
+        }
+
+        $errorDetail = Get-QuotaField $frame 'error'
+        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $message 'error' }
+        if ($null -eq $errorDetail -and ($type -eq 'error' -or (Get-QuotaField $frame 'subtype') -match '(^|_)error($|_)')) {
+            $errorDetail = $message
+        }
+        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $frame 'error_message' }
+        if ($null -ne $errorDetail -and $errorDetail -isnot [string]) {
+            $errorDetail = Get-QuotaField $errorDetail 'message'
+        }
+        if ($errorDetail -is [string] -and -not [string]::IsNullOrWhiteSpace($errorDetail)) {
+            $lastText = $errorDetail
+        }
+        foreach ($detail in (Get-QuotaField $frame 'errors')) {
+            if ($detail -isnot [string]) { $detail = Get-QuotaField $detail 'message' }
+            if ($detail -is [string] -and -not [string]::IsNullOrWhiteSpace($detail)) { $lastText = $detail }
+        }
+        if ($type -eq 'rate_limit_event') {
+            $info = Get-QuotaField $frame 'rate_limit_info'
+            $status = Convert-QuotaStatus (Get-QuotaField $info 'status')
+            if ($null -eq $status) { $status = Convert-QuotaStatus (Get-QuotaField $frame 'status') }
+            if ($status -eq 'rejected') { $rateLimitRejected = $true }
+            $kind = Get-QuotaField $info 'rateLimitType'
+            if ($kind -is [string]) {
+                $name = $rateTypes[($kind -replace '[_-]', '')]
+                if ($name) {
+                    $percent = Convert-QuotaPercent (Get-QuotaField $info 'utilization') -FractionAllowed -Status $status
+                    $reset = Convert-QuotaTime (Get-QuotaField $info 'resetsAt')
+                    if ($null -eq $reset) { $reset = Convert-QuotaTime (Get-QuotaField $info 'resets_at') }
+                    Add-StreamQuotaWindow $windows $name $percent $reset $status $Now
+                }
+            }
+        }
+        $rates = Get-QuotaField $frame 'rate_limits'
+        if ($null -ne $rates) {
+            foreach ($name in @('five_hour', 'seven_day', 'seven_day_opus')) {
+                $source = Get-QuotaField $rates $name
+                $window = Get-QuotaWindow $source
+                if ($null -ne $window) {
+                    Add-StreamQuotaWindow $windows $name $window.used_percent $window.resets_at (Convert-QuotaStatus (Get-QuotaField $source 'status')) $Now
+                }
+            }
+        }
+    }
+    if (-not $lastText -and $null -eq $parsed) {
+        # Keep plain stdout diagnostics without treating telemetry frames as assistant text.
+        if ($frames.Count -eq 0) {
+            $lastText = $Text.Trim()
+        } elseif (-not $wholeJson) {
+            $plainLines = foreach ($line in $lines) {
+                $line = $line.Trim()
+                if ($line -and -not $line.StartsWith('{')) { $line }
+            }
+            $lastText = ($plainLines -join "`n").Trim()
+        }
+        $lastText = $lastText.Substring(0, [Math]::Min(4096, $lastText.Length))
+    }
+    return @{
+        result = $parsed
+        windows = $windows
+        session_id = $sessionId
+        last_text = $lastText
+        stream_error = $streamError
+        rate_limit_rejected = $rateLimitRejected
+    }
+}
+
+function Invoke-NativeSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [switch]$SuppressStderr
+    )
+    $saveEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $rawOut = @()
+    $exitCode = -1
+    try {
+        if ($SuppressStderr) {
+            if ($ArgumentList -and $ArgumentList.Count -gt 0) {
+                $rawOut = @(& $FilePath @ArgumentList 2>$null)
+            } else {
+                $rawOut = @(& $FilePath 2>$null)
+            }
+        } else {
+            if ($ArgumentList -and $ArgumentList.Count -gt 0) {
+                $rawOut = @(& $FilePath @ArgumentList 2>&1)
+            } else {
+                $rawOut = @(& $FilePath 2>&1)
+            }
+        }
+        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    } catch {
+        $rawOut = @($_.Exception.Message)
+        $exitCode = -1
+    } finally {
+        $ErrorActionPreference = $saveEap
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $rawOut) {
+        if ($null -eq $item) { continue }
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            $lines.Add([string]$item.Exception.Message)
+        } else {
+            $lines.Add([string]$item)
+        }
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Lines    = @($lines)
+        Text     = ($lines -join "`n")
+    }
+}
+
+function Write-ResultJson {
+    param(
+        [string]$State,
+        [string]$SessionId = '',
+        [string]$ResponseText = '',
+        [string[]]$ChangedFiles = @(),
+        [string]$ErrorText = '',
+        [object]$RawCliMeta = $null
+    )
+    $stopwatch.Stop()
+    $cfList = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $ChangedFiles) {
+        foreach ($cf in $ChangedFiles) {
+            if (-not [string]::IsNullOrEmpty($cf)) {
+                $cfList.Add([string]$cf)
+            }
+        }
+    }
+    $cfArray = [string[]]$cfList.ToArray()
+    $payload = [ordered]@{
+        job_id        = $JobId
+        state         = $State
+        finished_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        model         = $Model
+        session_id    = $SessionId
+        response_text = $ResponseText
+        changed_files = $cfArray
+        duration_ms   = [int64]$stopwatch.ElapsedMilliseconds
+        error         = $ErrorText
+        raw_cli_meta  = $RawCliMeta
+    }
+    $json = $payload | ConvertTo-Json -Depth 10
+    $tmpPath = '{0}.{1}.tmp' -f $resultPath, [guid]::NewGuid().ToString('N')
+    try {
+        Write-Utf8NoBom -Path $tmpPath -Content $json
+        Set-AtomicFile -TempPath $tmpPath -Path $resultPath
+    } finally {
+        if ([System.IO.File]::Exists($tmpPath)) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return $payload
+}
+
+function Get-WorkspaceSnapshot {
+    param([string]$RootDir)
+    $snap = @{}
+    if (-not (Test-Path -LiteralPath $RootDir)) { return $snap }
+    $rootFull = (Get-Item -LiteralPath $RootDir).FullName.TrimEnd('\')
+    $files = Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force -ErrorAction SilentlyContinue
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($rootFull.Length).TrimStart('\')
+        if ($rel -match '(^|\\)\.git(\\|$)') { continue }
+        $snap[$rel] = @{
+            Ticks  = $f.LastWriteTimeUtc.Ticks
+            Length = $f.Length
+        }
+    }
+    return $snap
+}
+
+function Quote-WinArg {
+    param([string]$Arg)
+    if ($null -eq $Arg) { return '""' }
+    if ($Arg -eq '') { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = $Arg -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Test-AccountRestrictedText {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -imatch '(claude\.ai/restricted|account[\s_-]*(has\s+been\s+)?(suspended|restricted|disabled|banned|terminated)|organization[\s_-]*(has\s+been\s+)?disabled)')
+}
+
+function Test-PolicyBlockText {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -imatch '(usage[\s_-]*policy|acceptable[\s_-]*use[\s_-]*policy|(content|safety)[\s_-]*policy[\s_-]*violation|\bpolicy[\s_-]*violation\b|flagged[\s_-]*(for|as|under)[\s_-]*[''"]?cryptanalysis|category[''":\s]+cryptanalysis|blocked[\s_-]*(by|under)[\s_-]*(cryptanalysis|cyber[\s_-]*safeguard|usage[\s_-]*policy))')
+}
+
+function Test-RateLimitText {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -imatch '(rate[\s_-]*limit|usage[\s_-]*limit|hit your limit|quota exceeded|too many requests|\b429\b|\b529\b|overloaded_error)')
+}
+
+function Test-AuthRequiredText {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -imatch '(not logged in|login required|please run /login|claude /login|invalid api key|authentication_error|unauthorized|oauth.*expired|re-authenticate)')
+}
+
+# Register Win32 Job Object P/Invoke helper once per PowerShell session
+if (-not ('ClaudeVMJobObject.NativeJob' -as [type])) {
+    $csharp = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace ClaudeVMJobObject
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    public static class NativeJob
+    {
+        private const int JobObjectExtendedLimitInformation = 9;
+        private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(
+            IntPtr hJob,
+            int JobObjectInfoClass,
+            IntPtr lpJobObjectInfo,
+            uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static IntPtr CreateKillOnCloseJob()
+        {
+            IntPtr hJob = CreateJobObject(IntPtr.Zero, null);
+            if (hJob == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("CreateJobObject failed: " + Marshal.GetLastWin32Error());
+            }
+
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            int length = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr ptr = Marshal.AllocHGlobal(length);
+            try
+            {
+                Marshal.StructureToPtr(info, ptr, false);
+                if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, ptr, (uint)length))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    CloseHandle(hJob);
+                    throw new InvalidOperationException("SetInformationJobObject failed: " + err);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+            return hJob;
+        }
+
+        public static bool AssignProcess(IntPtr hJob, IntPtr hProcess)
+        {
+            if (hJob == IntPtr.Zero) return false;
+            if (hProcess == IntPtr.Zero) return false;
+            return AssignProcessToJobObject(hJob, hProcess);
+        }
+
+        public static void CloseJob(IntPtr hJob)
+        {
+            if (hJob != IntPtr.Zero)
+            {
+                CloseHandle(hJob);
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $csharp -Language CSharp
+}
+
+# =============================================================================
+# 1. Clean Environment & Optional Fixed Exit IP Verification
+# =============================================================================
+foreach ($varName in @(
+    'HTTP_PROXY', 'http_proxy',
+    'HTTPS_PROXY', 'https_proxy',
+    'ALL_PROXY', 'all_proxy',
+    'NO_PROXY', 'no_proxy',
+    'NODE_TLS_REJECT_UNAUTHORIZED', 'node_tls_reject_unauthorized'
+)) {
+    [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
+    Remove-Item -Path ("Env:$varName") -ErrorAction SilentlyContinue
+}
+
+Remove-Item -LiteralPath Env:CLAUDE_VM_VERIFIED_EXIT_IP -ErrorAction SilentlyContinue
+if ($ExpectedExitIP) {
+    $traceErr = ''
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $traceIp = ''
+        $traceLoc = ''
+        try {
+            $traceRes = Invoke-NativeSafe -FilePath 'curl.exe' -ArgumentList @('-fsS', '--noproxy', '*', '--max-time', '15', 'https://www.cloudflare.com/cdn-cgi/trace')
+            if ($traceRes.ExitCode -eq 0 -and $traceRes.Lines.Count -gt 0) {
+                foreach ($line in $traceRes.Lines) {
+                    if ($line -match '^ip=(.+)$') { $traceIp = $Matches[1].Trim() }
+                    elseif ($line -match '^loc=(.+)$') { $traceLoc = $Matches[1].Trim() }
+                }
+                if ($traceIp -eq $ExpectedExitIP -and $traceLoc -eq 'US') { break }
+            } else {
+                $traceErr = "exit=$($traceRes.ExitCode) out='$($traceRes.Text.Trim())'"
+            }
+        } catch {
+            $traceErr = $_.Exception.Message
+        }
+        if ($attempt -lt 2) { Start-Sleep -Seconds 1 }
+    }
+
+    if ($traceIp -ne $ExpectedExitIP -or $traceLoc -ne 'US') {
+        return (Write-ResultJson -State 'error' -ErrorText "Fail-closed: network egress verification failed (got ip='$traceIp' loc='$traceLoc', expected ip='$ExpectedExitIP' loc='US'; $traceErr)")
+    }
+    $env:CLAUDE_VM_VERIFIED_EXIT_IP = $traceIp
+}
+
+if (-not (Test-Path -LiteralPath $claudeExe)) {
+    return (Write-ResultJson -State 'error' -ErrorText "claude.exe not found at $claudeExe; install Claude Code for the configured guest user")
+}
+
+if (-not (Test-Path -LiteralPath $PromptFile)) {
+    return (Write-ResultJson -State 'error' -ErrorText "PromptFile not found: $PromptFile")
+}
+
+$promptText = [System.IO.File]::ReadAllText($PromptFile, (New-Object System.Text.UTF8Encoding($false)))
+if ([string]::IsNullOrWhiteSpace($promptText)) {
+    return (Write-ResultJson -State 'error' -ErrorText 'PromptFile is empty')
+}
+
+# =============================================================================
+# 2. Clean English & Telemetry-Off Environment + Workspace Snapshot
+# =============================================================================
+$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+$env:DISABLE_AUTOUPDATER = '1'
+$env:DISABLE_TELEMETRY = '1'
+$env:DISABLE_ERROR_REPORTING = '1'
+if (Test-Path -LiteralPath $gitBashPath -PathType Leaf) {
+    $env:CLAUDE_CODE_GIT_BASH_PATH = $gitBashPath
+}
+$env:LANG = 'en_US.UTF-8'
+$env:LC_ALL = 'en_US.UTF-8'
+$env:PYTHONUTF8 = '1'
+$env:GIT_CEILING_DIRECTORIES = $GuestWorkRoot
+$gitCmd = Join-Path $gitRoot 'cmd'
+$env:PATH = "$claudeBin;$gitCmd;$env:PATH"
+
+$preSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
+Write-Utf8NoBom -Path $emptyMcpPath -Content '{"mcpServers":{}}'
+
+# =============================================================================
+# 3. Build claude.exe CLI Arguments (NEVER --dangerously-skip-permissions)
+# =============================================================================
+$argList = New-Object System.Collections.Generic.List[string]
+$argList.Add('-p')
+$argList.Add('--output-format')
+$argList.Add('stream-json')
+$argList.Add('--verbose')
+$argList.Add('--model')
+$argList.Add($Model)
+$argList.Add('--max-turns')
+$argList.Add([string]$MaxTurns)
+$argList.Add('--strict-mcp-config')
+$argList.Add('--mcp-config')
+$argList.Add($emptyMcpPath)
+
+if (-not [string]::IsNullOrWhiteSpace($ResumeSessionId)) {
+    $argList.Add('--resume')
+    $argList.Add($ResumeSessionId.Trim())
+}
+
+if ($Mode -eq 'ask') {
+    $argList.Add('--tools')
+    $argList.Add('Read,Grep,Glob')
+} else {
+    $argList.Add('--tools')
+    if ($AllowBash) {
+        $argList.Add('Read,Edit,Write,Grep,Glob,Bash')
+    } else {
+        $argList.Add('Read,Edit,Write,Grep,Glob')
+    }
+    $argList.Add('--permission-mode')
+    $argList.Add('acceptEdits')
+}
+
+$argString = ($argList | ForEach-Object { Quote-WinArg $_ }) -join ' '
+
+# =============================================================================
+# 4. Run claude.exe Bound to Win32 Job Object + Hard Timeout
+# =============================================================================
+$hJob = [IntPtr]::Zero
+$proc = $null
+$timedOut = $false
+$stdoutText = ''
+$stderrText = ''
+$exitCode = -1
+
+try {
+    $hJob = [ClaudeVMJobObject.NativeJob]::CreateKillOnCloseJob()
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $claudeExe
+    $psi.Arguments = $argString
+    $psi.WorkingDirectory = $workspaceDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    if (-not $proc.Start()) {
+        throw 'Failed to start claude.exe process'
+    }
+
+    # Bind to Job Object (best-effort if already in an outer non-nested job)
+    [void][ClaudeVMJobObject.NativeJob]::AssignProcess($hJob, $proc.Handle)
+
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+    # Feed prompt via UTF-8 stdin and close stream
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $stdinWriter = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
+    $stdinWriter.Write($promptText)
+    $stdinWriter.Flush()
+    $stdinWriter.Close()
+
+    $waitMs = [Math]::Max(5, $TimeoutSec) * 1000
+    if (-not $proc.WaitForExit($waitMs)) {
+        $timedOut = $true
+        if ($proc.Id -ne $PID) {
+            try {
+                $null = Invoke-NativeSafe -FilePath 'taskkill.exe' -ArgumentList @('/PID', [string]$proc.Id, '/T', '/F') -SuppressStderr
+            } catch {}
+            try {
+                if (-not $proc.HasExited) { $proc.Kill() }
+            } catch {}
+        }
+        [ClaudeVMJobObject.NativeJob]::CloseJob($hJob)
+        $hJob = [IntPtr]::Zero
+    } else {
+        $exitCode = $proc.ExitCode
+    }
+
+    try { [void]$stdoutTask.Wait(3000) } catch {}
+    try { [void]$stderrTask.Wait(3000) } catch {}
+    if ($stdoutTask.IsCompleted) { $stdoutText = $stdoutTask.Result }
+    if ($stderrTask.IsCompleted) { $stderrText = $stderrTask.Result }
+} catch {
+    return (Write-ResultJson -State 'error' -ErrorText "Process execution failed: $($_.Exception.Message)")
+} finally {
+    if ($hJob -ne [IntPtr]::Zero) {
+        [ClaudeVMJobObject.NativeJob]::CloseJob($hJob)
+        $hJob = [IntPtr]::Zero
+    }
+    if ($proc) {
+        try { $proc.Dispose() } catch {}
+    }
+}
+
+# =============================================================================
+# 5. Save Native Quota Observations and Collect Workspace Changes
+# =============================================================================
+$trimOut = $stdoutText.Trim()
+$quotaNow = [DateTimeOffset]::UtcNow
+$cliOutput = Read-ClaudeOutput -Text $trimOut -Now $quotaNow
+$rateLimits = @{}
+if ($cliOutput.windows.Count -gt 0) {
+    try {
+        $null = Write-QuotaCache -Path (Join-Path $GuestWorkRoot 'state\cli-rate-limits.json') -Windows $cliOutput.windows -Now $quotaNow
+    } catch {
+        # Quota telemetry must not change the job outcome.
+    }
+    foreach ($name in $cliOutput.windows.Keys) {
+        $window = $cliOutput.windows[$name]
+        if ($null -eq $window.used_percent -and $null -eq $window.resets_at) { continue }
+        $rateLimits[$name] = @{
+            used_percent = $window.used_percent
+            resets_at = if ($null -ne $window.resets_at) { $window.resets_at.ToString('o') } else { $null }
+            status = $window.status
+        }
+    }
+}
+$changedFiles = New-Object System.Collections.Generic.List[string]
+$postSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
+foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
+    $isChanged = $false
+    if (-not $preSnap.ContainsKey($relPath)) {
+        $isChanged = $true
+    } else {
+        $before = $preSnap[$relPath]
+        $after = $postSnap[$relPath]
+        if ($before.Ticks -ne $after.Ticks -or $before.Length -ne $after.Length) {
+            $isChanged = $true
+        }
+    }
+    if ($isChanged) {
+        $srcFile = Join-Path $workspaceDir $relPath
+        $dstFile = Join-Path $outputsDir $relPath
+        $dstParent = Split-Path -Path $dstFile -Parent
+        if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {
+            New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+        }
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        $changedFiles.Add(($relPath -replace '\\', '/'))
+    }
+}
+
+if ($timedOut) {
+    $timeoutMeta = @{ exit_code = $exitCode; stderr = $stderrText }
+    if ($rateLimits.Count -gt 0) { $timeoutMeta['rate_limits'] = $rateLimits }
+    return (Write-ResultJson -State 'timeout' -ChangedFiles @($changedFiles) -ErrorText "claude.exe timed out after ${TimeoutSec}s (process tree terminated)" -RawCliMeta $timeoutMeta)
+}
+
+# =============================================================================
+# 6. Parse Claude Code JSON Output & Classify State
+# =============================================================================
+$parsed = $cliOutput.result
+
+$sessionId = $cliOutput.session_id
+$responseText = $cliOutput.last_text
+$isCliError = $null -eq $parsed -and $cliOutput.stream_error
+$rawMeta = [ordered]@{
+    exit_code = $exitCode
+    exit_ip   = $traceIp
+}
+
+if ($rateLimits.Count -gt 0) { $rawMeta['rate_limits'] = $rateLimits }
+
+if ($parsed) {
+    if ($parsed.PSObject.Properties.Name -contains 'result' -and $null -ne $parsed.result) {
+        $responseText = [string]$parsed.result
+    }
+    if ($parsed.PSObject.Properties.Name -contains 'is_error' -and $parsed.is_error) {
+        $isCliError = $true
+    }
+    foreach ($metaKey in @('type', 'subtype', 'num_turns', 'duration_ms', 'duration_api_ms', 'total_cost_usd', 'usage', 'permission_denials')) {
+        if ($parsed.PSObject.Properties.Name -contains $metaKey) {
+            $rawMeta[$metaKey] = $parsed.$metaKey
+        }
+    }
+}
+
+if ($stderrText) {
+    $rawMeta['stderr'] = $stderrText.Trim()
+}
+
+$structuredErrParts = New-Object System.Collections.Generic.List[string]
+if ($stderrText -and -not [string]::IsNullOrWhiteSpace($stderrText)) {
+    $structuredErrParts.Add($stderrText.Trim())
+}
+if ($parsed) {
+    foreach ($errKey in @('error', 'subtype')) {
+        if ($parsed.PSObject.Properties.Name -contains $errKey -and $parsed.$errKey) {
+            $structuredErrParts.Add([string]$parsed.$errKey)
+        }
+    }
+    if ($parsed.PSObject.Properties.Name -contains 'errors' -and $null -ne $parsed.errors) {
+        foreach ($eItem in @($parsed.errors)) {
+            if ($eItem) { $structuredErrParts.Add([string]$eItem) }
+        }
+    }
+}
+if (($isCliError -or $exitCode -ne 0) -and -not [string]::IsNullOrWhiteSpace($responseText)) {
+    $structuredErrParts.Add($responseText)
+}
+$cliErrorDiag = ($structuredErrParts -join "`n")
+
+$finalState = 'completed'
+$errorMsg = ''
+
+if ($isCliError -or $exitCode -ne 0) {
+    if ($null -eq $parsed -and $exitCode -ne 0 -and $cliOutput.rate_limit_rejected) {
+        $finalState = 'rate_limited'
+        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { 'Claude Code reported a rejected rate limit.' }
+    } elseif (Test-AccountRestrictedText -Text $cliErrorDiag) {
+        $finalState = 'account_restricted'
+        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
+    } elseif (Test-PolicyBlockText -Text $cliErrorDiag) {
+        $finalState = 'policy_blocked'
+        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
+    } elseif (Test-AuthRequiredText -Text $cliErrorDiag) {
+        $finalState = 'auth_required'
+        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
+    } elseif (Test-RateLimitText -Text $cliErrorDiag) {
+        $finalState = 'rate_limited'
+        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
+    } else {
+        $finalState = 'error'
+        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { "claude.exe exited with code $exitCode" }
+    }
+}
+
+return (Write-ResultJson `
+    -State $finalState `
+    -SessionId $sessionId `
+    -ResponseText $responseText `
+    -ChangedFiles ([string[]]$changedFiles.ToArray()) `
+    -ErrorText $errorMsg `
+    -RawCliMeta $rawMeta)

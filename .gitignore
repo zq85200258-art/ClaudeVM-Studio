@@ -12,6 +12,11 @@ config.local.json
 state/
 scratch/
 logs/
+bridge/state/
+bridge/logs/
+bridge/jobs/
+bridge/staging/
+bridge/backups/
 *.log
 *.lnk
 *.bak

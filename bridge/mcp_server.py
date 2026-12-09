@@ -1,0 +1,1368 @@
+"""Antigravity stdio MCP server for claude-vm-bridge (Zero-CN Airlock + VMBus queue).
+
+Pure Python 3.12 stdlib JSON-RPC 2.0 stdio server (protocolVersion 2024-11-05).
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+import datetime as dt
+import json
+import locale
+import os
+from pathlib import Path, PurePosixPath
+import random
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
+if __package__:
+    from . import gate
+    from .config_loader import load_config
+else:
+    if str(DEFAULT_BRIDGE_ROOT) not in sys.path:
+        sys.path.insert(0, str(DEFAULT_BRIDGE_ROOT))
+    import gate
+    from config_loader import load_config
+
+SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+VALID_MODELS = ("opus", "sonnet")
+NON_RETRYABLE_STATES = frozenset({
+    "rate_limited",
+    "auth_required",
+    "policy_blocked",
+    "account_restricted",
+})
+ACCOUNT_RESTRICTED_RE = re.compile(
+    r"(?:claude\.ai/restricted|"
+    r"account[\s_-]*(?:has\s+been\s+)?(?:suspended|restricted|disabled|banned|terminated)|"
+    r"organization[\s_-]*(?:has\s+been\s+)?disabled)",
+    re.IGNORECASE,
+)
+POLICY_BLOCK_RE = re.compile(
+    r"(?:usage[\s_-]*policy|acceptable[\s_-]*use[\s_-]*policy|"
+    r"(?:content|safety)[\s_-]*policy[\s_-]*violation|\bpolicy[\s_-]*violation\b|"
+    r"flagged[\s_-]*(?:for|as|under)[\s_-]*['\"]?cryptanalysis|"
+    r"category['\":\s]+cryptanalysis|"
+    r"blocked[\s_-]*(?:by|under)[\s_-]*(?:cryptanalysis|cyber[\s_-]*safeguard|usage[\s_-]*policy))",
+    re.IGNORECASE,
+)
+SESSION_RESET_TOKENS = frozenset({"new", "none", "fresh", "reset"})
+DAEMON_HEARTBEAT_MAX_AGE_SEC = 90.0
+LOCK_MIN_STALE_AGE_SEC = 2.0
+POLL_GRACE_SEC = 45.0
+RATE_LIMIT_COOLDOWN_SEC = 1800.0
+CALL_WINDOW_1H_SEC = 3600.0
+CALL_WINDOW_5H_SEC = 18000.0
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _utc_iso() -> str:
+    return _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(ts: Any) -> dt.datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    s = ts.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    # Truncate >6 fractional digits (e.g. .NET 7-digit ticks) for Python fromisoformat.
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _blocked_host_prefixes() -> tuple[Path, ...]:
+    raw_prefixes: list[str] = [r"C:\Windows", r"C:\ProgramData"]
+    for env_key in ("SystemRoot", "WINDIR", "ProgramData"):
+        val = os.environ.get(env_key)
+        if val:
+            raw_prefixes.append(val)
+    if os.name != "nt":
+        raw_prefixes.extend(["/etc", "/proc", "/sys", "/root"])
+    result: list[Path] = []
+    seen: set[str] = set()
+    for p_str in raw_prefixes:
+        try:
+            p = Path(p_str).resolve()
+        except OSError:
+            p = Path(p_str)
+        key = os.path.normcase(str(p))
+        if key not in seen:
+            seen.add(key)
+            result.append(p)
+    return tuple(result)
+
+
+def _path_is_under(path: Path, parent: Path) -> bool:
+    p_norm = os.path.normcase(str(path))
+    par_norm = os.path.normcase(str(parent)).rstrip("\\/")
+    if p_norm == par_norm:
+        return True
+    return p_norm.startswith(par_norm + os.sep) or p_norm.startswith(par_norm + "/")
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    payload = json.dumps(data, ensure_ascii=True, indent=2)
+    try:
+        tmp.write_text(payload, encoding="ascii")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _read_json_safe(path: Path) -> Any | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _tcp_listening(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _schema(properties: dict[str, Any], *required: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+INLINE_FILE_SCHEMA = _schema(
+    {
+        "path": {"type": "string", "description": "Relative POSIX file path (ASCII only)."},
+        "content": {"type": "string", "description": "Pure printable ASCII file content."},
+    },
+    "path",
+    "content",
+)
+
+TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
+    "claude_vm_status": (
+        "Check the isolated guest VM bridge health, daemon heartbeat, optional gateway ports, "
+        "queue counts, cooldown, and saved sessions.",
+        _schema({}),
+    ),
+    "claude_ask": (
+        "Ask Claude Code (read-only tools: Read, Grep, Glob) inside the isolated guest VM. "
+        "All prompts, slugs, file paths, and file contents must pass the Zero-CN pure-ASCII airlock.",
+        _schema(
+            {
+                "prompt": {"type": "string", "description": "Pure natural English ASCII prompt."},
+                "project_slug": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "ASCII workspace slug (e.g. 'video-eval').",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Optional host file paths to stage (must be clean ASCII).",
+                },
+                "inline_files": {
+                    "type": "array",
+                    "items": INLINE_FILE_SCHEMA,
+                    "default": [],
+                    "description": "Optional inline ASCII files [{path, content}] to stage.",
+                },
+                "model": {
+                    "type": "string",
+                    "enum": list(VALID_MODELS),
+                    "description": "Claude model. Omit to use the configured default.",
+                },
+                "resume_session_id": {
+                    "type": "string",
+                    "description": (
+                        "Explicit session UUID, 'auto' to reuse last session for project_slug, "
+                        "or 'new' (or 'none'/'fresh'/'reset') to start a fresh session."
+                    ),
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 10,
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 30,
+                    "maximum": 1800,
+                    "default": 420,
+                },
+            },
+            "prompt",
+        ),
+    ),
+    "claude_code": (
+        "Run Claude Code with file editing tools inside the isolated guest VM. "
+        "Changed/new files are returned in jobs/completed/<job_id>/outputs/. "
+        "All prompts, slugs, file paths, and file contents must pass the Zero-CN pure-ASCII airlock.",
+        _schema(
+            {
+                "prompt": {"type": "string", "description": "Pure natural English ASCII coding task."},
+                "project_slug": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "ASCII workspace slug.",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Optional host file paths (relative to target_root if given, else explicit).",
+                },
+                "inline_files": {
+                    "type": "array",
+                    "items": INLINE_FILE_SCHEMA,
+                    "default": [],
+                    "description": "Optional inline ASCII files [{path, content}] to stage.",
+                },
+                "target_root": {
+                    "type": "string",
+                    "description": "Optional host root directory for resolving relative paths in files.",
+                },
+                "allow_bash": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Whether to allow Bash tool inside Guest VM (default false).",
+                },
+                "model": {
+                    "type": "string",
+                    "enum": list(VALID_MODELS),
+                    "description": "Claude model. Omit to use the configured default.",
+                },
+                "resume_session_id": {
+                    "type": "string",
+                    "description": (
+                        "Explicit session UUID, 'auto' to reuse last session for project_slug, "
+                        "or 'new' (or 'none'/'fresh'/'reset') to start a fresh session."
+                    ),
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 15,
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 30,
+                    "maximum": 1800,
+                    "default": 600,
+                },
+            },
+            "prompt",
+        ),
+    ),
+}
+
+
+class ToolExecutionError(Exception):
+    """Structured error returned as MCP isError=true."""
+
+    def __init__(self, payload: dict[str, Any]):
+        self.payload = payload
+        super().__init__(payload.get("message", "Tool execution failed"))
+
+
+class ClaudeVMBridgeServer:
+    def __init__(
+        self,
+        bridge_root: Path | str | None = None,
+        cooldown_range: tuple[float, float] | None = None,
+        poll_interval: float = 1.0,
+        schtasks_enabled: bool = True,
+        tcp_timeout: float = 0.5,
+        heartbeat_max_age_sec: float = DAEMON_HEARTBEAT_MAX_AGE_SEC,
+        poll_grace_sec: float = POLL_GRACE_SEC,
+        lock_min_stale_age_sec: float = LOCK_MIN_STALE_AGE_SEC,
+        rate_limit_cooldown_sec: float = RATE_LIMIT_COOLDOWN_SEC,
+        max_calls_1h: int | None = None,
+        max_calls_5h: int | None = None,
+        *,
+        config_path: Path | str | None = None,
+    ):
+        self.config = load_config(config_path, bridge_root=bridge_root or DEFAULT_BRIDGE_ROOT)
+        self.root = Path(bridge_root or self.config["host"]["bridge_root"])
+        self.task_name = self.config["host"]["daemon_task_name"]
+        self.gateway = self.config["gateway"]
+        if not isinstance(self.gateway["enabled"], bool):
+            raise ValueError("gateway.enabled must be a boolean")
+        policy = self.config["policy"]
+        self.default_model = policy["default_model"]
+        if self.default_model not in VALID_MODELS:
+            raise ValueError(f"policy.default_model must be one of {VALID_MODELS}")
+        self.state_dir = self.root / "state"
+        self.jobs_dir = self.root / "jobs"
+        self.queued_dir = self.jobs_dir / "queued"
+        self.running_dir = self.jobs_dir / "running"
+        self.staged_dir = self.jobs_dir / "staged"
+        self.completed_dir = self.jobs_dir / "completed"
+        self.cooldown_range = cooldown_range if cooldown_range is not None else (
+            policy["cooldown_min_sec"], policy["cooldown_max_sec"]
+        )
+        self.poll_interval = poll_interval
+        self.schtasks_enabled = schtasks_enabled
+        self.tcp_timeout = tcp_timeout
+        self.heartbeat_max_age_sec = heartbeat_max_age_sec
+        self.poll_grace_sec = poll_grace_sec
+        self.lock_min_stale_age_sec = lock_min_stale_age_sec
+        self.rate_limit_cooldown_sec = rate_limit_cooldown_sec
+        self.max_calls_1h = policy["budget_1h_max"] if max_calls_1h is None else max_calls_1h
+        self.max_calls_5h = policy["budget_5h_max"] if max_calls_5h is None else max_calls_5h
+
+    def _ensure_dirs(self) -> None:
+        for d in (
+            self.state_dir,
+            self.queued_dir,
+            self.running_dir,
+            self.staged_dir,
+            self.completed_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def _count_json_files(self, folder: Path) -> int:
+        if not folder.is_dir():
+            return 0
+        return sum(1 for p in folder.glob("*.json") if not p.name.startswith("."))
+
+    def _count_completed(self) -> int:
+        if not self.completed_dir.is_dir():
+            return 0
+        return sum(
+            1
+            for p in self.completed_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and (p / "result.json").is_file()
+        )
+
+    def _evaluate_daemon_status(self, status_json: Any) -> tuple[bool, bool, float | None]:
+        """Return (daemon_healthy, daemon_stale, heartbeat_age_sec)."""
+        if not isinstance(status_json, dict):
+            return False, True, None
+        updated_dt = _parse_iso_utc(status_json.get("updated_at"))
+        if updated_dt is None:
+            return False, True, None
+        age = round(max(0.0, (_utc_now() - updated_dt).total_seconds()), 2)
+        stale = age > self.heartbeat_max_age_sec
+        running = status_json.get("daemon") == "running"
+        healthy = bool(running and not stale)
+        return healthy, stale, age
+
+    def _get_call_budget_counts(self) -> tuple[int, int]:
+        history = _read_json_safe(self.state_dir / "call_history.json")
+        if not isinstance(history, dict):
+            return 0, 0
+        calls = history.get("calls")
+        if not isinstance(calls, list):
+            return 0, 0
+        now = time.time()
+        c_1h = 0
+        c_5h = 0
+        for item in calls:
+            if not isinstance(item, dict):
+                continue
+            ts = item.get("ts")
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                continue
+            age = now - float(ts)
+            if age <= CALL_WINDOW_5H_SEC:
+                c_5h += 1
+                if age <= CALL_WINDOW_1H_SEC:
+                    c_1h += 1
+        return c_1h, c_5h
+
+    def claude_vm_status(self) -> dict[str, Any]:
+        status_json = _read_json_safe(self.state_dir / "status.json")
+        daemon_healthy, daemon_stale, heartbeat_age_sec = self._evaluate_daemon_status(status_json)
+        last_call = _read_json_safe(self.state_dir / "last_call.json")
+        sessions = _read_json_safe(self.state_dir / "sessions.json")
+        circuit_breaker = _read_json_safe(self.state_dir / "circuit_breaker.json")
+        lock_path = self.state_dir / "client.lock"
+        lock_info = _read_json_safe(lock_path) if lock_path.is_file() else None
+        lock_active = (
+            bool(lock_info and _is_strict_int(lock_info.get("pid")) and _pid_alive(lock_info["pid"]))
+            if lock_path.is_file()
+            else False
+        )
+        calls_1h, calls_5h = self._get_call_budget_counts()
+
+        seconds_since_last: float | None = None
+        if isinstance(last_call, dict) and isinstance(last_call.get("last_completed_at"), (int, float)):
+            seconds_since_last = round(max(0.0, time.time() - float(last_call["last_completed_at"])), 2)
+
+        gateway_enabled = self.gateway["enabled"]
+        gateway_ports = {}
+        if gateway_enabled:
+            for probe in self.gateway["probe_ports"]:
+                host, port = probe["host"], probe["port"]
+                endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+                gateway_ports[endpoint] = _tcp_listening(host, port, timeout=self.tcp_timeout)
+
+        return {
+            "bridge_root": str(self.root),
+            "checked_at": _utc_iso(),
+            "gateway_enabled": gateway_enabled,
+            "gateway_ports": gateway_ports,
+            "tcp_ports": gateway_ports,
+            "daemon_healthy": daemon_healthy,
+            "daemon_stale": daemon_stale,
+            "heartbeat_age_sec": heartbeat_age_sec,
+            "daemon_status": status_json,
+            "queues": {
+                "queued": self._count_json_files(self.queued_dir),
+                "running": self._count_json_files(self.running_dir),
+                "completed": self._count_completed(),
+            },
+            "cooldown": {
+                "min_sec": self.cooldown_range[0],
+                "max_sec": self.cooldown_range[1],
+                "seconds_since_last_call": seconds_since_last,
+                "last_call": last_call,
+            },
+            "call_budget": {
+                "calls_1h": calls_1h,
+                "limit_1h": self.max_calls_1h,
+                "calls_5h": calls_5h,
+                "limit_5h": self.max_calls_5h,
+            },
+            "circuit_breaker": circuit_breaker if isinstance(circuit_breaker, dict) else {"tripped": False},
+            "client_lock_active": lock_active,
+            "sessions": sessions if isinstance(sessions, dict) else {},
+        }
+
+    def _validate_host_path(self, candidate: Path, original_entry: str, *, is_dir: bool = False) -> Path:
+        """Validate a host path against reparse points, blocked OS/user locations, and sensitive names."""
+        if gate.has_reparse_in_hierarchy(candidate):
+            raise ToolExecutionError(
+                {"error": "symlink_blocked", "message": f"Symlink/reparse point forbidden in path hierarchy: {original_entry}"}
+            )
+
+        try:
+            resolved = candidate.resolve()
+        except OSError as exc:
+            raise ToolExecutionError({"error": "file_read_error", "message": f"Cannot resolve {original_entry}: {exc}"})
+
+        # 1. Block sensitive OS system locations (C:\Windows, C:\ProgramData, etc.)
+        for prefix in _blocked_host_prefixes():
+            if _path_is_under(resolved, prefix):
+                raise ToolExecutionError(
+                    {
+                        "error": "blocked_host_path",
+                        "message": f"Access to blocked system location is forbidden: {original_entry}",
+                    }
+                )
+
+        # 2. Block user home dotfiles / dotdirs (.secrets, .ssh, .aws, .gnupg, .kube, .claude, .gemini, etc.)
+        try:
+            home_resolved = Path.home().resolve()
+            rel_home = resolved.relative_to(home_resolved)
+            if rel_home.parts and rel_home.parts[0].startswith("."):
+                raise ToolExecutionError(
+                    {
+                        "error": "blocked_host_path",
+                        "message": f"Access to user dotfile/dotdir is forbidden: {original_entry}",
+                    }
+                )
+        except ValueError:
+            pass
+        except OSError:
+            pass
+
+        # 3. Scan full host path components (before any parent-path stripping) for blocked dir names
+        for path_to_check in (candidate, resolved):
+            # Skip drive/root anchor (index 0 when anchored)
+            parts = path_to_check.parts[1:] if path_to_check.anchor else path_to_check.parts
+            dir_parts = parts if is_dir else parts[:-1]
+            for part in dir_parts:
+                if part.rstrip(" .").lower() in gate.BLOCKED_DIR_NAMES:
+                    raise ToolExecutionError(
+                        {
+                            "error": "blocked_host_path",
+                            "message": f"Host path contains blocked directory {part!r}: {original_entry}",
+                        }
+                    )
+
+        # 4. Validate basename / suffixes for files
+        if not is_dir:
+            for name in (candidate.name, resolved.name):
+                if name.endswith(" ") or name.endswith("."):
+                    raise ToolExecutionError(
+                        {
+                            "error": "blocked_host_path",
+                            "message": f"Host filename ending in space or dot is forbidden: {original_entry}",
+                        }
+                    )
+                lower = name.lower()
+                if (
+                    lower == ".env"
+                    or lower.startswith(".env.")
+                    or lower in gate.BLOCKED_BASENAMES
+                    or lower in gate.BLOCKED_DIR_NAMES
+                ):
+                    raise ToolExecutionError(
+                        {
+                            "error": "blocked_host_path",
+                            "message": f"Access to sensitive host file {name!r} is forbidden: {original_entry}",
+                        }
+                    )
+                for suffix in PurePosixPath(lower).suffixes:
+                    if suffix in gate.BLOCKED_EXTENSIONS:
+                        raise ToolExecutionError(
+                            {
+                                "error": "blocked_host_path",
+                                "message": f"Host file has blocked extension {suffix!r}: {original_entry}",
+                            }
+                        )
+
+        return resolved
+
+    def _collect_files(
+        self,
+        files: list[str] | None,
+        inline_files: list[dict[str, Any]] | None,
+        target_root: str | None = None,
+    ) -> dict[str, bytes]:
+        collected: dict[str, bytes] = {}
+        file_list = files or []
+        inline_list = inline_files or []
+
+        if not isinstance(file_list, list) or not all(isinstance(x, str) for x in file_list):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "files must be a list of strings"})
+        if not isinstance(inline_list, list):
+            raise ToolExecutionError(
+                {"error": "invalid_argument", "message": "inline_files must be a list of {path, content} objects"}
+            )
+
+        root_path: Path | None = None
+        root_resolved: Path | None = None
+        if target_root is not None:
+            if not isinstance(target_root, str) or not target_root.strip():
+                raise ToolExecutionError({"error": "invalid_argument", "message": "target_root must be a non-empty string"})
+            root_path = Path(target_root)
+            if not root_path.is_dir():
+                raise ToolExecutionError(
+                    {"error": "invalid_target_root", "message": f"target_root does not exist or is not a directory: {target_root}"}
+                )
+            root_resolved = self._validate_host_path(root_path, target_root, is_dir=True)
+
+        for entry in file_list:
+            if root_path is not None and root_resolved is not None:
+                p = Path(entry)
+                candidate = p if p.is_absolute() else (root_path / p)
+                if not candidate.is_file():
+                    raise ToolExecutionError({"error": "file_not_found", "message": f"Host file not found: {entry}"})
+                resolved = self._validate_host_path(candidate, entry, is_dir=False)
+                try:
+                    rel = resolved.relative_to(root_resolved)
+                except ValueError:
+                    raise ToolExecutionError(
+                        {"error": "path_escape", "message": f"File escapes target_root: {entry}"}
+                    )
+                rel_key = rel.as_posix()
+            else:
+                candidate = Path(entry)
+                if not candidate.is_file():
+                    raise ToolExecutionError({"error": "file_not_found", "message": f"Host file not found: {entry}"})
+                resolved = self._validate_host_path(candidate, entry, is_dir=False)
+                rel_key = resolved.name
+
+            if rel_key in collected:
+                raise ToolExecutionError(
+                    {
+                        "error": "duplicate_file_path",
+                        "message": f"Duplicate staged relative path {rel_key!r}; pass target_root or inline_files with distinct paths",
+                    }
+                )
+
+            try:
+                size = resolved.stat().st_size
+            except OSError as exc:
+                raise ToolExecutionError({"error": "file_read_error", "message": f"Cannot stat {entry}: {exc}"})
+            if size > gate.MAX_PAYLOAD_BYTES:
+                raise ToolExecutionError(
+                    {
+                        "error": "airlock_rejected",
+                        "message": f"File {rel_key!r} ({size} bytes) exceeds 4 MiB payload limit",
+                        "violations": [f"file({rel_key}): {size} bytes exceeds 4 MiB limit"],
+                    }
+                )
+            try:
+                collected[rel_key] = resolved.read_bytes()
+            except OSError as exc:
+                raise ToolExecutionError({"error": "file_read_error", "message": f"Cannot read {entry}: {exc}"})
+
+        for item in inline_list:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("content"), str):
+                raise ToolExecutionError(
+                    {"error": "invalid_argument", "message": "Each inline_files item must be {path: str, content: str}"}
+                )
+            rel_key = item["path"]
+            if rel_key in collected:
+                raise ToolExecutionError(
+                    {"error": "duplicate_file_path", "message": f"Duplicate staged relative path {rel_key!r}"}
+                )
+            collected[rel_key] = item["content"].encode("utf-8", errors="surrogatepass")
+
+        return collected
+
+    def _check_active_vm_jobs(self) -> None:
+        queued_cnt = self._count_json_files(self.queued_dir)
+        running_cnt = self._count_json_files(self.running_dir)
+        if queued_cnt > 0 or running_cnt > 0:
+            raise ToolExecutionError(
+                {
+                    "error": "vm_job_in_progress",
+                    "message": (
+                        f"Cannot start new job while VM queue is non-empty "
+                        f"(queued={queued_cnt}, running={running_cnt}). Wait for active job to finish."
+                    ),
+                    "queued": queued_cnt,
+                    "running": running_cnt,
+                }
+            )
+
+    def _acquire_lock(self, job_id: str) -> Path:
+        self._ensure_dirs()
+        self._check_active_vm_jobs()
+        lock_path = self.state_dir / "client.lock"
+        lock_payload = json.dumps(
+            {"pid": os.getpid(), "job_id": job_id, "acquired_at": _utc_iso()},
+            ensure_ascii=True,
+        ).encode("ascii")
+
+        for attempt in range(2):
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, lock_payload)
+                finally:
+                    os.close(fd)
+                # Re-check active VM jobs after acquiring lock to prevent race.
+                try:
+                    self._check_active_vm_jobs()
+                except ToolExecutionError:
+                    self._release_lock(lock_path, job_id)
+                    raise
+                return lock_path
+            except FileExistsError:
+                try:
+                    lock_age = max(0.0, time.time() - lock_path.stat().st_mtime)
+                except OSError:
+                    lock_age = 0.0
+
+                existing = _read_json_safe(lock_path)
+                if existing is None:
+                    # Guard against 0-byte TOCTOU race while another process is writing the lock file.
+                    if attempt == 0 and lock_age >= self.lock_min_stale_age_sec:
+                        try:
+                            lock_path.unlink()
+                            continue
+                        except OSError:
+                            pass
+                    raise ToolExecutionError(
+                        {
+                            "error": "single_flight_locked",
+                            "message": "Another claude-vm job is currently initializing state/client.lock. Wait for it to finish.",
+                            "lock_info": None,
+                        }
+                    )
+
+                existing_pid = existing.get("pid") if isinstance(existing, dict) else None
+                pid_live = _is_strict_int(existing_pid) and _pid_alive(existing_pid)
+                if attempt == 0 and not pid_live:
+                    if isinstance(existing, dict) or lock_age >= self.lock_min_stale_age_sec:
+                        try:
+                            lock_path.unlink()
+                            continue
+                        except OSError:
+                            pass
+                raise ToolExecutionError(
+                    {
+                        "error": "single_flight_locked",
+                        "message": "Another claude-vm job is currently in flight (state/client.lock active). Wait for it to finish.",
+                        "lock_info": existing,
+                    }
+                )
+        raise ToolExecutionError({"error": "single_flight_locked", "message": "Unable to acquire state/client.lock"})
+
+    def _release_lock(self, lock_path: Path | None, job_id: str | None = None) -> None:
+        if lock_path is None or not lock_path.exists():
+            return
+        if job_id is not None:
+            lock_info = _read_json_safe(lock_path)
+            if not isinstance(lock_info, dict) or lock_info.get("job_id") != job_id:
+                return
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+    def _check_circuit_breaker(self) -> None:
+        cb_path = self.state_dir / "circuit_breaker.json"
+        cb = _read_json_safe(cb_path)
+        if not isinstance(cb, dict) or not cb.get("tripped"):
+            return
+
+        reason = str(cb.get("reason") or "unknown")
+        if reason == "auth_required":
+            status_json = _read_json_safe(self.state_dir / "status.json")
+            daemon_healthy, _, _ = self._evaluate_daemon_status(status_json)
+            if (
+                daemon_healthy
+                and isinstance(status_json, dict)
+                and status_json.get("guest_claude_logged_in") is True
+            ):
+                _atomic_write_json(
+                    cb_path,
+                    {
+                        "tripped": False,
+                        "cleared_at": _utc_iso(),
+                        "cleared_reason": "status_confirmed_logged_in",
+                    },
+                )
+                return
+            raise ToolExecutionError(
+                {
+                    "error": "circuit_breaker_open",
+                    "reason": "auth_required",
+                    "retryable": False,
+                    "message": (
+                        "Circuit breaker is open due to auth_required. Log into Claude Code inside the isolated guest VM "
+                        "and wait for status.json to confirm guest_claude_logged_in=true with a healthy daemon."
+                    ),
+                }
+            )
+
+        if reason == "rate_limited":
+            blocked_until = cb.get("blocked_until")
+            now = time.time()
+            if isinstance(blocked_until, (int, float)) and not isinstance(blocked_until, bool) and now < float(blocked_until):
+                remaining = round(float(blocked_until) - now, 1)
+                raise ToolExecutionError(
+                    {
+                        "error": "circuit_breaker_open",
+                        "reason": "rate_limited",
+                        "retryable": False,
+                        "remaining_sec": remaining,
+                        "message": (
+                            f"Circuit breaker is open due to rate_limited. "
+                            f"Wait {remaining}s before calling again."
+                        ),
+                    }
+                )
+            _atomic_write_json(
+                cb_path,
+                {
+                    "tripped": False,
+                    "cleared_at": _utc_iso(),
+                    "cleared_reason": "cooldown_expired",
+                },
+            )
+            return
+
+        raise ToolExecutionError(
+            {
+                "error": "circuit_breaker_open",
+                "reason": reason,
+                "retryable": False,
+                "message": f"Circuit breaker is open (reason={reason}). Clear state/circuit_breaker.json to resume.",
+            }
+        )
+
+    def _trip_circuit_breaker(self, reason: str, job_id: str) -> None:
+        now = time.time()
+        blocked_until = (now + self.rate_limit_cooldown_sec) if reason == "rate_limited" else None
+        _atomic_write_json(
+            self.state_dir / "circuit_breaker.json",
+            {
+                "tripped": True,
+                "reason": reason,
+                "job_id": job_id,
+                "tripped_at": _utc_iso(),
+                "tripped_ts": now,
+                "blocked_until": blocked_until,
+            },
+        )
+
+    def _check_call_budget(self) -> None:
+        calls_1h, calls_5h = self._get_call_budget_counts()
+        if calls_1h >= self.max_calls_1h:
+            raise ToolExecutionError(
+                {
+                    "error": "call_budget_exceeded",
+                    "window": "1h",
+                    "count": calls_1h,
+                    "limit": self.max_calls_1h,
+                    "retryable": False,
+                    "message": (
+                        f"Rolling 60-minute call budget reached ({calls_1h}/{self.max_calls_1h}). "
+                        "Wait before sending another Claude Pro request."
+                    ),
+                }
+            )
+        if calls_5h >= self.max_calls_5h:
+            raise ToolExecutionError(
+                {
+                    "error": "call_budget_exceeded",
+                    "window": "5h",
+                    "count": calls_5h,
+                    "limit": self.max_calls_5h,
+                    "retryable": False,
+                    "message": (
+                        f"Rolling 5-hour call budget reached ({calls_5h}/{self.max_calls_5h}). "
+                        "Wait for the Pro quota window to roll over."
+                    ),
+                }
+            )
+
+    def _record_call_history(self, job_id: str, mode: str) -> None:
+        now = time.time()
+        history = _read_json_safe(self.state_dir / "call_history.json")
+        existing_calls = history.get("calls") if isinstance(history, dict) else []
+        if not isinstance(existing_calls, list):
+            existing_calls = []
+        pruned: list[dict[str, Any]] = []
+        for item in existing_calls:
+            if not isinstance(item, dict):
+                continue
+            ts = item.get("ts")
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and (now - float(ts)) <= CALL_WINDOW_5H_SEC:
+                pruned.append(item)
+        pruned.append({"ts": now, "job_id": job_id, "mode": mode})
+        _atomic_write_json(
+            self.state_dir / "call_history.json",
+            {"calls": pruned, "updated_at": _utc_iso()},
+        )
+
+    def _enforce_cooldown(self) -> None:
+        min_cd, max_cd = self.cooldown_range
+        if max_cd <= 0:
+            return
+        last_call = _read_json_safe(self.state_dir / "last_call.json")
+        if not isinstance(last_call, dict):
+            return
+        last_ts = last_call.get("last_completed_at")
+        if not isinstance(last_ts, (int, float)):
+            return
+        target = random.uniform(min_cd, max_cd)
+        elapsed = time.time() - float(last_ts)
+        if elapsed < target:
+            time.sleep(target - elapsed)
+
+    def _resolve_session_id(self, project_slug: str, resume_session_id: str | None) -> str | None:
+        if resume_session_id is None:
+            return None
+        if not isinstance(resume_session_id, str):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "resume_session_id must be a string"})
+        cleaned = resume_session_id.strip()
+        if not cleaned or cleaned.lower() in SESSION_RESET_TOKENS:
+            return None
+        if cleaned.lower() == "auto":
+            sessions = _read_json_safe(self.state_dir / "sessions.json")
+            if isinstance(sessions, dict):
+                entry = sessions.get(project_slug)
+                candidate_id: str | None = None
+                if isinstance(entry, dict) and isinstance(entry.get("session_id"), str):
+                    candidate_id = entry["session_id"].strip()
+                elif isinstance(entry, str):
+                    candidate_id = entry.strip()
+                if candidate_id and gate.UUID_RE.fullmatch(candidate_id):
+                    return candidate_id
+            return None
+        if not gate.UUID_RE.fullmatch(cleaned):
+            raise ToolExecutionError(
+                {
+                    "error": "invalid_argument",
+                    "message": "resume_session_id must be 'auto', 'new'/'none'/'fresh'/'reset', or a valid UUID",
+                }
+            )
+        return cleaned
+
+    def _save_session_id(self, project_slug: str, session_id: str) -> None:
+        if not gate.UUID_RE.fullmatch(session_id):
+            return
+        sessions = _read_json_safe(self.state_dir / "sessions.json")
+        if not isinstance(sessions, dict):
+            sessions = {}
+        sessions[project_slug] = {"session_id": session_id, "updated_at": _utc_iso()}
+        _atomic_write_json(self.state_dir / "sessions.json", sessions)
+
+    def _record_last_call(self, job_id: str) -> None:
+        _atomic_write_json(
+            self.state_dir / "last_call.json",
+            {
+                "last_completed_at": time.time(),
+                "last_job_id": job_id,
+                "updated_at": _utc_iso(),
+            },
+        )
+
+    def _kick_daemon(self) -> tuple[bool, str]:
+        """Try to trigger the configured bridge daemon scheduled task.
+
+        Returns (task_ok_or_daemon_healthy, detail_message).
+        """
+        if not self.schtasks_enabled:
+            return True, "schtasks disabled"
+
+        creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        try:
+            proc = subprocess.run(
+                ["schtasks.exe", "/Run", "/TN", self.task_name],
+                capture_output=True,
+                timeout=10,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0:
+                return True, "scheduled task started"
+            enc = locale.getpreferredencoding(False) or "utf-8"
+            stdout_text = (proc.stdout or b"").decode(enc, errors="replace")
+            stderr_text = (proc.stderr or b"").decode(enc, errors="replace")
+            combined = (stdout_text + " " + stderr_text).strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            combined = str(exc)
+
+        # If schtasks returned non-zero (e.g. task already running, or not installed yet),
+        # require daemon == "running" AND fresh heartbeat (<= heartbeat_max_age_sec).
+        status_json = _read_json_safe(self.state_dir / "status.json")
+        daemon_healthy, daemon_stale, heartbeat_age = self._evaluate_daemon_status(status_json)
+        if daemon_healthy:
+            return True, f"daemon healthy (heartbeat_age_sec={heartbeat_age}; {combined})"
+
+        return False, f"daemon unhealthy/stale (stale={daemon_stale}, heartbeat_age_sec={heartbeat_age}; {combined})"
+
+    def _run_job(
+        self,
+        *,
+        mode: str,
+        prompt: str,
+        project_slug: str = "default",
+        files: list[str] | None = None,
+        inline_files: list[dict[str, Any]] | None = None,
+        target_root: str | None = None,
+        allow_bash: bool = False,
+        model: str | None = None,
+        resume_session_id: str | None = None,
+        max_turns: int = 10,
+        timeout_sec: int = 420,
+    ) -> dict[str, Any]:
+        if model is None:
+            model = self.default_model
+        if model not in VALID_MODELS:
+            raise ToolExecutionError(
+                {"error": "invalid_argument", "message": f"model must be one of {VALID_MODELS}, got {model!r}"}
+            )
+        if not _is_strict_int(max_turns) or max_turns < 1 or max_turns > 50:
+            raise ToolExecutionError({"error": "invalid_argument", "message": "max_turns must be an integer between 1 and 50"})
+        if not _is_strict_int(timeout_sec) or timeout_sec < 30 or timeout_sec > 1800:
+            raise ToolExecutionError(
+                {"error": "invalid_argument", "message": "timeout_sec must be an integer between 30 and 1800"}
+            )
+        if not isinstance(allow_bash, bool):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "allow_bash must be a boolean"})
+
+        # 1. Collect files & run deterministic Zero-CN + Anthropic Usage Policy Airlock BEFORE touching queue or lock.
+        collected = self._collect_files(files=files, inline_files=inline_files, target_root=target_root)
+        violations = gate.scan_payload(prompt=prompt, project_slug=project_slug, files=collected, config=self.config)
+        if violations:
+            policy_categories = gate.extract_policy_categories(violations)
+            if policy_categories:
+                raise ToolExecutionError(
+                    {
+                        "error": "policy_rejected",
+                        "retryable": False,
+                        "policy_categories": policy_categories,
+                        "message": (
+                            "Payload blocked by Anthropic Usage Policy pre-flight guard (updated 2026-12-08). "
+                            "Do NOT disguise, reword, or encode prohibited tasks to bypass this check; "
+                            "abort the delegation and inform the user."
+                        ),
+                        "violation_count": len(violations),
+                        "violations": violations,
+                    }
+                )
+            raise ToolExecutionError(
+                {
+                    "error": "airlock_rejected",
+                    "message": (
+                        "Payload blocked by Zero-CN Airlock. Rewrite all prompts, slugs, file paths, "
+                        "and file contents into pure natural English ASCII (never use __ENT_ or [REDACTED] placeholders)."
+                    ),
+                    "violation_count": len(violations),
+                    "violations": violations,
+                }
+            )
+
+        # 2. Check circuit breaker & rolling call budgets BEFORE touching lock/queue.
+        self._check_circuit_breaker()
+        self._check_call_budget()
+
+        # Normalize staged relative paths (already verified clean by scan_payload).
+        normalized_files: dict[str, bytes] = {}
+        for rel_path, data in collected.items():
+            norm, _ = gate.normalize_relative_path(rel_path)
+            assert norm is not None
+            normalized_files[norm] = data
+
+        job_id = f"job-{_utc_now():%Y%m%d-%H%M%S}-{secrets.token_hex(4)}"
+        lock_path: Path | None = None
+        job_staged_dir = self.staged_dir / job_id
+        queued_path = self.queued_dir / f"{job_id}.json"
+
+        try:
+            # 3. Single-flight lock + Pro anti-bot pacing.
+            lock_path = self._acquire_lock(job_id)
+            self._enforce_cooldown()
+
+            # 4. Resolve session_id ('auto', 'new'/'none'/'fresh'/'reset', or strict UUID).
+            resolved_session = self._resolve_session_id(project_slug, resume_session_id)
+
+            # 5. Stage clean ASCII files.
+            job_staged_dir.mkdir(parents=True, exist_ok=True)
+            staged_rel_list: list[str] = []
+            for norm_rel, raw in sorted(normalized_files.items()):
+                dest = job_staged_dir / Path(*norm_rel.split("/"))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw)
+                staged_rel_list.append(norm_rel)
+
+            # 6. Atomically write jobs/queued/<job_id>.json with exact cross-boundary schema.
+            job_record = {
+                "job_id": job_id,
+                "created_at": _utc_iso(),
+                "mode": mode,
+                "project_slug": project_slug,
+                "prompt": prompt,
+                "model": model,
+                "resume_session_id": resolved_session,
+                "max_turns": max_turns,
+                "allow_bash": bool(allow_bash) if mode == "code" else False,
+                "timeout_sec": timeout_sec,
+                "staged_dir": str(job_staged_dir),
+                "staged_files": staged_rel_list,
+            }
+            _atomic_write_json(queued_path, job_record)
+
+            # 7. Kick Scheduled Task (require healthy non-stale status if schtasks fails).
+            daemon_ok, kick_detail = self._kick_daemon()
+            if not daemon_ok:
+                try:
+                    queued_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise ToolExecutionError(
+                    {
+                        "error": "daemon_not_installed",
+                        "message": (
+                            f"Scheduled Task '{self.task_name}' is not running and daemon heartbeat at "
+                            f"{self.state_dir / 'status.json'} is missing or stale. "
+                            "Run bridge/admin/Install-Bridge.ps1 in an Administrator "
+                            "PowerShell window once to install/restart the bridge daemon."
+                        ),
+                        "detail": kick_detail,
+                    }
+                )
+
+            self._record_call_history(job_id, mode)
+
+            # 8. Poll jobs/completed/<job_id>/result.json up to timeout_sec + poll_grace_sec (default +45s).
+            result_path = self.completed_dir / job_id / "result.json"
+            outputs_dir = self.completed_dir / job_id / "outputs"
+            poll_limit = float(timeout_sec) + float(self.poll_grace_sec)
+            deadline = time.monotonic() + poll_limit
+
+            result_data: dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                if result_path.is_file():
+                    parsed = _read_json_safe(result_path)
+                    if isinstance(parsed, dict):
+                        result_data = parsed
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(self.poll_interval, remaining))
+
+            self._record_last_call(job_id)
+
+            if result_data is None:
+                try:
+                    queued_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise ToolExecutionError(
+                    {
+                        "error": "timeout",
+                        "job_id": job_id,
+                        "message": f"Timed out after {poll_limit:.0f}s waiting for {result_path}",
+                    }
+                )
+
+            session_id = result_data.get("session_id")
+            state = str(result_data.get("state") or "unknown")
+            error_msg = result_data.get("error")
+            response_payload = {
+                "job_id": result_data.get("job_id", job_id),
+                "state": state,
+                "model": result_data.get("model", model),
+                "session_id": session_id,
+                "response_text": result_data.get("response_text", ""),
+                "changed_files": result_data.get("changed_files") or [],
+                "outputs_dir": str(outputs_dir),
+                "duration_ms": result_data.get("duration_ms"),
+                "error": error_msg,
+            }
+
+            # Escalate structured error diagnostics into fail-closed enforcement states (never scan clean replies).
+            if state not in ("completed", "ok", "success") or error_msg:
+                raw_meta = result_data.get("raw_cli_meta")
+                stderr_diag = raw_meta.get("stderr", "") if isinstance(raw_meta, dict) else ""
+                err_diag = "\n".join(str(x) for x in (error_msg or "", stderr_diag or "") if x)
+                if state != "account_restricted" and ACCOUNT_RESTRICTED_RE.search(err_diag):
+                    state = "account_restricted"
+                    response_payload["state"] = state
+                elif state not in ("account_restricted", "policy_blocked") and POLICY_BLOCK_RE.search(err_diag):
+                    state = "policy_blocked"
+                    response_payload["state"] = state
+
+            # Never retry on non-retryable states; trip circuit breaker & surface as isError=true.
+            if state in NON_RETRYABLE_STATES:
+                self._trip_circuit_breaker(state, job_id)
+                response_payload["retryable"] = False
+                if state == "rate_limited":
+                    response_payload["message"] = (
+                        "Claude Pro rate limit reached inside the isolated guest VM. Circuit breaker tripped for 1800s; "
+                        "do NOT retry automatically."
+                    )
+                elif state == "account_restricted":
+                    response_payload["message"] = (
+                        "Anthropic account appears restricted/suspended (e.g. claude.ai/restricted). "
+                        "Hard circuit breaker tripped (manual review required). Do NOT retry or create alt accounts."
+                    )
+                elif state == "policy_blocked":
+                    response_payload["message"] = (
+                        "Request triggered an Anthropic Usage Policy / safeguard block (e.g. cryptanalysis). "
+                        "Hard circuit breaker tripped (manual clear required). Do NOT reword or retry this prompt."
+                    )
+                else:
+                    response_payload["message"] = (
+                        "Claude Code inside the isolated guest VM requires login (auth_required). Circuit breaker tripped; "
+                        "open the VM desktop and run 'Claude Code Login' shortcut once. Do NOT retry automatically."
+                    )
+                raise ToolExecutionError(response_payload)
+
+            if state not in ("completed", "ok", "success") or error_msg:
+                response_payload["message"] = str(error_msg or f"Job finished with state={state}")
+                raise ToolExecutionError(response_payload)
+
+            # Save session ONLY after verifying clean completion and valid UUID.
+            if isinstance(session_id, str) and session_id.strip():
+                self._save_session_id(project_slug, session_id.strip())
+
+            return response_payload
+        finally:
+            shutil.rmtree(job_staged_dir, ignore_errors=True)
+            self._release_lock(lock_path, job_id)
+
+    def claude_ask(
+        self,
+        prompt: str,
+        project_slug: str = "default",
+        files: list[str] | None = None,
+        inline_files: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        resume_session_id: str | None = None,
+        max_turns: int = 10,
+        timeout_sec: int = 420,
+    ) -> dict[str, Any]:
+        return self._run_job(
+            mode="ask",
+            prompt=prompt,
+            project_slug=project_slug,
+            files=files,
+            inline_files=inline_files,
+            target_root=None,
+            allow_bash=False,
+            model=model,
+            resume_session_id=resume_session_id,
+            max_turns=max_turns,
+            timeout_sec=timeout_sec,
+        )
+
+    def claude_code(
+        self,
+        prompt: str,
+        project_slug: str = "default",
+        files: list[str] | None = None,
+        inline_files: list[dict[str, Any]] | None = None,
+        target_root: str | None = None,
+        allow_bash: bool = False,
+        model: str | None = None,
+        resume_session_id: str | None = None,
+        max_turns: int = 15,
+        timeout_sec: int = 600,
+    ) -> dict[str, Any]:
+        return self._run_job(
+            mode="code",
+            prompt=prompt,
+            project_slug=project_slug,
+            files=files,
+            inline_files=inline_files,
+            target_root=target_root,
+            allow_bash=allow_bash,
+            model=model,
+            resume_session_id=resume_session_id,
+            max_turns=max_turns,
+            timeout_sec=timeout_sec,
+        )
+
+
+def handle_request(server: ClaudeVMBridgeServer, request: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(request, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    if "id" not in request:
+        # JSON-RPC notification (e.g. notifications/initialized) -> no response.
+        return None
+
+    req_id = request["id"]
+    method = request.get("method")
+
+    if method == "initialize":
+        params = request.get("params") or {}
+        req_ver = params.get("protocolVersion") if isinstance(params, dict) else None
+        proto = req_ver if req_ver in SUPPORTED_PROTOCOLS else "2024-11-05"
+        result: dict[str, Any] = {
+            "protocolVersion": proto,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "claude-vm-bridge", "version": "1.0.0"},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        tools = []
+        for name, (description, spec) in TOOL_DEFINITIONS.items():
+            schema = deepcopy(spec)
+            if "model" in schema["properties"]:
+                schema["properties"]["model"]["default"] = server.default_model
+            tools.append({"name": name, "description": description, "inputSchema": schema})
+        result = {"tools": tools}
+    elif method == "tools/call":
+        try:
+            params = request.get("params")
+            if not isinstance(params, dict):
+                raise ToolExecutionError({"error": "invalid_params", "message": "params must be an object"})
+            name = params.get("name")
+            if name not in TOOL_DEFINITIONS:
+                raise ToolExecutionError({"error": "unknown_tool", "message": f"Unknown tool: {name!r}"})
+            arguments = params.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                raise ToolExecutionError({"error": "invalid_params", "message": "arguments must be an object"})
+            value = getattr(server, name)(**arguments)
+            result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
+        except ToolExecutionError as exc:
+            result = {
+                "isError": True,
+                "content": [{"type": "text", "text": json.dumps(exc.payload, ensure_ascii=False)}],
+            }
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            result = {
+                "isError": True,
+                "content": [
+                    {"type": "text", "text": json.dumps({"error": "tool_exception", "message": str(exc)}, ensure_ascii=False)}
+                ],
+            }
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def serve(server: ClaudeVMBridgeServer | None = None) -> None:
+    srv = server or ClaudeVMBridgeServer()
+    for line in sys.stdin:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            request = json.loads(stripped)
+        except ValueError:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+            print(json.dumps(resp, ensure_ascii=False), flush=True)
+            continue
+
+        resp = handle_request(srv, request)
+        if resp is not None:
+            print(json.dumps(resp, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    serve()
