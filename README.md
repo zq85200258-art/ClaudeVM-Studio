@@ -79,6 +79,7 @@ python -B -m unittest discover -s bridge -p "test_*.py" -v
 ## Documentation
 
 - [System Architecture](docs/ARCHITECTURE.md)
+- [Host Direct Edit RFC](docs/RFC_HOST_DIRECT_EDIT.md) (**Draft RFC — Not Implemented**)
 - [Backend Guide](backend/README.md)
 - [iOS 27 Liquid Glass Design System](docs/DESIGN_SYSTEM_IOS27.md)
 - [Backend-Frontend API Contract](docs/API_CONTRACT.md)
