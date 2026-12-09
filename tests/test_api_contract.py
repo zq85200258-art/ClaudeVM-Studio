@@ -1,0 +1,198 @@
+import inspect
+import unittest
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from backend.api import ACTIONS, BackendAPI
+from backend.config_store import ConfigStore
+from backend.mock_backend import MockBackend
+
+
+class MockApiTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent))
+        self.path = Path(folder) / "profile.json"
+        self.api = BackendAPI(MockBackend(ConfigStore(self.path, mock=True)))
+        self.enterContext(patch("socket.create_connection", side_effect=AssertionError("Mock must not probe")))
+        self.enterContext(patch("subprocess.run", side_effect=AssertionError("Mock must not run commands")))
+
+    def success(self, result):
+        self.assertEqual(set(result), {"ok", "data", "error", "timestamp"})
+        self.assertIs(result["ok"], True, result)
+        self.assertIsNone(result["error"])
+        self.assertTrue(result["timestamp"].endswith("Z"))
+        self.assertEqual(datetime.fromisoformat(result["timestamp"]).utcoffset().total_seconds(), 0)
+        return result["data"]
+
+    def error(self, result, code):
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["data"])
+        self.assertEqual(result["error"]["code"], code)
+        self.assertTrue(result["timestamp"].endswith("Z"))
+
+    def test_public_api_and_payload_signatures(self):
+        public = {name for name in dir(self.api) if not name.startswith("_")}
+        self.assertEqual(public, ACTIONS | {"get_snapshot", "get_config"})
+        for name in public:
+            payload, = inspect.signature(getattr(self.api, name)).parameters.values()
+            self.assertEqual(payload.name, "payload")
+            self.assertIsNone(payload.default)
+            self.error(getattr(self.api, name)([]), "INVALID_PAYLOAD")
+
+    def test_snapshot_and_config_schema(self):
+        snapshot = self.success(self.api.get_snapshot())
+        config = self.success(self.api.get_config())
+        self.assertEqual(set(snapshot), {
+            "mode", "profile_name", "vm", "network", "bridge", "companion_services", "config_summary",
+        })
+        self.assertEqual(set(config), {
+            "schema_version", "profile_name", "vm", "network", "bridge", "companion_services", "ui",
+        })
+        self.assertEqual(snapshot["mode"], "mock")
+        self.assertEqual(config["schema_version"], "1.1")
+        self.assertEqual(set(snapshot["vm"]), {
+            "name", "state", "uptime_sec", "cpu_count", "dynamic_memory", "memory_assigned_mb",
+            "memory_demand_mb", "memory_min_mb", "memory_max_mb", "host_ram_free_mb", "host_ram_total_mb",
+            "rdp_state", "rdp_resolution", "rdp_status_text", "policies",
+        })
+        self.assertEqual(set(snapshot["network"]), {
+            "gateway_name", "gateway_state", "expected_exit_ip", "expected_country", "actual_exit_ip",
+            "actual_country", "colo", "exit_verified", "latency_ms", "last_checked_at", "ports",
+        })
+        self.assertEqual(set(snapshot["bridge"]), {
+            "enabled", "daemon_healthy", "daemon_stale", "heartbeat_age_sec", "guest_claude_installed",
+            "guest_claude_logged_in", "default_model", "guest_exit_ip", "last_error", "queues",
+            "quota", "circuit_breaker", "sessions",
+        })
+        self.assertEqual(set(snapshot["config_summary"]), {
+            "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
+        })
+
+    def test_validate_and_save_partial_config_in_memory(self):
+        patch_data = {"profile_name": "Example profile", "ui": {"glass_opacity": 74, "blur_px": 10}}
+        before = self.success(self.api.get_config())
+        self.assertTrue(self.success(self.api.validate_config(patch_data))["valid"])
+        self.assertEqual(self.success(self.api.get_config()), before)
+        updated = self.success(self.api.save_config(patch_data))
+        self.assertEqual(updated["profile_name"], patch_data["profile_name"])
+        self.assertEqual(updated["ui"], {**before["ui"], **patch_data["ui"]})
+        self.assertEqual(self.success(self.api.get_snapshot())["profile_name"], patch_data["profile_name"])
+        self.assertFalse(self.path.exists())
+
+    def test_power_connect_disconnect_and_layout(self):
+        self.assertEqual(self.success(self.api.vm_power({"action": "stop"}))["state"], "Off")
+        self.assertEqual(self.success(self.api.vm_connect())["status"], "connected")
+        self.assertEqual(self.success(self.api.get_snapshot())["vm"]["state"], "Running")
+        layout = {
+            "visible": True, "hidden": False, "x": 11, "y": 20, "width": 960, "height": 680,
+            "viewport_width": 1100, "viewport_height": 800, "corner_radius": 20,
+        }
+        result = self.success(self.api.update_rdp_layout(layout))
+        self.assertEqual(set(result), {"attached", "connection_state", "status_text", "resolution"})
+        self.assertEqual(result["resolution"], "960x680")
+        self.assertTrue(self.success(self.api.update_rdp_layout({**layout, "hidden": True}))["attached"])
+        self.assertEqual(self.success(self.api.vm_disconnect())["status"], "disconnected")
+        self.assertEqual(self.success(self.api.vm_power({"action": "restart"}))["rdp_state"], "disconnected")
+        self.assertEqual(self.success(self.api.vm_power({"action": "start"}))["state"], "Running")
+        self.assertEqual(self.success(self.api.window_fullscreen({"fullscreen": True})), {"fullscreen": True})
+        self.assertEqual(self.success(self.api.window_fullscreen({"fullscreen": False})), {"fullscreen": False})
+
+    def test_memory_preset_confirmation_and_offline_apply(self):
+        self.error(self.api.vm_apply_memory_preset({"preset_id": "heavy"}), "CONFIRM_RESTART_REQUIRED")
+        vm = self.success(self.api.vm_apply_memory_preset({"preset_id": "heavy", "allow_restart": True}))
+        self.assertEqual(vm["memory_assigned_mb"], 8192)
+        self.api.vm_power({"action": "stop"})
+        self.assertEqual(self.success(self.api.vm_apply_memory_preset({"preset_id": "light"}))["memory_assigned_mb"], 0)
+        self.assertEqual(self.success(self.api.vm_power({"action": "start"}))["memory_max_mb"], 8192)
+
+    def test_clipboard_leaves_other_redirects_locked(self):
+        policies = self.success(self.api.vm_toggle_clipboard({"enabled": False}))
+        self.assertEqual(policies, {
+            "clipboard_enabled": False, "drives_blocked": True,
+            "timezone_redirection_blocked": True, "audio_capture_blocked": True,
+        })
+        self.assertFalse(self.success(self.api.get_config())["vm"]["rdp"]["redirect_clipboard"])
+        self.assertTrue(self.success(self.api.vm_toggle_clipboard({"enabled": True}))["clipboard_enabled"])
+
+    def test_network_refresh_and_restart(self):
+        self.api.save_config({"network": {"expected_exit_ip": "203.0.113.8", "expected_country": "US"}})
+        for operation in (self.api.network_verify, self.api.network_restart_gateway):
+            network = self.success(operation())
+            self.assertTrue(network["exit_verified"])
+            self.assertEqual(network["actual_exit_ip"], "203.0.113.8")
+            self.assertTrue(network["last_checked_at"].endswith("Z"))
+
+    def test_service_start_stop_and_inspect_state(self):
+        service = self.success(self.api.get_config())["companion_services"][0]
+        service["enabled"] = True
+        self.api.save_config({"companion_services": [service]})
+        for action, running in (("stop", False), ("inspect", False), ("start", True), ("inspect", True)):
+            result = self.success(self.api.service_action({"id": service["id"], "action": action}))
+            self.assertIs(result["running"], running)
+            self.assertIs(result["healthy"], running)
+
+    def test_bridge_resets_restart_and_plan_settings(self):
+        bridge = self.success(self.api.get_snapshot())["bridge"]
+        self.assertTrue(bridge["circuit_breaker"]["tripped"])
+        self.assertFalse(self.success(self.api.bridge_reset_breaker())["circuit_breaker"]["tripped"])
+        slug = bridge["sessions"][0]["slug"]
+        self.assertEqual(self.success(self.api.bridge_reset_session({"slug": slug}))["sessions"], [])
+        self.assertEqual(self.success(self.api.bridge_reset_session({"slug": "*"}))["sessions"], [])
+        self.assertTrue(self.success(self.api.bridge_restart_daemon())["daemon_healthy"])
+        data = self.success(self.api.bridge_update_plan_settings({
+            "plan_label": "Example plan", "has_five_hour_limit": False,
+            "has_weekly_limit": True, "has_weekly_opus_limit": True,
+        }))
+        quota = data["quota"]
+        self.assertEqual(quota["plan_label"], "Example plan")
+        self.assertEqual(quota["source"], "local_counter")
+        self.assertFalse(quota["five_hour"]["enabled"])
+        self.assertTrue(quota["weekly"]["opus_enabled"])
+        self.assertEqual(set(quota["local_guard"]), {
+            "cooldown_min_sec", "cooldown_max_sec", "cooldown_remaining_sec",
+        })
+
+    def test_bridge_refresh_quota_returns_independent_mock_bridge_block(self):
+        self.assertIn("bridge_refresh_quota", ACTIONS)
+        bridge = self.success(self.api.bridge_refresh_quota())
+        quota = bridge["quota"]
+        self.assertEqual(quota["source"], "local_counter")
+        self.assertIsNone(quota["sampled_at"])
+        self.assertIsNone(quota["source_kind"])
+        self.assertEqual(quota, self.success(self.api.get_snapshot())["bridge"]["quota"])
+        quota["five_hour"]["used_percent"] = 50
+        self.assertIsNone(self.success(self.api.bridge_refresh_quota({}))["quota"]["five_hour"]["used_percent"])
+
+    def test_invalid_actions_have_domain_envelopes(self):
+        self.error(self.api.vm_power({"action": "invalid"}), "INVALID_PAYLOAD")
+        self.error(self.api.vm_toggle_clipboard({"enabled": 1}), "INVALID_PAYLOAD")
+        self.error(self.api.window_fullscreen({"fullscreen": "yes"}), "INVALID_PAYLOAD")
+        self.error(self.api.update_rdp_layout({"width": float("nan")}), "INVALID_PAYLOAD")
+        self.error(self.api.bridge_reset_session({"slug": "../state"}), "INVALID_PAYLOAD")
+        self.error(self.api.vm_apply_memory_preset({"preset_id": "absent"}), "NOT_FOUND")
+        self.error(self.api.service_action({"id": "absent", "action": "start"}), "NOT_FOUND")
+
+    def test_layout_sequence_is_positive_integer_and_drops_old_layout(self):
+        self.assertTrue(self.api.vm_connect()["ok"])
+        for seq in (0, -1, True, 1.5, "2", None):
+            with self.subTest(seq=seq):
+                self.assertEqual(self.api.update_rdp_layout({"seq": seq})["error"]["code"], "INVALID_PAYLOAD")
+        current = self.api.update_rdp_layout({"seq": 2, "visible": True, "width": 800, "height": 600})
+        stale = self.api.update_rdp_layout({"seq": 1, "visible": True, "width": 1600, "height": 1200})
+        self.assertEqual(current["data"]["resolution"], "800x600")
+        self.assertEqual(stale["data"], current["data"])
+
+    def test_layout_epoch_accepts_and_forwards_safe_integer_boundaries(self):
+        backend = self.api._backend
+        with patch.object(backend, "update_rdp_layout", wraps=backend.update_rdp_layout) as update:
+            for seq, epoch in enumerate((1, (1 << 53) - 1), start=1):
+                with self.subTest(epoch=epoch):
+                    self.success(self.api.update_rdp_layout({"seq": seq, "epoch": epoch}))
+                    self.assertEqual(update.call_args.args[0]["epoch"], epoch)
+
+    def test_layout_epoch_rejects_invalid_values(self):
+        for epoch in (True, False, 0, -1, 1.0, "1", None, 1 << 53):
+            with self.subTest(epoch=epoch):
+                self.error(self.api.update_rdp_layout({"seq": 1, "epoch": epoch}), "INVALID_PAYLOAD")

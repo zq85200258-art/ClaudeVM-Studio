@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.1",
+  "profile_name": "Default Isolated Workspace",
+  "vm": {
+    "provider": "hyperv",
+    "vm_name": "Example VM",
+    "vm_id": "",
+    "computer_name": "",
+    "credential_ref": "",
+    "rdp": {
+      "host": "127.0.0.1",
+      "port": 13389,
+      "redirect_clipboard": true,
+      "redirect_drives": false,
+      "allowed_drive_letter": "",
+      "redirect_timezone": false,
+      "redirect_audio_capture": false,
+      "dpi_scale_percent": 100
+    },
+    "memory_presets_mb": [
+      { "id": "light", "label": "轻量 (4–8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
+      { "id": "balanced", "label": "均衡 (4–12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },
+      { "id": "heavy", "label": "高配 (8–16 GB)", "min_mb": 8192, "startup_mb": 8192, "max_mb": 16384 }
+    ]
+  },
+  "network": {
+    "gateway_name": "VM-Gateway",
+    "gateway_task_name": "",
+    "gateway_status_path": "",
+    "probe_ports": [
+      { "id": "socks", "label": "本地网关 SOCKS", "host": "127.0.0.1", "port": 1080 },
+      { "id": "vm_relay", "label": "虚拟机隔离转发", "host": "172.16.0.1", "port": 8080 },
+      { "id": "rdp_relay", "label": "本地 RDP 转发", "host": "127.0.0.1", "port": 13389 }
+    ],
+    "expected_exit_ip": "",
+    "expected_country": "US",
+    "trace_url": "https://www.cloudflare.com/cdn-cgi/trace"
+  },
+  "bridge": {
+    "enabled": true,
+    "root_dir": "",
+    "status_file": "state/status.json",
+    "call_history_file": "state/call_history.json",
+    "circuit_breaker_file": "state/circuit_breaker.json",
+    "sessions_file": "state/sessions.json",
+    "daemon_task_name": "",
+    "default_model": "opus",
+    "plan": {
+      "label": "Claude Pro",
+      "has_five_hour_limit": true,
+      "has_weekly_limit": true,
+      "has_weekly_opus_limit": false,
+      "cooldown_sec": 25
+    }
+  },
+  "companion_services": [
+    {
+      "id": "example-service",
+      "name": "Companion Proxy Service",
+      "description": "Optional user-defined local service slot (configure in config.local.json)",
+      "enabled": false,
+      "probe_host": "127.0.0.1",
+      "probe_port": 0,
+      "inspect_command": [],
+      "start_command": [],
+      "stop_command": []
+    }
+  ],
+  "ui": {
+    "theme": "light",
+    "color_style": "apple",
+    "glass_opacity": 46,
+    "blur_px": 28,
+    "glow_intensity": 40,
+    "rim_intensity": 48,
+    "language": "zh-CN",
+    "poll_interval_ms": 5000
+  }
+}

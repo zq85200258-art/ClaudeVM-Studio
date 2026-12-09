@@ -1,0 +1,268 @@
+import json
+import os
+import socket
+import stat
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import uuid4
+
+from backend.common import MAX_JSON_BYTES, ROOT, BackendError, atomic_json, read_json, read_telemetry, reject_reparse_chain
+from backend.config_store import ConfigStore, command, validate_profile
+
+
+class ConfigStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        self.example = self.root / "config.example.json"
+        self.example.write_bytes((ROOT / self.example.name).read_bytes())
+        self.before = self.example.read_bytes()
+        self.local = self.root / "config.local.json"
+        self.enterContext(patch.dict(os.environ, {"APPDATA": str(self.root / "appdata")}))
+
+    def test_config_discovery_and_local_override(self):
+        store = ConfigStore(root=self.root)
+        self.assertEqual(store.current()[1:], (self.example.resolve(), True))
+        appdata = self.root / "appdata" / "ClaudeVM-Studio" / "config.json"
+        atomic_json(appdata, {"profile_name": "User profile"})
+        store = ConfigStore(root=self.root)
+        self.assertEqual(store.current()[0]["profile_name"], "User profile")
+        atomic_json(self.local, {"profile_name": "Local profile"})
+        self.assertEqual(ConfigStore(root=self.root).current()[1:], (self.local.resolve(), False))
+
+    def test_atomic_deep_merge_protects_example_and_appearance(self):
+        store = ConfigStore(self.example, root=self.root)
+        initial = store.current()[0]
+        expected_network = {"expected_exit_ip": "198.51.100.7", "expected_country": "GB"}
+        updated = store.save({
+            "vm": {"rdp": {"redirect_clipboard": False}},
+            "ui": {"color_style": "warm", "glass_opacity": 94, "blur_px": 0, "glow_intensity": 0, "rim_intensity": 100},
+            "network": expected_network,
+        })
+        self.assertEqual(updated["network"], {**initial["network"], **expected_network})
+        self.assertEqual(updated["vm"]["rdp"], {**initial["vm"]["rdp"], "redirect_clipboard": False})
+        self.assertEqual(read_json(self.local), updated)
+        self.assertEqual(self.example.read_bytes(), self.before)
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+        self.assertEqual(ConfigStore(root=self.root).current()[0], updated)
+
+    def test_forbidden_plaintext_keys_are_recursive_and_redacted(self):
+        store = ConfigStore(root=self.root)
+        for key in (
+            "password", "passwd", "secret", "token", "access_token", "refresh_token",
+            "api_key", "apikey", "private_key", "clear_text_password", "AccessToken",
+            "Login Pass-Phrase", "oauth-bearer", "session_cookie", "service_authorization",
+        ):
+            with self.subTest(key=key):
+                marker = uuid4().hex
+                update = {"companion_services": [{"unexpected": [{key: marker}]}]}
+                validation = store.validate(update)
+                self.assertFalse(validation["valid"])
+                self.assertNotIn(marker, json.dumps(validation))
+                with self.assertRaises(BackendError) as raised:
+                    store.save(update)
+                self.assertEqual(raised.exception.code, "CONFIG_INVALID")
+                self.assertNotIn(marker, str(raised.exception))
+        self.assertFalse(self.local.exists())
+
+    def test_existing_config_redacts_legacy_plaintext_fields(self):
+        marker = uuid4().hex
+        atomic_json(self.local, {"vm": {"password": marker, "credential_ref": "workspace.credential.xml"}})
+        store = ConfigStore(root=self.root)
+        config = store.current()[0]
+        self.assertEqual(config["vm"]["credential_ref"], "workspace.credential.xml")
+        self.assertNotIn("password", config["vm"])
+        self.assertNotIn(marker, json.dumps(config))
+        self.assertFalse(store.validate({"vm": {"password": marker}})["valid"])
+
+    def test_failed_replace_preserves_disk_and_memory(self):
+        store = ConfigStore(root=self.root)
+        initial = store.save({"profile_name": "Initial profile"})
+        with patch("backend.common.os.replace", side_effect=OSError):
+            with self.assertRaises(BackendError) as raised:
+                store.save({"profile_name": "Updated profile"})
+        self.assertEqual(raised.exception.code, "CONFIG_WRITE_FAILED")
+        self.assertEqual(store.current()[0], initial)
+        self.assertEqual(read_json(self.local), initial)
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_invalid_shapes_dpi_and_locked_redirects(self):
+        store = ConfigStore(root=self.root)
+        for value in (
+            {"schema_version": "bad"}, {"network": {"expected_exit_ip": "bad"}},
+            {"vm": {"rdp": {"redirect_drives": True}}}, {"vm": {"rdp": {"dpi_scale_percent": 90}}},
+            {"ui": {"glass_opacity": 95}}, {"ui": {"poll_interval_ms": True}},
+            {"companion_services": {}},
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(store.validate(value)["valid"])
+        self.assertTrue(store.validate({"vm": {"credential_ref": "workspace.credential.xml"}})["valid"])
+
+    def test_malformed_runtime_config_raises_safe_error(self):
+        marker = uuid4().hex
+        self.local.write_text(marker, encoding="utf-8")
+        with self.assertRaises(BackendError) as raised:
+            ConfigStore(root=self.root)
+        self.assertEqual(raised.exception.code, "CONFIG_INVALID")
+        self.assertNotIn(marker, str(raised.exception))
+
+    def test_only_manual_configuration_can_add_or_change_service_commands(self):
+        store = ConfigStore(root=self.root)
+        service = store.current()[0]["companion_services"][0]
+        executable = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        argv = [executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", r"D:\fixtures\probe.ps1"]
+        for field in ("inspect_command", "start_command", "stop_command"):
+            with self.subTest(field=field):
+                update = {"companion_services": [{**service, field: argv}]}
+                self.assertFalse(store.validate(update)["valid"])
+                with self.assertRaisesRegex(BackendError, r"must be edited manually in config\.local\.json"):
+                    store.save(update)
+        atomic_json(self.local, {"companion_services": [{**service, "start_command": argv}]})
+        store = ConfigStore(root=self.root)
+        profile = store.current()[0]
+        self.assertEqual(profile["companion_services"][0]["start_command"], argv)
+        self.assertEqual(store.save(profile), profile)
+        service = profile["companion_services"][0]
+        updated = {"companion_services": [{
+            **service, "enabled": True, "name": "Service", "description": "Local fixture",
+            "probe_host": "172.16.0.1", "probe_port": 8080,
+        }]}
+        self.assertTrue(store.validate(updated)["valid"])
+        self.assertEqual(store.save(updated)["companion_services"][0]["start_command"], argv)
+        for new in ({**service, "id": "new-service"}, {**service, "start_command": ["helper.exe"]}):
+            self.assertFalse(store.validate({"companion_services": [new]})["valid"])
+        self.assertEqual(store.save({"companion_services": [{**service, "start_command": []}]})
+                         ["companion_services"][0]["start_command"], [])
+
+    def test_command_rejects_unsafe_executables_and_secret_arguments(self):
+        for argv in (
+            [r"\\example.invalid\share\helper.exe"], ["//example.invalid/share/helper.exe"],
+            [r"\\.\NUL"], [r"\\?\C:\fixtures\helper.exe"], ["helper.exe\0"],
+            *([f"helper{suffix}.  "] for suffix in (".BAT", ".cmd", ".COM", ".vbs")),
+            ["helper.exe", "https://fixture:placeholder@example.invalid"],
+            *(["helper.exe", f"--service-{flag}=placeholder"] for flag in ("password", "token", "secret", "key")),
+            *(["helper.exe", flag, "placeholder"] for flag in ("-p", "-k", "-t", "-EncodedCommand", "-enc", "-e")),
+            ["helper.exe", "-pplaceholder"], ["helper.exe", "-kplaceholder"], ["helper.exe", "-tplaceholder"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(command(argv))
+        self.assertTrue(command(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "fixture.ps1"]))
+
+    def test_path_and_network_policy_preserves_local_overrides(self):
+        store = ConfigStore(root=self.root)
+        outside = Path(self.enterContext(TemporaryDirectory(dir=self.root.parent))).absolute()
+        valid = {
+            "vm": {
+                "computer_name": socket.gethostname().upper(), "credential_ref": str(outside / "credential.XML"),
+                "rdp": {"host": "172.16.0.1"},
+            },
+            "bridge": {"root_dir": str(outside), "sessions_file": "state/sessions.json"},
+            "network": {"gateway_status_path": str(outside / "gateway.json"), "trace_url": "https://example.invalid/trace"},
+            "ui": {"poll_interval_ms": 1000},
+        }
+        self.assertTrue(store.validate(valid)["valid"])
+        self.assertEqual(store.save(valid)["bridge"]["root_dir"], str(outside))
+        for update in (
+            {"vm": {"credential_ref": "credential.json"}}, {"vm": {"computer_name": "remote.invalid"}},
+            {"vm": {"rdp": {"allowed_drive_letter": "D"}}}, {"ui": {"poll_interval_ms": 999}},
+            *({"vm": {"rdp": {"host": host}}} for host in ("198.51.100.9", "169.254.0.1", "remote.invalid")),
+            *({"network": {"trace_url": url}} for url in (
+                "http://example.invalid", "https://localhost.", "https://gateway.local",
+                "https://127.0.0.1/", "https://172.16.0.1/", "https://169.254.0.1/", "https://0.0.0.0/",
+                "https://224.0.0.1/", "https://[::1]/", "https://[::ffff:127.0.0.1]/", "https://2130706433/",
+            )),
+            *({section: {field: value}}
+              for section, field in (("vm", "credential_ref"), ("network", "gateway_status_path"),
+                                     ("bridge", "root_dir"), ("bridge", "sessions_file"))
+              for value in (r"\\example.invalid\share\status.xml", "//example.invalid/share/status.xml",
+                            r"\\.\NUL", r"\\?\C:\fixtures\state.xml", "state/LpT1 .xml", "state/a\0.xml")),
+            {"bridge": {"status_file": str(outside / "state.json")}},
+            {"bridge": {"call_history_file": "../state.json"}},
+        ):
+            with self.subTest(update=update):
+                self.assertFalse(store.validate(update)["valid"])
+        for host in ("localhost", "127.0.0.2", "::1", "172.16.0.1"):
+            self.assertTrue(store.validate({"vm": {"rdp": {"host": host}}})["valid"])
+
+    def test_profile_validation_allows_unreadable_gateway_status(self):
+        path = self.root / "status.json"
+        path.write_text("{}", encoding="utf-8")
+        profile = read_json(self.example)
+        profile["network"]["gateway_status_path"] = str(path)
+        original_lstat = Path.lstat
+
+        def deny_leaf(candidate):
+            if candidate == path:
+                raise PermissionError("Access denied")
+            return original_lstat(candidate)
+
+        with patch.object(Path, "lstat", deny_leaf):
+            self.assertEqual(validate_profile(profile, self.root), [])
+            with self.assertRaises(PermissionError):
+                read_json(path)
+
+    def test_config_rejects_existing_reparse_ancestors(self):
+        store = ConfigStore(root=self.root)
+        junction = self.root / "junction"
+        with patch.object(Path, "is_junction", autospec=True, side_effect=lambda path: path == junction):
+            for update in (
+                {"vm": {"credential_ref": "junction/credential.xml"}},
+                {"network": {"gateway_status_path": str(junction / "status.json")}},
+                {"bridge": {"root_dir": "junction"}},
+                {"bridge": {"root_dir": ".", "status_file": "junction/status.json"}},
+            ):
+                with self.subTest(update=update):
+                    self.assertFalse(store.validate(update)["valid"])
+            with self.assertRaises(BackendError):
+                ConfigStore(junction / "profile.json", root=self.root)
+
+    def test_bounded_regular_json_reads_and_atomic_destination_recheck(self):
+        path = self.root / "state.json"
+        with path.open("wb") as stream:
+            stream.truncate(MAX_JSON_BYTES + 1)
+        with patch("backend.common.os.open") as opened:
+            self.assertIsNone(read_telemetry(path))
+            opened.assert_not_called()
+        atomic_json(path, {"state": True})
+        self.assertEqual(read_json(path), {"state": True})
+        self.assertIsNone(read_telemetry(path, max_bytes=1))
+        self.assertIsNone(read_telemetry(self.root))
+        original_lstat = Path.lstat
+
+        def non_regular(candidate):
+            if candidate == path:
+                return os.stat_result((stat.S_IFIFO,) + (0,) * 9)
+            return original_lstat(candidate)
+
+        with patch.object(Path, "lstat", non_regular), patch("backend.common.os.open") as opened:
+            self.assertIsNone(read_telemetry(path))
+            opened.assert_not_called()
+        original_dump = json.dump
+        wrote = False
+
+        def dump(*args, **kwargs):
+            nonlocal wrote
+            original_dump(*args, **kwargs)
+            wrote = True
+
+        with (
+            patch("backend.common.json.dump", side_effect=dump),
+            patch.object(Path, "is_junction", autospec=True, side_effect=lambda p: wrote and p == path),
+            patch("backend.common.os.replace") as replace,
+        ):
+            with self.assertRaises(ValueError):
+                atomic_json(path, {"state": False})
+            replace.assert_not_called()
+        self.assertEqual(read_json(path), {"state": True})
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+        with self.assertRaises(ValueError):
+            atomic_json(self.root, {})
+
+    def test_reparse_chain_checks_inclusive_stop_before_following_leaf(self):
+        stop = self.root / "junction"
+        leaf = stop / "status.json"
+        with patch("backend.common.is_reparse", side_effect=lambda p: p == stop) as check:
+            with self.assertRaises(ValueError):
+                reject_reparse_chain(leaf, stop_at=stop)
+            check.assert_called_once_with(stop)

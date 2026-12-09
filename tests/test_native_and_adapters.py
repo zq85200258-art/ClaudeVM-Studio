@@ -1,0 +1,456 @@
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, get_ident
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from backend.adapters.egress import EgressAdapter
+from backend.adapters.hyperv import HyperVAdapter
+from backend.adapters.windows import powershell, restart_task
+from backend.adapters.services import ServiceAdapter
+from backend.api import BackendAPI
+from backend.common import ROOT, BackendError, iso_utc, read_json
+from backend.rdp_dock import RdpDock, _append_fullscreen_log, read_credential
+
+
+class RdpDockTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        self.config = read_json(ROOT / "config.example.json")["vm"]
+        self.config["credential_ref"] = "demo.credential.xml"
+        self.layout = {
+            "visible": True, "hidden": False, "x": 10, "y": 20, "width": 880, "height": 640,
+            "viewport_width": 1000, "viewport_height": 800, "corner_radius": 20,
+        }
+        self.form = SimpleNamespace(
+            Controls=Mock(),
+            ClientSize=SimpleNamespace(Width=1250, Height=1000),
+        )
+        self.form.Controls.GetChildIndex.return_value = 0
+        self.host = Mock(ConnectionState=1, DisplayGeneration=1, Status="Connected", Resolution="1100x800")
+        self.host.ResizeSession.return_value = True
+        self.dock = RdpDock(native_dir=self.temp)
+        self.dock.bind(SimpleNamespace(native=self.form))
+        self.dock._ui_thread_id = get_ident()
+        self.dock._accept_ui = True
+        self.dock._bounds_type = lambda *args: args
+        self.dock._uint_type = int
+        self.dock._host_type = lambda: self.host
+
+    def run_from_worker(self, operation):
+        queued = Event()
+        enqueue = self.dock._ui_calls.put_nowait
+
+        def put(item):
+            enqueue(item)
+            queued.set()
+
+        with patch.object(self.dock._ui_calls, "put_nowait", side_effect=put), ThreadPoolExecutor(1) as worker:
+            pending = worker.submit(operation)
+            pending.add_done_callback(lambda _result: queued.set())
+            while not pending.done():
+                self.assertTrue(queued.wait(1))
+                queued.clear()
+                self.dock._drain_ui()
+            return pending.result()
+
+    def test_connect_uses_exact_signature_and_invokes_ui_thread(self):
+        identity = ("", "fixture-" + uuid4().hex, uuid4().hex)
+        rdp = self.config["rdp"]
+        rdp["allowed_drive_letter"] = "D"
+        self.host.Open.side_effect = lambda *_args: self.assertEqual(get_ident(), self.dock._ui_thread_id)
+        with patch.object(self.dock, "ensure_available"), patch("backend.rdp_dock.read_credential", return_value=identity):
+            result = self.run_from_worker(lambda: self.dock.connect(self.config, self.temp))
+        self.assertTrue(result["attached"])
+        self.form.Controls.Add.assert_called_once_with(self.host)
+        self.host.Open.assert_called_once_with(
+            rdp["host"], rdp["port"], *identity, rdp["redirect_clipboard"], False, "",
+        )
+        self.assertNotIn(identity[2], json.dumps(result))
+
+    def test_layout_scales_rounds_deduplicates_resize_and_hides_immediately(self):
+        self.dock._host = self.host
+        self.dock.update_layout(self.layout)
+        self.dock.update_layout(self.layout)
+        self.assertEqual(self.host.Bounds, (12, 25, 1100, 800))
+        self.host.ResizeSession.assert_called_once_with(1100, 800, 100)
+        self.host.RoundCorners.assert_called_with(25)
+        self.host.BringToFront.reset_mock()
+        self.dock.update_layout({**self.layout, "hidden": True})
+        self.assertFalse(self.host.Visible)
+        self.host.BringToFront.assert_not_called()
+        self.dock.update_layout({**self.layout, "visible": False})
+        self.assertFalse(self.host.Visible)
+        self.dock.disconnect()
+        self.host.Disconnect.assert_called_once()
+
+    def test_visible_host_is_brought_to_front_when_its_child_index_changes(self):
+        self.dock._host = self.host
+        self.host.Visible = True
+        child_index = self.form.Controls.GetChildIndex
+        self.dock.update_layout(self.layout)
+        child_index.assert_called_once_with(self.host)
+        self.host.BringToFront.assert_not_called()
+
+        child_index.return_value = 1
+        self.dock.update_layout(self.layout)
+        self.host.BringToFront.assert_called_once_with()
+
+    def test_visible_host_stays_visible_when_child_index_is_unavailable(self):
+        self.dock._host = self.host
+        self.host.Visible = True
+        self.form.Controls.GetChildIndex.side_effect = RuntimeError("Control index unavailable")
+
+        self.assertTrue(self.dock.update_layout(self.layout)["attached"])
+        self.assertIs(self.host.Visible, True)
+        self.host.BringToFront.assert_not_called()
+
+    def test_generation_reapplies_corners_without_resize_loop_and_clears_fullscreen_radius(self):
+        self.dock._host = self.host
+        self.dock.update_layout(self.layout)
+        self.assertEqual(self.host.ResizeSession.call_count, 1)
+        self.host.RoundCorners.reset_mock()
+        self.host.DisplayGeneration = 2
+        self.dock.update_layout(self.layout)
+        self.host.RoundCorners.assert_called_once_with(25)
+        self.assertEqual(self.host.ResizeSession.call_count, 1)
+        self.dock.update_layout({**self.layout, "corner_radius": 0})
+        self.host.RoundCorners.assert_called_with(0)
+        self.dock.bind(None)
+        self.assertEqual(self.dock.set_fullscreen(True), {"fullscreen": True})
+        self.assertEqual(self.dock.set_fullscreen(False, dark=True), {"fullscreen": False})
+
+    def test_fullscreen_updates_transition_flags_only_on_ui_thread_and_state_change(self):
+        ui_thread = self.dock._ui_thread_id
+        self.dock._host = self.host
+        self.dock._layout = self.layout
+
+        def fullscreen(form, state, enabled, **options):
+            self.assertEqual(get_ident(), ui_thread)
+            self.assertIs(form, self.form)
+            self.assertTrue(options["dark_theme"])
+            self.assertIs(options["rdp_host"], self.host)
+            state["active"] = enabled
+            return enabled
+
+        with patch("backend.rdp_dock.apply_window_fullscreen", side_effect=fullscreen):
+            self.assertEqual(self.run_from_worker(lambda: self.dock.set_fullscreen(True, dark=True)), {"fullscreen": True})
+            self.assertTrue(self.dock._immediate_resize)
+            deadline = self.dock._transition_deadline
+            self.assertGreater(deadline, 0)
+            self.dock._immediate_resize = False
+            self.run_from_worker(lambda: self.dock.set_fullscreen(True, dark=True))
+            self.assertFalse(self.dock._immediate_resize)
+            self.assertEqual(self.dock._transition_deadline, deadline)
+
+    def test_background_calls_never_touch_winforms_and_invalid_handle_returns_disconnected(self):
+        ui_thread = self.dock._ui_thread_id
+        reads = []
+
+        class GuardedForm:
+            InvokeRequired = False
+            IsHandleCreated = True
+            IsDisposed = False
+
+            def __getattribute__(self, name):
+                reads.append((get_ident(), name))
+                return super().__getattribute__(name)
+
+        form = GuardedForm()
+        self.dock.bind(SimpleNamespace(native=form))
+        self.dock._host = self.host
+        status = self.run_from_worker(self.dock.status)
+        self.assertEqual(status["connection_state"], 1)
+        self.assertTrue(reads)
+        for disposed, has_handle in ((False, False), (True, True)):
+            form.IsDisposed = disposed
+            form.IsHandleCreated = has_handle
+            for operation in (self.dock.status, lambda: self.dock.update_layout(self.layout), self.dock.disconnect):
+                with self.subTest(disposed=disposed, has_handle=has_handle, operation=operation):
+                    self.assertEqual(self.run_from_worker(operation)["connection_state"], 0)
+        self.host.Disconnect.assert_not_called()
+        self.assertEqual({thread for thread, _ in reads}, {ui_thread})
+        self.assertNotIn("InvokeRequired", [name for _, name in reads])
+        self.dock.cleanup()
+        self.assertEqual(self.dock.status()["connection_state"], 0)
+
+    def test_layout_sequences_drop_stale_requests_and_disconnect_is_versioned(self):
+        self.dock._host = self.host
+        first = self.dock.update_layout({**self.layout, "seq": 5})
+        stale = self.dock.update_layout({**self.layout, "seq": 4, "hidden": True})
+        self.assertTrue(self.host.Visible)
+        self.assertGreater(stale["_seq"], first["_seq"])
+        self.dock.update_layout({**self.layout, "seq": 5, "hidden": True})
+        self.assertTrue(self.host.Visible)
+        self.dock.update_layout({**self.layout, "hidden": True})
+        self.assertFalse(self.host.Visible)
+        closed = self.dock.disconnect()
+        current = self.dock.status()
+        self.assertGreater(current["_seq"], closed["_seq"])
+        self.assertEqual(current["connection_state"], 0)
+
+    def test_layout_epoch_resets_sequence_and_ignores_stale_page_requests(self):
+        self.dock._host = self.host
+        current = {**self.layout, "epoch": 100}
+        self.dock.update_layout({**current, "seq": 5, "hidden": True})
+        self.assertIs(self.host.Visible, False)
+
+        for seq in (4, 5):
+            with self.subTest(seq=seq):
+                self.dock.update_layout({**current, "seq": seq})
+                self.assertIs(self.host.Visible, False)
+                self.assertEqual(self.dock._layout_seq, 5)
+
+        self.dock.update_layout({**current, "seq": 6})
+        self.assertIs(self.host.Visible, True)
+        self.dock.update_layout({**current, "seq": 7, "hidden": True})
+        self.assertIs(self.host.Visible, False)
+
+        reloaded = {**current, "epoch": 101, "seq": 1}
+        self.host.BringToFront.reset_mock()
+        self.dock.update_layout(reloaded)
+        self.assertIs(self.host.Visible, True)
+        self.host.BringToFront.assert_called_once_with()
+        self.assertEqual(self.dock._layout_seq, 1)
+
+        self.dock.update_layout({**current, "seq": 8, "hidden": True})
+        self.assertIs(self.host.Visible, True)
+        self.assertEqual(self.dock._layout, reloaded)
+        self.assertEqual(self.dock._layout_seq, 1)
+
+    def test_layouts_without_epoch_keep_monotonic_sequence_after_epoch_is_set(self):
+        self.dock._host = self.host
+        self.dock.update_layout({**self.layout, "epoch": 100, "seq": 3, "hidden": True})
+        self.dock.update_layout({**self.layout, "seq": 3})
+        self.assertIs(self.host.Visible, False)
+
+        self.dock.update_layout({**self.layout, "seq": 4})
+        self.assertIs(self.host.Visible, True)
+        self.assertEqual(self.dock._layout_seq, 4)
+        self.assertEqual(self.dock._layout_epoch, 100)
+
+    def test_cleanup_is_idempotent_and_unwraps_backend_errors_on_sta(self):
+        class TargetInvocationException(Exception):
+            InnerException = BackendError("NOT_FOUND", "Expected domain error.")
+
+        with patch.object(self.dock, "_status", side_effect=TargetInvocationException):
+            with self.assertRaisesRegex(BackendError, "Expected domain error") as raised:
+                self.run_from_worker(self.dock.status)
+        self.assertEqual(raised.exception.code, "NOT_FOUND")
+        self.dock._cached_hwnd_id = 456
+        helper = Mock()
+        self.dock._ui_timer = timer = Mock()
+        with patch("backend.rdp_dock._load_window_helper", return_value=helper):
+            self.dock.cleanup()
+            self.dock.cleanup()
+        helper.CleanupWindow.assert_called_once_with(456)
+        timer.Stop.assert_called_once()
+        timer.Dispose.assert_called_once()
+        self.assertEqual(self.dock.status()["connection_state"], 0)
+
+    def test_cancelled_closing_keeps_dispatch_active_until_form_closed(self):
+        self.dock._host = self.host
+
+        class EventHandlers(list):
+            def __iadd__(self, handler):
+                self.append(handler)
+                return self
+
+        self.form.FormClosed = EventHandlers()
+        self.dock.prepare_cleanup()
+        self.dock.prepare_cleanup()
+        self.assertEqual(len(self.form.FormClosed), 1)
+        self.assertEqual(self.run_from_worker(self.dock.status)["connection_state"], 1)
+        self.form.FormClosed[0](self.form, None)
+        self.assertEqual(self.dock.status()["connection_state"], 0)
+
+    def test_window_fullscreen_validates_optional_dark_and_rotates_log(self):
+        fake_backend = SimpleNamespace(window_fullscreen=Mock(return_value={"fullscreen": True}))
+        api = BackendAPI(fake_backend)
+        ok_default = api.window_fullscreen({"fullscreen": True})
+        self.assertTrue(ok_default["ok"])
+        fake_backend.window_fullscreen.assert_called_with(True, dark=False)
+        ok_dark = api.window_fullscreen({"fullscreen": True, "dark": True})
+        self.assertTrue(ok_dark["ok"])
+        fake_backend.window_fullscreen.assert_called_with(True, dark=True)
+        bad_dark = api.window_fullscreen({"fullscreen": True, "dark": "yes"})
+        self.assertFalse(bad_dark["ok"])
+        self.assertEqual(bad_dark["error"]["code"], "INVALID_PAYLOAD")
+
+        log_path = self.temp / "fullscreen.log"
+        for i in range(55):
+            _append_fullscreen_log(f'{{"seq":{i}}}', log_path=log_path)
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 40)
+        self.assertEqual(lines[0], '{"seq":15}')
+        self.assertEqual(lines[-1], '{"seq":54}')
+
+    def test_dpapi_credential_parsing_stays_in_memory(self):
+        domain, user, value = (uuid4().hex for _ in range(3))
+        path = self.temp / self.config["credential_ref"]
+        path.touch()
+        with patch("backend.rdp_dock.powershell", return_value=json.dumps({
+            "username": domain + "\\" + user, "password": value,
+        })) as shell:
+            self.assertEqual(read_credential(path), (domain, user, value))
+        script, values = shell.call_args.args
+        self.assertIn("Import-Clixml -LiteralPath", script)
+        self.assertNotIn(str(path), script)
+        self.assertEqual(values, {"STUDIO_CREDENTIAL_FILE": str(path)})
+        self.assertEqual(path.read_bytes(), b"")
+        with patch("backend.rdp_dock.powershell", return_value=value):
+            with self.assertRaises(BackendError) as raised:
+                read_credential(path)
+        self.assertEqual(raised.exception.code, "CREDENTIAL_UNAVAILABLE")
+        self.assertNotIn(value, str(raised.exception))
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertIsNone(raised.exception.__context__)
+
+    def test_credential_path_rejects_device_unc_and_reparse_before_shell(self):
+        path = self.temp / "credential.xml"
+        with (
+            patch("backend.rdp_dock.powershell") as shell,
+            patch.object(Path, "is_junction", autospec=True, side_effect=lambda item: item == self.temp),
+        ):
+            for unsafe in (path, Path(r"\\example.invalid\share\credential.xml"), Path(r"\\?\C:\fixtures\credential.xml")):
+                with self.subTest(unsafe=unsafe), self.assertRaises(BackendError):
+                    read_credential(unsafe)
+            shell.assert_not_called()
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        self.config = read_json(ROOT / "config.example.json")
+
+    def test_companion_subprocess_uses_only_configured_argv(self):
+        service = {**self.config["companion_services"][0], "enabled": True, "start_command": ["helper", "start"]}
+        adapter = ServiceAdapter(service, self.temp)
+        with patch("backend.adapters.services.tcp_open", return_value=True), patch(
+            "backend.adapters.services.subprocess.run", return_value=SimpleNamespace(returncode=0)
+        ) as run:
+            result = adapter.action("start")
+        self.assertTrue(result["running"])
+        self.assertEqual(run.call_args.args[0], service["start_command"])
+        self.assertIs(run.call_args.kwargs["shell"], False)
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+
+    def test_scheduled_task_restart_selects_an_exact_configured_task(self):
+        with patch("backend.adapters.windows.powershell") as shell:
+            restart_task(r"\Folder\Example task")
+            script, values = shell.call_args.args
+            self.assertIn("Get-ScheduledTask -TaskName $env:STUDIO_TASK", script)
+            self.assertEqual(values["STUDIO_TASK"], "Example task")
+            self.assertEqual(values["STUDIO_TASK_PATH"], "\\Folder\\")
+            self.assertGreater(shell.call_args.kwargs["timeout"], 0)
+            shell.reset_mock()
+            with self.assertRaises(BackendError):
+                restart_task("*")
+            shell.assert_not_called()
+
+    def test_hyperv_preset_rejects_running_vm_without_confirmation(self):
+        adapter = HyperVAdapter(self.config["vm"])
+        preset = self.config["vm"]["memory_presets_mb"][0]
+        with patch("backend.adapters.hyperv.powershell", return_value="confirm") as shell:
+            with self.assertRaises(BackendError) as raised:
+                adapter.apply_preset(preset, False)
+        self.assertEqual(raised.exception.code, "CONFIRM_RESTART_REQUIRED")
+        script, values = shell.call_args.args
+        self.assertIn("Set-VMMemory -VM $vm -DynamicMemoryEnabled $true", script)
+        self.assertEqual(values["STUDIO_ALLOW_RESTART"], "no")
+        self.assertEqual(values["STUDIO_MIN_MB"], str(preset["min_mb"]))
+        self.assertNotIn(adapter.config["vm_name"], script)
+
+    def test_trace_uses_configured_socks_and_matches_ip_country(self):
+        config = {**self.config["network"], "expected_exit_ip": "203.0.113.15", "expected_country": "GB"}
+        adapter = EgressAdapter(config, self.temp)
+        with patch("backend.adapters.egress.tcp_open", return_value=True), patch(
+            "backend.adapters.egress.fetch_trace", return_value={"ip": "203.0.113.15", "loc": "GB"}
+        ) as fetch:
+            result = adapter.probe()
+        self.assertEqual(fetch.call_args.args[1]["id"], "socks")
+        self.assertTrue(result["exit_verified"])
+        self.assertEqual(result["gateway_state"], "online")
+        with patch("backend.adapters.egress.tcp_open", return_value=False), patch(
+            "backend.adapters.egress.fetch_trace"
+        ) as fetch:
+            result = adapter.probe()
+        self.assertEqual(result["gateway_state"], "offline")
+        fetch.assert_not_called()
+
+    def test_gateway_status_file_fallback_supports_auth_proxies_and_rejects_stale(self):
+        import time
+
+        status_path = self.temp / "gateway-status.json"
+        status_path.write_text(json.dumps({
+            "State": "Online", "ExitIP": "203.0.113.42", "Country": "US", "Time": iso_utc(),
+        }), encoding="utf-8")
+        config = {
+            **self.config["network"],
+            "trace_url": "",
+            "gateway_status_path": str(status_path),
+            "expected_exit_ip": "203.0.113.42",
+            "expected_country": "US",
+        }
+        adapter = EgressAdapter(config, self.temp)
+        with patch("backend.adapters.egress.tcp_open", return_value=True):
+            fresh = adapter.probe()
+        self.assertTrue(fresh["exit_verified"])
+        self.assertEqual(fresh["actual_exit_ip"], "203.0.113.42")
+        self.assertEqual(fresh["gateway_state"], "online")
+
+        status_path.write_text(json.dumps({
+            "State": "Online", "ExitIP": "203.0.113.42", "Country": "US", "Time": iso_utc(time.time() - 3600),
+        }), encoding="utf-8")
+        with patch("backend.adapters.egress.tcp_open", return_value=True):
+            stale = adapter.probe()
+        self.assertFalse(stale["exit_verified"])
+        self.assertEqual(stale["actual_exit_ip"], "")
+        self.assertEqual(stale["gateway_state"], "degraded")
+
+    def test_windows_shell_uses_systemroot_executable(self):
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        expected = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        with (
+            patch("backend.adapters.windows.os.name", "nt"),
+            patch("backend.adapters.windows.subprocess.CREATE_NO_WINDOW", 0, create=True),
+            patch("backend.adapters.windows.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="")) as run,
+        ):
+            powershell("Write-Output 'fixture'")
+        self.assertEqual(run.call_args.args[0][0], str(expected))
+        self.assertIs(run.call_args.kwargs["shell"], False)
+
+    def test_trace_requires_socks_and_missing_socks_degrades(self):
+        config = self.config["network"]
+        config["probe_ports"] = [port for port in config["probe_ports"] if port["id"] != "socks"]
+        config["expected_exit_ip"] = "203.0.113.15"
+        adapter = EgressAdapter(config, self.temp)
+        with patch("backend.adapters.egress.tcp_open", return_value=True), patch("backend.adapters.egress.fetch_trace") as fetch:
+            result = adapter.probe()
+        fetch.assert_not_called()
+        self.assertFalse(result["exit_verified"])
+        self.assertEqual(result["gateway_state"], "degraded")
+
+    def test_gateway_status_requires_valid_timestamp_with_small_future_tolerance(self):
+        from time import time
+
+        now = int(time())
+        config = self.config["network"]
+        config.update(trace_url="", gateway_status_path="gateway.json", expected_exit_ip="203.0.113.42")
+        path = self.temp / config["gateway_status_path"]
+        adapter = EgressAdapter(config, self.temp)
+        with patch("backend.adapters.egress.tcp_open", return_value=True), patch("backend.adapters.egress.time", return_value=now):
+            for stamp, verified in ((None, False), ("invalid", False), (now + 301, False), (now + 300, True)):
+                with self.subTest(stamp=stamp):
+                    status = {"State": "Online", "ExitIP": "203.0.113.42", "Country": "US"}
+                    if stamp is not None:
+                        status["Time"] = stamp
+                    path.write_text(json.dumps(status), encoding="utf-8")
+                    result = adapter.probe()
+                    self.assertEqual(result["exit_verified"], verified)
+                    self.assertEqual(result["gateway_state"], "online" if verified else "degraded")

@@ -1,0 +1,45 @@
+# Local secrets & user-specific configs (NEVER commit)
+config.local.json
+*.local.json
+*.credential.xml
+*.rdp
+*.pem
+*.key
+.env
+.env.*
+
+# Runtime state, scratch & logs
+state/
+scratch/
+logs/
+*.log
+*.lnk
+*.bak
+*.tmp
+
+# Compiled native binaries (built locally from native/*.cs via Build-NativeRdp.ps1)
+native/*.dll
+native/*.exe
+native/*.pdb
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

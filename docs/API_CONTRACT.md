@@ -1,0 +1,290 @@
+# ClaudeVM Studio — Backend-Frontend API Contract (`v1.1`)
+
+This document is the single source of truth between the **React + TypeScript + Vite Frontend (`frontend/`)** and the **Python 3.12 Backend (`backend/`)**.
+
+---
+
+## 1. Transport & Envelope Rules
+
+Every backend method MUST be exposed identically on BOTH transports:
+
+1. **Production Desktop (`pywebview`)**: `window.pywebview.api.<method_name>(payload_dict)`
+2. **Local HTTP Dev Server** (`python -m backend --mock --dev-http --port 18790`)
+   - `GET /api/v1/snapshot` calls `get_snapshot()`.
+   - `GET /api/v1/config` calls `get_config()`.
+   - `POST /api/v1/actions/<method_name>` calls `<method_name>(payload)`. Every action request requires `Content-Type: application/json`, including requests with an empty body.
+   - HTTP binds to IPv4 loopback. Cross-origin browser access is allowed from `http://localhost:5173` and `http://127.0.0.1:5173`.
+   - Live HTTP requires `--allow-live-http`. Supply `Authorization: Bearer <token>` on GET and POST. The launcher prints a new token once per live server launch unless you provide one with `--token` or `CLAUDEVM_HTTP_TOKEN`. Mock mode defaults to tokenless access and supports the same explicit token settings. OPTIONS preflight accepts the `Authorization` request header without a token.
+   - Responses carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. The server accepts 16 concurrent requests and enforces a five-second total read deadline and a 1 MiB body limit.
+
+### Standard Response Envelope
+
+Every call MUST return a JSON-serializable object with this exact shape:
+
+```json
+{
+  "ok": true,
+  "data": { ... },
+  "error": null,
+  "timestamp": "2026-12-08T08:00:00Z"
+}
+```
+
+On error (NEVER throw raw stack traces to JS, NEVER leak credentials/passwords):
+
+```json
+{
+  "ok": false,
+  "data": null,
+  "error": {
+    "code": "CONFIG_INVALID",
+    "message": "Human-readable safe error message"
+  },
+  "timestamp": "2026-12-08T08:00:00Z"
+}
+```
+
+### Error codes
+
+| Scope | Codes |
+| --- | --- |
+| Request and response | `INVALID_PAYLOAD`, `INTERNAL_ERROR` |
+| HTTP transport | `INVALID_REQUEST`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `PERMISSION_DENIED`, `UNAUTHORIZED`, `REQUEST_TIMEOUT`, `SERVER_BUSY` |
+| Configuration and actions | `CONFIG_INVALID`, `CONFIG_WRITE_FAILED`, `NOT_FOUND`, `COMMAND_FAILED`, `VM_OFFLINE`, `GATEWAY_TIMEOUT`, `CONFIRM_RESTART_REQUIRED`, `PLATFORM_UNSUPPORTED` |
+| Desktop RDP | `CREDENTIAL_UNAVAILABLE`, `NATIVE_RDP_NOT_BUILT`, `NATIVE_RDP_DESKTOP_REQUIRED`, `NATIVE_RDP_DEPENDENCY_MISSING`, `NATIVE_RDP_LOAD_FAILED`, `NATIVE_RDP_FAILED`, `WINDOW_FULLSCREEN_FAILED` |
+| Launcher diagnostics | `DESKTOP_DEPENDENCY_MISSING`, `DESKTOP_START_FAILED`, `FRONTEND_NOT_BUILT`, `STARTUP_FAILED` |
+
+Action errors use an HTTP 200 response with `ok: false`. Transport failures use the corresponding HTTP status, including 401 for authentication, 408 for a body read timeout, and 503 when all request slots are occupied. Launcher diagnostics appear on stderr.
+
+---
+
+## 2. Core Read Endpoints
+
+### 2.1 `get_snapshot()` (`GET /api/v1/snapshot`)
+
+Returns the complete live cockpit snapshot in one fast call (target latency **< 150 ms** by caching slow probes in background worker threads — NEVER block the UI thread on `curl` or PowerShell!).
+
+```json
+{
+  "mode": "live | mock",
+  "profile_name": "Default Isolated Workspace",
+  "vm": {
+    "name": "Example VM",
+    "state": "Running | Off | Starting | Stopping | Saved | Unknown",
+    "uptime_sec": 3600,
+    "cpu_count": 4,
+    "dynamic_memory": true,
+    "memory_assigned_mb": 4096,
+    "memory_demand_mb": 2375,
+    "memory_min_mb": 4096,
+    "memory_max_mb": 12288,
+    "host_ram_free_mb": 16384,
+    "host_ram_total_mb": 32768,
+    "rdp_state": "disconnected | connecting | connected | disconnected | error",
+    "rdp_resolution": "1440x900",
+    "rdp_status_text": "Connected · Auto-fit",
+    "policies": {
+      "clipboard_enabled": true,
+      "drives_blocked": true,
+      "timezone_redirection_blocked": true,
+      "audio_capture_blocked": true
+    }
+  },
+  "network": {
+    "gateway_name": "VM-Gateway",
+    "gateway_state": "online | degraded | offline | unknown",
+    "expected_exit_ip": "203.0.113.10",
+    "expected_country": "US",
+    "actual_exit_ip": "203.0.113.10",
+    "actual_country": "US",
+    "colo": "LAX",
+    "exit_verified": true,
+    "latency_ms": 42,
+    "last_checked_at": "2026-12-08T08:00:00Z",
+    "ports": [
+      { "id": "socks", "label": "Local Gateway SOCKS", "host": "127.0.0.1", "port": 1080, "open": true },
+      { "id": "vm_relay", "label": "VM Isolated Relay", "host": "172.16.0.1", "port": 8080, "open": true },
+      { "id": "rdp_relay", "label": "Local RDP Relay", "host": "127.0.0.1", "port": 13389, "open": true }
+    ]
+  },
+  "bridge": {
+    "enabled": true,
+    "daemon_healthy": true,
+    "daemon_stale": false,
+    "heartbeat_age_sec": 4.2,
+    "guest_claude_installed": true,
+    "guest_claude_logged_in": true,
+    "default_model": "opus",
+    "guest_exit_ip": "203.0.113.10",
+    "last_error": "",
+    "queues": { "queued": 0, "running": 0, "completed": 6 },
+    "quota": {
+      "plan_label": "Claude Pro",
+      "source": "official_sync",
+      "sampled_at": "2026-12-08T08:30:00Z",
+      "source_kind": "claude_local_cache",
+      "five_hour": {
+        "enabled": true,
+        "used_percent": 28,
+        "calls_count": 5,
+        "resets_at": "2026-12-08T10:30:00Z"
+      },
+      "weekly": {
+        "enabled": true,
+        "used_percent": 16,
+        "opus_enabled": false,
+        "opus_used_percent": null,
+        "calls_count": 24,
+        "resets_at": "2026-12-12T00:00:00Z"
+      },
+      "local_guard": {
+        "cooldown_min_sec": 20,
+        "cooldown_max_sec": 35,
+        "cooldown_remaining_sec": 0
+      }
+    },
+    "circuit_breaker": {
+      "tripped": false,
+      "reason": "",
+      "until": null
+    },
+    "sessions": [
+      { "slug": "default", "session_id": "00000000-0000-4000-8000-000000000001", "updated_at": "2026-12-08T07:02:00Z" }
+    ]
+  },
+  "companion_services": [
+    {
+      "id": "service-1",
+      "name": "Companion Proxy Service",
+      "description": "Fixed-egress companion service",
+      "enabled": true,
+      "running": true,
+      "healthy": true,
+      "summary": "Fixed · 203.0.113.10 (US)",
+      "last_checked_at": "2026-12-08T08:00:00Z"
+    }
+  ],
+  "config_summary": {
+    "config_path": "config.local.json",
+    "theme": "light",
+    "language": "zh-CN",
+    "poll_interval_ms": 5000,
+    "memory_presets_mb": [
+      { "id": "light", "label": "Light (4-8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
+      { "id": "balanced", "label": "Balanced (4-12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },
+      { "id": "heavy", "label": "Heavy (8-16 GB)", "min_mb": 8192, "startup_mb": 8192, "max_mb": 16384 }
+    ]
+  }
+}
+```
+
+`timezone_redirection_blocked` describes the enforced policy. The client locks `redirect_timezone: false`, and the Windows guest must apply the Group Policy setting `fEnableTimeZoneRedirection=0` to enforce the block inside the VM.
+
+### 2.2 `get_config()` (`GET /api/v1/config`)
+Returns the redacted editable config object (matching `config.example.json` schema `1.1`). Secret fields like plaintext passwords/tokens/private keys are NEVER included; only path references (e.g. `credential_ref`). The optional `ui` appearance keys (`color_style`: `apple | cool | warm | neutral`, `glass_opacity`: `18–94`, `blur_px`: `0–48`, `glow_intensity`: `0–100`, `rim_intensity`: `0–100`) are additive and may be passed through verbatim when saving `config.local.json`.
+
+### 2.3 `save_config(payload)` (`POST /api/v1/actions/save_config`)
+Validates schema `1.1`, rejects any payload containing suspicious plaintext secret keys (`password`, `secret`, `token`, `private_key`, `api_key`), and atomically writes `config.local.json` (never overwrites `config.example.json`). Supports partial patch (`{ "network": ..., "companion_services": ... }` or full config generated by AI-assisted import).
+
+Add or change non-empty `companion_services[*].inspect_command`, `start_command`, or `stop_command` by editing `config.local.json` manually and restarting the backend. The API accepts identical command arrays for the same service ID, clears commands with `[]`, and allows edits to service metadata. Commands use local executables and argument arrays.
+
+The credential reference accepts a local `.xml` path. Gateway status and the bridge root accept local absolute paths or paths relative to the profile. Bridge state files use relative paths within the bridge root. These paths exclude UNC, device, and reparse paths such as symlinks and junctions. The minimum UI poll interval is 1000 ms.
+
+### 2.4 `validate_config(payload)` (`POST /api/v1/actions/validate_config`)
+Dry-run validator used by the frontend Network AI-Assisted Import panel before saving. Returns `{ "valid": true|false, "errors": [...], "warnings": [...] }`.
+
+---
+
+## 3. VM & Embedded RDP Endpoints
+
+### 3.1 `vm_connect()`
+Ensures VM is started + RDP relay port is reachable + queues credential consumption inside `NativeRdpHost` on the WinForms UI thread (credentials NEVER cross to JS).
+- Returns: `{ "status": "connecting | connected | disconnected", "message": "..." }`
+
+### 3.2 `vm_disconnect()`
+Disconnects the embedded RDP session cleanly while keeping the VM running in the background.
+
+### 3.3 `vm_power(payload)`
+- Input: `{ "action": "start | stop | restart" }`
+- `stop` performs a graceful guest shutdown with timeout; returns updated VM state.
+
+### 3.4 `vm_apply_memory_preset(payload)`
+- Input: `{ "preset_id": "light | balanced | heavy", "allow_restart": true }`
+- Applies Hyper-V dynamic memory bounds (requires brief VM stop/start if running; returns error `CONFIRM_RESTART_REQUIRED` if `allow_restart` is false and VM is running).
+
+### 3.5 `vm_toggle_clipboard(payload)`
+- Input: `{ "enabled": true | false }`
+- Updates config + applies guest RDP clipboard policy (while keeping drives, timezone, audio capture locked).
+
+### 3.6 `update_rdp_layout(payload)` (Desktop `pywebview` only; no-op returning mock state in HTTP/Mock mode)
+- Input:
+```json
+{
+  "visible": true,
+  "hidden": false,
+  "x": 244,
+  "y": 80,
+  "width": 1160,
+  "height": 760,
+  "viewport_width": 1420,
+  "viewport_height": 860,
+  "corner_radius": 20,
+  "seq": 1,
+  "epoch": 1735689600000
+}
+```
+Both fields are optional. Use a positive integer `seq` that increases with each layout request on the page. Use a positive integer `epoch` up to `9007199254740991` that stays fixed for the lifetime of the page and increases on reload.
+
+When both fields are present, the desktop backend accepts any valid `seq` from a newer `epoch`, ignores older epochs, and requires a strictly higher `seq` within the current epoch. Requests with `seq` alone must exceed the latest accepted sequence. Requests without `seq` apply in arrival order and leave the sequence and epoch unchanged.
+
+- Output:
+```json
+{
+  "attached": true,
+  "connection_state": 1,
+  "status_text": "Connected · Auto-fit",
+  "resolution": "1160x760"
+}
+```
+
+### 3.7 `window_fullscreen(payload)`
+Switches the desktop host window into or out of borderless monitor fullscreen while preserving normal vs maximized restore state (no-op in HTTP/mock browser mode).
+- Input: `{ "fullscreen": true | false, "dark"?: true | false }` (`dark` is optional and tints the native transition overlay to match the active theme)
+- Output: `{ "fullscreen": true | false }`
+
+---
+
+## 4. Network & Companion Service Endpoints
+
+### 4.1 `network_verify()`
+Forces a fresh TCP probe and verifies the exit IP and country over HTTPS through the configured SOCKS listener. When a trace URL is configured and the SOCKS listener is absent, the network reports `degraded` and `exit_verified: false`. Gateway status samples require a valid timestamp no more than 600 seconds old or 300 seconds ahead of the host clock.
+
+### 4.2 `network_restart_gateway()`
+Restarts the configured gateway scheduled task / service, waits for readiness (bounded timeout), and returns updated `network` block.
+
+### 4.3 `service_action(payload)`
+- Input: `{ "id": "service-1", "action": "inspect | start | stop" }`
+- Executes only the allowlisted command array configured for that `id` in `config.local.json` (`shell=False`). Returns updated `companion_services` entry.
+
+---
+
+## 5. Claude Bridge Endpoints
+
+### 5.1 `bridge_reset_breaker()`
+Clears `circuit_breaker.json` cleanly so queued or subsequent MCP calls can resume.
+
+### 5.2 `bridge_reset_session(payload)`
+- Input: `{ "slug": "default" }` (or `"*"` to clear all saved session IDs).
+
+### 5.3 `bridge_restart_daemon()`
+Restarts the configured `daemon_task_name` (if set) and returns updated `bridge` block.
+
+### 5.4 `bridge_update_plan_settings(payload)`
+- Input: `{ "plan_label": "Claude Max 5x", "has_five_hour_limit": false, "has_weekly_limit": true, "has_weekly_opus_limit": true }`
+- Updates `bridge.plan` in `config.local.json` so accounts **without a 5-hour rolling cap** (or with separate weekly Opus caps) display accurately. Returns updated `bridge` block.
+
+### 5.5 `bridge_refresh_quota()`
+
+In live mode, atomically writes `quota_refresh_request.json` beside the configured bridge status file. The request contains a UTC `requested_at` timestamp. The backend waits up to 2.5 seconds for the status file signature to change.
+
+Returns the current `bridge` block as response data, including when the daemon is offline or the wait expires. In mock mode, it returns the current mock bridge block. The quota's `sampled_at` is the newest valid sample time from the active official windows, and `source_kind` is one of `claude_desktop_history`, `claude_code_stream`, `claude_code_statusline`, `claude_local_cache`, `oauth_api`, `mixed`, or `null`. When official quota data is unavailable, `source` is `local_counter` and both fields are `null`.

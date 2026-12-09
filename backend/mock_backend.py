@@ -1,0 +1,194 @@
+"""Stateful in-memory backend with no external probes."""
+
+from copy import deepcopy
+from threading import RLock
+from time import time
+
+from .adapters.bridge import bridge_snapshot
+from .adapters.services import service_snapshot
+from .common import BackendError, iso_utc
+from .rdp_dock import RdpDock, disconnected_layout
+from .state import connect_result, snapshot_for, with_rdp
+
+
+class MockBackend:
+    def __init__(self, store):
+        self.store = store
+        self._lock = RLock()
+        self._rdp = disconnected_layout()
+        self._rdp["resolution"] = "1440x900"
+        self._started = time() - 120
+        self._memory = None
+        self._service_states = {}
+        self._breaker = {"tripped": True, "reason": "", "until": None}
+        self._sessions = {"default": {"session_id": "00000000-0000-4000-8000-000000000001", "updated_at": iso_utc()}}
+        self._checked = iso_utc()
+        self._daemon_restarted = None
+        self._call_history = [time() - age for age in (120, 600, 3600, 21600, 86400)]
+        self.dock = RdpDock()
+        self._layout_seq = 0
+
+    def snapshot(self):
+        with self._lock:
+            config, path, _ = self.store.current()
+            result = snapshot_for(config, path.name, "mock")
+            vm = result["vm"]
+            presets = config["vm"]["memory_presets_mb"]
+            memory = self._memory or next((p for p in presets if p["id"] == "balanced"), None)
+            memory = memory or (presets[0] if presets else None)
+            running = self._started is not None
+            vm.update(
+                state="Running" if running else "Off",
+                uptime_sec=int(time() - self._started) if running else 0,
+                cpu_count=4, dynamic_memory=memory is not None,
+                memory_assigned_mb=memory["startup_mb"] if running and memory else 0,
+                memory_demand_mb=2048 if running else 0,
+                memory_min_mb=memory["min_mb"] if memory else 0,
+                memory_max_mb=memory["max_mb"] if memory else 0,
+                host_ram_free_mb=16384, host_ram_total_mb=32768,
+            )
+            result["vm"] = with_rdp(vm, self._rdp)
+            network = result["network"]
+            network.update(
+                gateway_state="online", actual_exit_ip=network["expected_exit_ip"],
+                actual_country=network["expected_country"], exit_verified=bool(network["expected_exit_ip"]),
+                latency_ms=36, last_checked_at=self._checked,
+            )
+            for port in network["ports"]:
+                port["open"] = True
+            heartbeat = max(self._daemon_restarted or 0, time() - 2)
+            result["bridge"] = bridge_snapshot(
+                config["bridge"],
+                {
+                    "heartbeat_at": heartbeat,
+                    "guest_claude_installed": True,
+                    "guest_claude_logged_in": True,
+                    "guest_exit_ip": network["actual_exit_ip"],
+                    "queues": {"queued": 0, "running": 0, "completed": len(self._call_history)},
+                } if config["bridge"]["enabled"] else {},
+                self._call_history, self._breaker, self._sessions,
+            )
+            result["companion_services"] = [self._service(service) for service in config["companion_services"]]
+            return result
+
+    def _service(self, config):
+        running, checked = self._service_states.get(config["id"], (config["enabled"], self._checked))
+        running = running and config["enabled"]
+        return service_snapshot(
+            config, running=running, healthy=running,
+            summary="Healthy" if running else "Stopped", checked=checked,
+        )
+
+    def save_config(self, patch):
+        with self._lock:
+            previous, _, _ = self.store.current()
+            config = self.store.save(patch)
+            previous_services = {s["id"]: s for s in previous["companion_services"]}
+            self._service_states = {
+                s["id"]: self._service_states[s["id"]]
+                for s in config["companion_services"]
+                if s["id"] in self._service_states and s == previous_services.get(s["id"])
+            }
+            return config
+
+    def vm_connect(self):
+        with self._lock:
+            if self._started is None:
+                self._started = time()
+            self._rdp.update(attached=True, connection_state=1, status_text="Connected · Auto-fit")
+            return connect_result(self._rdp)
+
+    def vm_disconnect(self):
+        with self._lock:
+            self._rdp.update(attached=False, connection_state=0, status_text="Disconnected")
+            return {"status": "disconnected"}
+
+    def vm_power(self, action):
+        with self._lock:
+            if action != "start":
+                self.vm_disconnect()
+            if action == "stop":
+                self._started = None
+            elif action == "restart" or self._started is None:
+                self._started = time()
+            return self.snapshot()["vm"]
+
+    def vm_apply_memory_preset(self, preset_id, allow_restart):
+        with self._lock:
+            config, _, _ = self.store.current()
+            preset = next((p for p in config["vm"]["memory_presets_mb"] if p["id"] == preset_id), None)
+            if preset is None:
+                raise BackendError("NOT_FOUND", "The memory preset was not found.")
+            if self._started is not None:
+                if not allow_restart:
+                    raise BackendError("CONFIRM_RESTART_REQUIRED", "Applying this preset requires restarting the VM.")
+                self.vm_power("restart")
+            self._memory = preset
+            return self.snapshot()["vm"]
+
+    def vm_toggle_clipboard(self, enabled):
+        with self._lock:
+            self.save_config({"vm": {"rdp": {"redirect_clipboard": enabled}}})
+            return self.snapshot()["vm"]["policies"]
+
+    def update_rdp_layout(self, layout):
+        with self._lock:
+            seq = layout.get("seq")
+            if seq is not None:
+                if seq <= self._layout_seq:
+                    return self._rdp.copy()
+                self._layout_seq = seq
+            visible = self._rdp["attached"] and layout["visible"] and not layout["hidden"]
+            if visible and layout["width"] and layout["height"]:
+                self._rdp["resolution"] = f'{round(layout["width"])}x{round(layout["height"])}'
+            status = self._rdp.copy()
+        self.dock.update_layout(layout)
+        return status
+
+    def window_fullscreen(self, enabled, *, dark=False):
+        return self.dock.set_fullscreen(enabled, dark=dark)
+
+    def network_verify(self):
+        with self._lock:
+            self._checked = iso_utc()
+            return self.snapshot()["network"]
+
+    network_restart_gateway = network_verify
+
+    def service_action(self, service_id, action):
+        with self._lock:
+            config, _, _ = self.store.current()
+            service = next((s for s in config["companion_services"] if s["id"] == service_id), None)
+            if service is None:
+                raise BackendError("NOT_FOUND", "The companion service was not found.")
+            if action != "inspect" and not service["enabled"]:
+                raise BackendError("CONFIG_INVALID", "Enable the companion service first.")
+            running = self._service(service)["running"] if action == "inspect" else action == "start"
+            self._service_states[service_id] = (running, iso_utc())
+            return self._service(service)
+
+    def bridge_reset_breaker(self):
+        with self._lock:
+            self._breaker["tripped"] = False
+            return self.snapshot()["bridge"]
+
+    def bridge_reset_session(self, slug):
+        with self._lock:
+            if slug == "*":
+                self._sessions.clear()
+            elif self._sessions.pop(slug, None) is None:
+                raise BackendError("NOT_FOUND", "The bridge session was not found.")
+            return self.snapshot()["bridge"]
+
+    def bridge_restart_daemon(self):
+        with self._lock:
+            self._daemon_restarted = time()
+            return self.snapshot()["bridge"]
+
+    def bridge_refresh_quota(self):
+        return self.snapshot()["bridge"]
+
+    def bridge_update_plan_settings(self, plan):
+        with self._lock:
+            self.save_config({"bridge": {"plan": plan}})
+            return self.snapshot()["bridge"]

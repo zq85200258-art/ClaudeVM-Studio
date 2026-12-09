@@ -1,0 +1,309 @@
+export type TransportKind = 'pywebview' | 'http' | 'mock';
+export type NavTab = 'desktop' | 'network' | 'bridge' | 'settings';
+export type ThemeMode = 'light' | 'dark';
+export type ColorStyle = 'apple' | 'cool' | 'warm' | 'neutral';
+export type ToastTone = 'info' | 'ok' | 'warn' | 'danger';
+
+export interface AppearanceSettings {
+  theme: ThemeMode;
+  colorStyle: ColorStyle;
+  /** Glass surface opacity percentage (18–94; lower = more translucent) */
+  glassOpacity: number;
+  /** Backdrop blur radius in px (0–48) */
+  blurPx: number;
+  /** Ambient background glow & status halo strength (0–100) */
+  glowIntensity: number;
+  /** Glass edge hairline & top specular sheen strength (0–100) */
+  rimIntensity: number;
+}
+
+export interface ApiError {
+  code: string;
+  message: string;
+  details?: string;
+}
+
+export interface ApiEnvelope<T> {
+  ok: boolean;
+  data: T | null;
+  error: ApiError | null;
+  timestamp: string;
+}
+
+export interface MemoryPreset {
+  id: string;
+  label: string;
+  min_mb: number;
+  startup_mb: number;
+  max_mb: number;
+}
+
+export interface VmPolicies {
+  clipboard_enabled: boolean;
+  drives_blocked: boolean;
+  timezone_redirection_blocked: boolean;
+  audio_capture_blocked: boolean;
+}
+
+export interface VmSnapshot {
+  name: string;
+  state: 'Running' | 'Off' | 'Starting' | 'Stopping' | 'Saved' | 'Unknown';
+  uptime_sec: number;
+  cpu_count: number;
+  dynamic_memory: boolean;
+  memory_assigned_mb: number;
+  memory_demand_mb: number;
+  memory_min_mb: number;
+  memory_max_mb: number;
+  host_ram_free_mb: number;
+  host_ram_total_mb: number;
+  rdp_state: 'disconnected' | 'connecting' | 'connected' | 'error';
+  rdp_resolution: string;
+  rdp_status_text: string;
+  policies: VmPolicies;
+}
+
+export interface PortProbe {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  open: boolean;
+}
+
+export interface PortConfigItem {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+}
+
+export interface NetworkSnapshot {
+  gateway_name: string;
+  gateway_state: 'online' | 'degraded' | 'offline' | 'unknown';
+  expected_exit_ip: string;
+  expected_country: string;
+  actual_exit_ip: string;
+  actual_country: string;
+  colo: string;
+  exit_verified: boolean;
+  latency_ms: number;
+  last_checked_at: string;
+  ports: PortProbe[];
+}
+
+export interface BridgeSession {
+  slug: string;
+  session_id: string;
+  updated_at: string;
+}
+
+export interface QuotaFiveHour {
+  enabled: boolean;
+  used_percent: number | null;
+  calls_count: number;
+  resets_at: string | null;
+}
+
+export interface QuotaWeekly {
+  enabled: boolean;
+  used_percent: number | null;
+  opus_enabled: boolean;
+  opus_used_percent: number | null;
+  calls_count: number;
+  resets_at: string | null;
+}
+
+export type QuotaSourceKind =
+  | 'claude_desktop_history'
+  | 'claude_code_stream'
+  | 'claude_code_statusline'
+  | 'claude_local_cache'
+  | 'oauth_api'
+  | 'mixed';
+
+export interface BridgeQuota {
+  plan_label: string;
+  source: 'official_sync' | 'local_counter' | 'manual';
+  source_kind?: QuotaSourceKind | null;
+  sampled_at?: string | null;
+  five_hour: QuotaFiveHour;
+  weekly: QuotaWeekly;
+  local_guard: {
+    cooldown_min_sec: number;
+    cooldown_max_sec: number;
+    cooldown_remaining_sec: number;
+  };
+}
+
+export interface BridgeSnapshot {
+  enabled: boolean;
+  daemon_healthy: boolean;
+  daemon_stale: boolean;
+  heartbeat_age_sec: number;
+  guest_claude_installed: boolean;
+  guest_claude_logged_in: boolean;
+  default_model: 'opus' | 'sonnet' | string;
+  guest_exit_ip: string;
+  last_error: string;
+  queues: {
+    queued: number;
+    running: number;
+    completed: number;
+  };
+  quota: BridgeQuota;
+  circuit_breaker: {
+    tripped: boolean;
+    reason: string;
+    until: string | null;
+  };
+  sessions: BridgeSession[];
+}
+
+export interface CompanionService {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  running: boolean;
+  healthy: boolean;
+  summary: string;
+  last_checked_at: string;
+}
+
+export interface CompanionServiceConfig {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  probe_host: string;
+  probe_port: number;
+  inspect_command: string[];
+  start_command: string[];
+  stop_command: string[];
+}
+
+export interface EditableConfig {
+  schema_version: string;
+  profile_name: string;
+  vm: {
+    provider: string;
+    vm_name: string;
+    vm_id: string;
+    computer_name: string;
+    credential_ref: string;
+    rdp: {
+      host: string;
+      port: number;
+      redirect_clipboard: boolean;
+      redirect_drives: boolean;
+      allowed_drive_letter: string;
+      redirect_timezone: boolean;
+      redirect_audio_capture: boolean;
+      dpi_scale_percent: number;
+    };
+    memory_presets_mb: MemoryPreset[];
+  };
+  network: {
+    gateway_name: string;
+    gateway_task_name: string;
+    gateway_status_path: string;
+    probe_ports: PortConfigItem[];
+    expected_exit_ip: string;
+    expected_country: string;
+    trace_url: string;
+  };
+  bridge: {
+    enabled: boolean;
+    root_dir: string;
+    status_file: string;
+    call_history_file: string;
+    circuit_breaker_file: string;
+    sessions_file: string;
+    daemon_task_name: string;
+    default_model: string;
+    plan: {
+      label: string;
+      has_five_hour_limit: boolean;
+      has_weekly_limit: boolean;
+      has_weekly_opus_limit: boolean;
+      cooldown_sec: number;
+    };
+  };
+  companion_services: CompanionServiceConfig[];
+  ui: {
+    theme: 'auto' | 'light' | 'dark';
+    color_style?: ColorStyle;
+    glass_opacity?: number;
+    blur_px?: number;
+    glow_intensity?: number;
+    rim_intensity?: number;
+    language: string;
+    poll_interval_ms: number;
+  };
+}
+
+export interface ConfigValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  parsed?: Partial<EditableConfig>;
+  summary?: {
+    profileName: string;
+    gatewayName: string;
+    expectedExit: string;
+    portCount: number;
+    serviceCount: number;
+    hasVmSection: boolean;
+    hasBridgeSection: boolean;
+    rdpTarget?: string;
+    credentialRef?: string;
+    commandCount?: number;
+  };
+}
+
+export interface ConfigSummary {
+  config_path: string;
+  theme: 'auto' | 'light' | 'dark';
+  language: string;
+  poll_interval_ms: number;
+  memory_presets_mb: MemoryPreset[];
+}
+
+export interface CockpitSnapshot {
+  mode: 'live' | 'mock';
+  profile_name: string;
+  vm: VmSnapshot;
+  network: NetworkSnapshot;
+  bridge: BridgeSnapshot;
+  companion_services: CompanionService[];
+  config_summary: ConfigSummary;
+}
+
+export interface RdpLayoutPayload {
+  visible: boolean;
+  hidden: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewport_width: number;
+  viewport_height: number;
+  corner_radius: number;
+  epoch?: number;
+  seq?: number;
+}
+
+export interface RdpLayoutResult {
+  attached: boolean;
+  connection_state: number;
+  status_text: string;
+  resolution: string;
+}
+
+export interface PlanSettingsPayload {
+  plan_label: string;
+  has_five_hour_limit: boolean;
+  has_weekly_limit: boolean;
+  has_weekly_opus_limit: boolean;
+}
