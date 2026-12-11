@@ -283,6 +283,22 @@ export interface ProfileCatalog {
   profile?: ProfileDefinition;
 }
 
+export const ISOLATION_CHECKS = [
+  'rdp_locks', 'profile_uniqueness', 'placeholders', 'guest_locale', 'guest_timezone',
+  'guest_clock', 'egress_boundary', 'proxied_egress', 'identity_drift',
+] as const;
+
+export type IsolationCheck = typeof ISOLATION_CHECKS[number];
+
+export interface IsolationAudit {
+  checks: Array<{
+    check: IsolationCheck;
+    status: 'pass' | 'warn' | 'fail' | 'skip';
+    code: string;
+    summary: string;
+  }>;
+}
+
 export type CatalogAction = 'profile_create' | 'profile_update' | 'profile_remove' | 'switch_profile';
 
 export interface ConfigValidationResult {

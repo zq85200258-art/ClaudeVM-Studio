@@ -183,6 +183,25 @@ class ConfigStoreTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertFalse(store.validate({"sampling": {"deep_interval_sec": invalid}})["valid"])
 
+    def test_audit_binding_uses_validated_catalog_and_ignores_cosmetic_edits(self):
+        from backend.isolation_audit import AuditBinding
+
+        atomic_json(self.local, {"vm": {"vm_name": "Fixture VM"}, "bridge": {"enabled": False}})
+        store = ConfigStore(root=self.root)
+        legacy = AuditBinding.from_store(store)
+        store.save({"ui": {"theme": "dark"}, "vm": {"rdp": {"redirect_clipboard": False}}})
+        self.assertTrue(legacy.same_topology(AuditBinding.from_store(store)))
+        store.catalog_edit("migrate", 0)
+        enrolled = AuditBinding.from_store(store)
+        self.assertFalse(legacy.same_topology(enrolled))
+        store.save({"bridge": {"plan": {"label": "Fixture plan"}}})
+        self.assertTrue(enrolled.same_topology(AuditBinding.from_store(store)))
+        store.save({"network": {"expected_exit_ip": "203.0.113.42"}})
+        current = AuditBinding.from_store(store)
+        self.assertFalse(enrolled.same_topology(current))
+        with self.assertRaisesRegex(BackendError, "profile binding changed"):
+            current.select("default", enrolled.revision)
+
     def test_profile_id_is_ascii_bounded_and_rejects_reserved_names(self):
         for value in ("a", "0", "profile-2", "x" * 64):
             with self.subTest(value=value):

@@ -4,7 +4,7 @@ import json
 from time import monotonic, time
 
 from ..common import BackendError, count, timestamp_or_none
-from .windows import powershell
+from .windows import audit_powershell, powershell
 
 
 LOAD_HYPERV = r"""
@@ -108,11 +108,17 @@ class HyperVAdapter:
             timeout=timeout,
         )
 
+    def audit_inspect(self, script, *, operation, deadline, vm_id="", **values):
+        return audit_powershell(
+            GET_VM + script,
+            {"STUDIO_VM_NAME": self.config["vm_name"], "STUDIO_VM_ID": vm_id or self.config["vm_id"], **values},
+            operation=operation, deadline=deadline,
+        )
+
     @staticmethod
-    def inventory():
+    def inventory(*, operation=None, deadline=None):
         """Read exact VM and static NIC bindings in one bounded local operation."""
-        raw = powershell(
-            LOAD_HYPERV + """
+        script = LOAD_HYPERV + """
             $inventory = @(Get-VM | ForEach-Object {
                 $entry = $_
                 $nics = @(Get-VMNetworkAdapter -VM $entry | Where-Object { -not $_.DynamicMacAddressEnabled } |
@@ -120,10 +126,9 @@ class HyperVAdapter:
                 [pscustomobject]@{vm_id=[string]$entry.Id; vm_name=$entry.Name; static_macs=$nics}
             })
             ConvertTo-Json -InputObject $inventory -Compress
-            """,
-            {},
-            timeout=6,
-        )
+            """
+        raw = (powershell(script, {}, timeout=6) if operation is None else
+               audit_powershell(script, operation=operation, deadline=deadline))
         try:
             rows = json.loads(raw)
             if not isinstance(rows, list) or not all(

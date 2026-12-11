@@ -2089,6 +2089,15 @@ namespace ClaudeVMNative
             _fixedHeight = fixedResolution == "1600x900" ? 900 : 1080;
         }
 
+        private const bool RedirectDrivesEnabled = false;
+        private const bool RedirectAudioCaptureEnabled = false;
+        private const bool RedirectDevicesEnabled = false;
+
+        public static bool HasLockedRedirectionPolicy()
+        {
+            return !RedirectDrivesEnabled && !RedirectAudioCaptureEnabled && !RedirectDevicesEnabled;
+        }
+
         public void Open(
             string server,
             int port,
@@ -2124,13 +2133,13 @@ namespace ClaudeVMNative
             adv.PinConnectionBar = false;
             adv.ContainerHandledFullScreen = 1;
             adv.RedirectClipboard = redirectClipboard;
-            adv.RedirectDrives = false;
+            adv.RedirectDrives = RedirectDrivesEnabled;
             adv.RedirectPrinters = false;
             adv.RedirectPorts = false;
             adv.RedirectSmartCards = false;
-            adv.RedirectDevices = false;
-            adv.RedirectPOSDevices = false;
-            adv.AudioCaptureRedirectionMode = false;
+            adv.RedirectDevices = RedirectDevicesEnabled;
+            adv.RedirectPOSDevices = RedirectDevicesEnabled;
+            adv.AudioCaptureRedirectionMode = RedirectAudioCaptureEnabled;
 
             var ext = _ax.GetOcx() as IMsRdpExtendedSettings;
             if (ext != null)
@@ -2154,8 +2163,8 @@ namespace ClaudeVMNative
             }
 
             var ns = (IMsRdpClientNonScriptable5)_ax.GetOcx();
-            ns.RedirectDynamicDrives = false;
-            ns.RedirectDynamicDevices = false;
+            ns.RedirectDynamicDrives = RedirectDrivesEnabled;
+            ns.RedirectDynamicDevices = RedirectDevicesEnabled;
             try
             {
                 ns.ClearTextPassword = password ?? "";

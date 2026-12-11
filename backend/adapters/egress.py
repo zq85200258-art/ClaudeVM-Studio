@@ -126,10 +126,10 @@ class _TraceReader(io.RawIOBase):
         return io.BufferedReader(self)
 
 
-def fetch_trace(url, proxy, *, cancelled=lambda: False):
+def fetch_trace(url, proxy, *, cancelled=lambda: False, deadline=None):
     import ssl
 
-    deadline = monotonic() + 4
+    deadline = monotonic() + 4 if deadline is None else deadline
     if proxy is None or not url or not valid_trace_url(url):
         raise ValueError("Exit tracing requires a valid HTTPS URL over SOCKS.")
     parsed = urlsplit(url)
@@ -182,6 +182,28 @@ class EgressAdapter:
 
     def probe(self, cancelled=lambda: False):
         return self._sample(cancelled, deep=True)
+
+    def audit_route(self, *, cancelled, deadline):
+        """Probe only the selected route, with no direct or telemetry fallback."""
+        proxy = next((port for port in self.config["probe_ports"] if port["id"] == "socks"), None)
+        url = self.config["trace_url"]
+        if not url or proxy is None:
+            return "TRACE_NOT_CONFIGURED"
+        expected_ip = self.config["expected_exit_ip"]
+        expected_country = self.config["expected_country"].upper()
+        if not expected_ip and not expected_country:
+            return "TRACE_EXPECTATION_MISSING"
+        result = network_snapshot(self.config)
+        try:
+            self._apply_exit_fields(result, fetch_trace(url, proxy, cancelled=cancelled, deadline=deadline))
+        except (ImportError, OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
+            return "TRACE_UNAVAILABLE"
+        if not result["actual_exit_ip"] or (expected_country and not result["actual_country"]):
+            return "TRACE_UNAVAILABLE"
+        if ((expected_ip and not self._same_ip(result["actual_exit_ip"], expected_ip))
+                or (expected_country and result["actual_country"] != expected_country)):
+            return "TRACE_MISMATCH"
+        return "TRACE_MATCH"
 
     def sample_local(self):
         return self._sample(lambda: False, deep=False)

@@ -2,6 +2,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 from backend.common import ROOT
@@ -63,7 +64,7 @@ class NativeBuildTests(unittest.TestCase):
     def test_native_disconnect_dispose_and_drive_redirection_policy(self):
         opened = self.block("public void Open(", "public void Disconnect(")
         self.assertIn("bool redirectDrives,\n            string allowedDriveLetter)", opened)
-        self.assertIn("adv.RedirectDrives = false;", opened)
+        self.assertIn("adv.RedirectDrives = RedirectDrivesEnabled;", opened)
         self.assertNotIn("DriveCollection", opened)
         dispose = self.block("protected override void Dispose(bool disposing)", "public int ConnectionState")
         self.assertIn("try { Disconnect(); } catch", dispose)
@@ -86,9 +87,19 @@ class NativeBuildTests(unittest.TestCase):
         self.assertIn("private bool _dynamicResize = true;", source)
         self.assertIn('fixedResolution != "1920x1080" && fixedResolution != "1600x900"', source)
         self.assertIn("adv.SmartSizing = !_dynamicResize;", source)
-        self.assertIn("adv.AudioCaptureRedirectionMode = false;", source)
+        self.assertIn("adv.AudioCaptureRedirectionMode = RedirectAudioCaptureEnabled;", source)
         chunk = source.split("public bool ResizeSession", 1)[1]
         self.assertLess(chunk.index("if (!_dynamicResize"), chunk.index("UpdateSessionDisplaySettings"))
+
+    def test_compiled_policy_reads_same_constants_as_open_without_constructing_host(self):
+        query = self.block("public static bool HasLockedRedirectionPolicy()", "public void Open(")
+        opened = self.block("public void Open(", "public void Disconnect(")
+        for setting in ("RedirectDrivesEnabled", "RedirectAudioCaptureEnabled", "RedirectDevicesEnabled"):
+            self.assertIn(f"private const bool {setting} = false;", self.code)
+            self.assertIn(setting, query)
+            self.assertIn(f"= {setting};", opened)
+        self.assertNotIn("new ", query)
+        self.assertNotIn("EnsureAxReady", query)
 
     def test_native_build_compiles_with_zero_framework_warnings(self):
         framework = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Microsoft.NET" / "Framework64"
@@ -106,3 +117,10 @@ class NativeBuildTests(unittest.TestCase):
             self.skipTest("The sandbox prevents .NET Framework csc.exe from initializing (0xC0000142)")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(output.is_file())
+
+        from backend.adapters.windows import powershell
+        from backend.isolation_audit import NATIVE_POLICY
+
+        copyfile(interop, output.with_name(interop.name))
+        result = powershell(NATIVE_POLICY, {"STUDIO_NATIVE_DLL": str(output)})
+        self.assertEqual(result.strip(), "locked")

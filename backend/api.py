@@ -11,6 +11,7 @@ ACTIONS = frozenset({
     "validate_config", "save_config", "vm_connect", "vm_disconnect", "vm_power",
     "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
     "network_verify", "network_restart_gateway", "service_action", "bridge_reset_breaker",
+    "studio_run_audit", "studio_cancel_audit",
     "profile_list", "profile_create", "profile_update", "profile_remove", "switch_profile",
     "bridge_reset_session", "bridge_restart_daemon", "bridge_update_plan_settings", "bridge_refresh_quota",
 })
@@ -183,6 +184,16 @@ class BackendAPI:
     @endpoint
     def switch_profile(self, payload: dict | None = None):
         return self._profile_action("switch", payload)
+
+    @endpoint
+    def studio_run_audit(self, payload: dict | None = None):
+        key = _field(payload, "profile_id", profile_id)
+        revision = _field(payload, "catalog_revision", lambda v: type(v) is int and 0 <= v <= MAX_REVISION)
+        return self._backend.studio_run_audit(key, revision)
+
+    @endpoint
+    def studio_cancel_audit(self, payload: dict | None = None):
+        return self._backend.studio_cancel_audit()
 
     @endpoint
     def network_verify(self, payload: dict | None = None):

@@ -1,9 +1,11 @@
 import { hasPlaintextConfigFields } from '../utils/configAi';
+import { ISOLATION_CHECKS } from '../types/api';
 import type {
   ApiEnvelope,
   CockpitSnapshot,
   EditableConfig,
   ProfileCatalog,
+  IsolationAudit,
   ProfileDefinition,
   PlanSettingsPayload,
   RdpLayoutPayload,
@@ -400,6 +402,14 @@ class StudioBridgeClient {
     return requireData(await this.callAction<ProfileCatalog>('profile_list', payload), '读取工作区失败');
   }
 
+  async runAudit(profileId: string, revision: number): Promise<ApiEnvelope<IsolationAudit>> {
+    return this.callAction<IsolationAudit>('studio_run_audit', { profile_id: profileId, catalog_revision: revision });
+  }
+
+  async cancelAudit(): Promise<ApiEnvelope<{ cancelled: boolean }>> {
+    return this.callAction<{ cancelled: boolean }>('studio_cancel_audit', {});
+  }
+
   async updatePlanSettings(payload: PlanSettingsPayload): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
     return this.callAction<CockpitSnapshot['bridge']>(
       'bridge_update_plan_settings',
@@ -690,6 +700,22 @@ class StudioBridgeClient {
     }
 
     switch (name) {
+      case 'studio_run_audit': {
+        const key = payload.profile_id;
+        if (typeof key !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(key)
+          || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(key)
+          || typeof payload.catalog_revision !== 'number' || !Number.isSafeInteger(payload.catalog_revision)
+          || payload.catalog_revision < 0) return fail('INVALID_PAYLOAD', '审计请求无效');
+        if (payload.catalog_revision !== this.mockCatalogRevision) return fail('PROFILE_CHANGED', '工作区目录已变化');
+        if (key !== this.mockActiveProfile && !this.mockProfiles.has(key)) return fail('NOT_FOUND', '工作区不存在');
+        return ok({
+          checks: ISOLATION_CHECKS.map((check) => ({
+            check, status: 'skip', code: 'DEMO', summary: '演示模式下没有可检查的实际工作区。',
+          })),
+        });
+      }
+      case 'studio_cancel_audit':
+        return ok({ cancelled: false });
       case 'profile_list': {
         const key = payload.profile_id;
         const profile = key === this.mockActiveProfile ? this.projectedMockProfile() : this.mockProfiles.get(String(key));

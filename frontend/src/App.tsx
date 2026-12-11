@@ -8,6 +8,7 @@ import { bridgeClient, SNAPSHOT_SECTIONS, snapshotCursor, type SnapshotResponse 
 import type {
   AppearanceSettings,
   CatalogAction,
+  IsolationAudit,
   ProfileCatalog,
   EditableConfig,
   NavTab,
@@ -28,6 +29,13 @@ import { SettingsView } from './views/SettingsView';
 
 const TOAST_DURATION_MS = 3400;
 
+interface AuditRequest {
+  profileId: string;
+  revision: number;
+  epoch: string;
+  generation: number;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('desktop');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -46,6 +54,13 @@ export function App() {
   const [now, setNow] = useState(Date.now);
   const [nativeVisible, setNativeVisible] = useState(true);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const [audit, setAudit] = useState<{
+    request: AuditRequest;
+    pending: boolean;
+    result?: IsolationAudit;
+    message?: string;
+  } | null>(null);
+  const auditRequestRef = useRef<AuditRequest | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const committedRef = useRef<SnapshotResponse<RevisionedSnapshot> | null>(null);
@@ -219,6 +234,8 @@ export function App() {
       if (!sameBinding) {
         setConfig(null);
         setCatalog(null);
+        auditRequestRef.current = null;
+        setAudit(null);
         setDesktopFullscreen(false);
         setFullscreenTransitioning(false);
         fullscreenTransitioningRef.current = false;
@@ -366,6 +383,34 @@ export function App() {
       if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
     }
   }, [refresh, refreshCatalog, showNotice]);
+
+  const handleRunAudit = async (profileId: string, revision: number) => {
+    const binding = committedRef.current;
+    if (!binding || auditRequestRef.current) return;
+    const request = { profileId, revision, epoch: binding.data.snapshot_epoch, generation: binding.generation };
+    auditRequestRef.current = request;
+    setAudit({ request, pending: true });
+    const response = await bridgeClient.runAudit(profileId, revision);
+    if (auditRequestRef.current !== request) return;
+    auditRequestRef.current = null;
+    if (!mountedRef.current || request.generation !== bridgeClient.getTransportGeneration()
+      || committedRef.current?.data.snapshot_epoch !== request.epoch) return;
+    if (response.error?.code === 'PROFILE_CHANGED') void refreshCatalog();
+    setAudit({
+      request,
+      pending: false,
+      result: response.data ?? undefined,
+      message: response.ok ? undefined : response.error?.message ?? '隔离审计失败',
+    });
+  };
+
+  const handleCancelAudit = async () => {
+    const request = auditRequestRef.current;
+    if (!request) return;
+    const response = await bridgeClient.cancelAudit();
+    if (auditRequestRef.current !== request || !mountedRef.current) return;
+    if (!response.ok) showNotice(response.error?.message ?? '取消审计失败', 'danger');
+  };
 
   const handleUpdatePlanSettings = useCallback(
     async (payload: PlanSettingsPayload) => {
@@ -657,6 +702,12 @@ export function App() {
 
                 {activeTab === 'settings' && (
                   <SettingsView
+                    auditPending={audit?.pending ?? false}
+                    auditProfileId={audit?.request.profileId}
+                    auditResult={audit?.request.revision === catalog?.catalog_revision ? audit?.result : undefined}
+                    auditMessage={audit?.message}
+                    onRunAudit={handleRunAudit}
+                    onCancelAudit={handleCancelAudit}
                     key={snapshot.snapshot_epoch}
                     snapshot={snapshot}
                     catalog={catalog}

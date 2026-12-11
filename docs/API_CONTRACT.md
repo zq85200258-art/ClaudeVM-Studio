@@ -241,6 +241,25 @@ Switching requires an acknowledged native detach before writing the active ID. A
 
 ---
 
+### On-demand isolation audit
+
+| Method | Payload | Data |
+| --- | --- | --- |
+| `studio_run_audit` | `{ profile_id, catalog_revision }` | `{ checks: [{ check, status, code, summary }] }` |
+| `studio_cancel_audit` | `{}` | `{ cancelled: boolean }` |
+
+Use the desktop API or `POST /api/v1/actions/<method>`. Run only on explicit operator request. A profile can be inactive or have its RDP session disconnected. One audit can run at a time. Cancel concurrently through the separate action. `cancelled: true` acknowledges cancellation, and the pending run returns `AUDIT_CANCELLED`. A second run returns `AUDIT_BUSY`. A stale revision or a binding change returns `PROFILE_CHANGED`. Theme, plan and clipboard edits preserve the audit.
+
+Each response has nine entries in this order: `rdp_locks`, `profile_uniqueness`, `placeholders`, `guest_locale`, `guest_timezone`, `guest_clock`, `egress_boundary`, `proxied_egress` and `identity_drift`. Status is `pass`, `warn`, `fail` or `skip`. Codes are stable and summaries are fixed redacted text. An uncompleted check at the 30-second wall deadline returns `skip` with `DEADLINE`. Demo returns `skip` with `DEMO` for every check. Results are advisory and kept in memory.
+
+The compiled RDP query runs without opening an ActiveX session. Guest evidence requires a running VM and an accessible PSCredential CLIXML in the current Windows context. The locale check compares the configured route country with the guest home region, using US when the country is empty. The boundary check uses the `vm_relay` literal as the approved gateway and resolver, with unverified routes or firewall policy reported as unknown. A configured HTTPS trace uses the selected SOCKS listener once. The trace observes that host route, while the boundary check measures guest evidence separately.
+
+### Optional identity helper
+
+Run [New-IsolatedVmIdentity.ps1](../tools/New-IsolatedVmIdentity.ps1) from elevated Windows PowerShell 5.1, selecting a local VM by exact `-VmName` or `-VmId`. Use `-AdapterName` when multiple adapters exist. The default dry run returns a proposed identity. Pass `-Apply` with the VM Off to assign the chosen static MAC. To retain a reviewed candidate, pass its `-MacAddress` and `-GuestComputerName` from the dry run. Use `-CatalogPath` when Studio uses a custom configuration path.
+
+On a Running VM with the static MAC in place, use `-Apply -RenameGuest -GuestComputerName <reviewed-name> -CredentialFile <clixml-reference>` to stage and read back the guest rename. Add `-RebootGuest` to reboot and verify the active hostname. The JSON marks the hostname as `proposed`, `pending_reboot` or `verified`. Apply the verified pins through profile edit. Hostname collision checks cover catalog pins and the names observable through local inventory and Hyper-V guest data exchange. [Microsoft Hyper-V data exchange](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/integration-services-data-exchange)
+
 ## 3. VM & Embedded RDP Endpoints
 
 ### 3.1 `vm_connect()`

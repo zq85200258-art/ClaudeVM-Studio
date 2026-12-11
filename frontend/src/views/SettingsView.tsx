@@ -6,7 +6,7 @@ import { ConfirmPopover } from '../components/GlassPopover';
 import { GlassSegmented } from '../components/GlassSegmented';
 import { bridgeClient } from '../services/bridge';
 import type { AppearanceSettings, CatalogAction, CockpitSnapshot, MemoryPreset, ProfileCatalog,
-  ProfileDefinition, ThemeMode, TransportKind } from '../types/api';
+  IsolationAudit, IsolationCheck, ProfileDefinition, ThemeMode, TransportKind } from '../types/api';
 import { hasPlaintextConfigFields } from '../utils/configAi';
 import { SPRING_SURFACE } from '../utils/springs';
 
@@ -17,6 +17,12 @@ interface SettingsViewProps {
   pendingAction: string | null;
   catalog: ProfileCatalog | null;
   onCatalogAction: (action: CatalogAction, payload: Record<string, unknown>, revision: number) => Promise<boolean>;
+  auditPending: boolean;
+  auditProfileId?: string;
+  auditResult?: IsolationAudit;
+  auditMessage?: string;
+  onRunAudit: (profileId: string, revision: number) => Promise<void>;
+  onCancelAudit: () => Promise<void>;
   onChangeAppearance: (next: AppearanceSettings) => void;
   onApplyMemoryPreset: (presetId: string) => void;
   onToggleClipboard: (enabled: boolean) => void;
@@ -147,6 +153,66 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
   );
 }
 
+const CHECK_LABELS: Record<IsolationCheck, string> = {
+  rdp_locks: '远程桌面重定向',
+  profile_uniqueness: '工作区绑定唯一性',
+  placeholders: '示例值与 Bridge 登记',
+  guest_locale: '客机语言和区域',
+  guest_timezone: '客机时区',
+  guest_clock: '客机时钟',
+  egress_boundary: '网络出站边界',
+  proxied_egress: '代理出口',
+  identity_drift: '身份绑定一致性',
+};
+
+const AUDIT_STATUS = { pass: '通过', warn: '需核实', fail: '发现偏差', skip: '跳过' };
+
+function AuditSettings({
+  catalog, auditPending, auditProfileId, auditResult, auditMessage, onRunAudit, onCancelAudit,
+}: Pick<SettingsViewProps, 'catalog' | 'auditPending' | 'auditProfileId' | 'auditResult'
+  | 'auditMessage' | 'onRunAudit' | 'onCancelAudit'>) {
+  const [selection, setSelection] = useState('');
+  const [cancelling, setCancelling] = useState(false);
+  if (!catalog) return null;
+  const selected = catalog.profiles.some(({ id }) => id === selection) ? selection : catalog.active_profile_id;
+  const audited = catalog.profiles.find(({ id }) => id === auditProfileId);
+
+  return (
+    <section className="glass-surface glass-card profile-settings">
+      <div className="card-head">
+        <div className="card-title"><ShieldCheck size={17} color="var(--accent)" /> 隔离审计</div>
+      </div>
+      <div className="profile-entry">
+        <label>工作区{' '}
+          <select value={selected} disabled={auditPending} onChange={(event) => setSelection(event.target.value)}>
+            {catalog.profiles.map(({ id, profile_name }) => <option key={id} value={id}>{profile_name}</option>)}
+          </select>
+        </label>
+        <button type="button" className="btn btn-sm" disabled={auditPending}
+          onClick={() => void onRunAudit(selected, catalog.catalog_revision)}>运行审计</button>
+        <button type="button" className="btn btn-sm" disabled={!auditPending || cancelling} onClick={() => {
+          setCancelling(true);
+          void onCancelAudit().finally(() => setCancelling(false));
+        }}>取消审计</button>
+      </div>
+      <div role="status">
+        {auditPending && <p className="profile-hint">正在收集只读证据，最长 30 秒。</p>}
+        {auditMessage && <p className="profile-hint">{auditMessage}</p>}
+        {auditResult && audited && <p className="profile-hint">{audited.profile_name} · 审计结果</p>}
+      </div>
+      {auditResult && audited && (
+        <ul aria-label="审计结果">
+          {auditResult.checks.map(({ check, status, summary }) => (
+            <li className="profile-entry" key={check}>
+              <div><strong>{CHECK_LABELS[check]} · {AUDIT_STATUS[status]}</strong><small>{summary}</small></div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function SettingsView({
   snapshot,
   appearance,
@@ -154,6 +220,12 @@ export function SettingsView({
   pendingAction,
   catalog,
   onCatalogAction,
+  auditPending,
+  auditProfileId,
+  auditResult,
+  auditMessage,
+  onRunAudit,
+  onCancelAudit,
   onChangeAppearance,
   onApplyMemoryPreset,
   onToggleClipboard,
@@ -167,6 +239,8 @@ export function SettingsView({
     <div className="view-scroll">
       <div className="card-grid">
         <ProfileSettings catalog={catalog} pendingAction={pendingAction} onCatalogAction={onCatalogAction} />
+        <AuditSettings catalog={catalog} auditPending={auditPending} auditProfileId={auditProfileId}
+          auditResult={auditResult} auditMessage={auditMessage} onRunAudit={onRunAudit} onCancelAudit={onCancelAudit} />
         <section className="glass-surface glass-card">
           <div className="card-head">
             <div className="card-title">

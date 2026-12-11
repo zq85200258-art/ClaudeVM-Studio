@@ -18,6 +18,7 @@ from .common import BackendError, as_dict, iso_utc, parse_time, read_json, read_
 from .config_store import (
     _catalog_collisions, canonical_host, canonical_ip, canonical_mac, canonical_path, canonical_task,
 )
+from .isolation_audit import AuditBinding, AuditOperation, changed, inspect_isolation, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, with_rdp
 
@@ -49,6 +50,8 @@ class LiveBackend:
         self._restarting = False
         self._config, self._path, self._demo = store.current()
         self._catalog_bound = bool(store.is_catalog)
+        self._audit_binding = AuditBinding.from_store(store)
+        self._audit_operation = None
         self._active_profile = store.active_profile()
         self._telemetry_scope = store.gateway_telemetry_scope()
         self._profile_gen = 0
@@ -73,6 +76,8 @@ class LiveBackend:
         with self._state_lock:
             self._stopped.set()
             self._invalidate_route()
+            if self._audit_operation is not None:
+                self._audit_operation.cancel()
         self._wake.set()
         self._medium_wake.set()
         deadline = monotonic() + 2
@@ -352,6 +357,44 @@ class LiveBackend:
                     self._state.require_epoch(epoch)
             return self._save_config(patch)
 
+    def studio_run_audit(self, profile_id, catalog_revision):
+        with self._state_lock:
+            binding = self._audit_binding
+            profile = binding.select(profile_id, catalog_revision)
+            if self._switching or self._stopped.is_set():
+                raise changed()
+            if binding.demo:
+                return report()
+            if self._audit_operation is not None:
+                raise BackendError("AUDIT_BUSY", "An isolation audit is already running.")
+            operation = self._audit_operation = AuditOperation()
+            generation = self._profile_gen
+
+        try:
+            result = operation.run(lambda: inspect_isolation(binding, profile, operation, self._read_selected_bridge))
+            with self._state_lock:
+                if generation != self._profile_gen or not binding.same_topology(self._audit_binding):
+                    raise changed()
+                if operation.reason == "AUDIT_CANCELLED":
+                    raise BackendError("AUDIT_CANCELLED", "The isolation audit was cancelled.")
+                return result
+        finally:
+            with self._state_lock:
+                self._audit_operation = None
+
+    def studio_cancel_audit(self):
+        with self._state_lock:
+            if self._audit_operation is None or self._audit_operation.reason is not None:
+                return {"cancelled": False}
+            self._audit_operation.cancel()
+            return {"cancelled": True}
+
+    def _set_audit_binding(self, binding):
+        # Caller holds the state lock. Cosmetic edits keep the current operation.
+        if self._audit_operation is not None and not binding.same_topology(self._audit_binding):
+            self._audit_operation.cancel("PROFILE_CHANGED")
+        self._audit_binding = binding
+
     def _quiesce_profile(self, candidate, _previous):
         projection = {key: value for key, value in candidate["bridge"].items() if key != "locked_dir"}
         self._candidate_bridge = BridgeAdapter(projection, self.store.write_base)
@@ -359,6 +402,8 @@ class LiveBackend:
             self._switching = True
             self._profile_gen += 1
             self._invalidate_route()
+            if self._audit_operation is not None:
+                self._audit_operation.cancel("PROFILE_CHANGED")
         try:
             if self._desktop:
                 self.dock.quiesce()
@@ -372,6 +417,7 @@ class LiveBackend:
         active = self.store.active_profile()
         telemetry_scope = self.store.gateway_telemetry_scope()
         fresh = snapshot_for(config, path.name, "live")
+        audit_binding = AuditBinding.from_store(self.store)
         adapter = self._candidate_bridge or BridgeAdapter(config["bridge"], path.parent)
         self._candidate_bridge = None
         with self._state_lock:
@@ -381,6 +427,7 @@ class LiveBackend:
             self._active_profile = active
             self._telemetry_scope = telemetry_scope
             self._catalog_bound = True
+            self._set_audit_binding(audit_binding)
             self._state = SnapshotState(fresh)
             self._snapshot = self._state.values
             self._bridge_adapter = adapter
@@ -457,7 +504,9 @@ class LiveBackend:
                 except BackendError:
                     self._publish_rdp({"connection_state": -1, "status_text": "RDP disconnect failed", "resolution": ""})
         fresh = snapshot_for(config, path.name, "live")
+        audit_binding = AuditBinding.from_store(self.store)
         with self._state_lock:
+            self._set_audit_binding(audit_binding)
             binding_changed = demo != self._demo or path.parent != self._path.parent
             for section in self._blocks:
                 changed = binding_changed or config[section] != self._config[section]

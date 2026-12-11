@@ -78,8 +78,23 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual(backend.snapshot()["snapshot_epoch"], old_epoch)
         self.assertEqual(read_json(self.base / "profile.json")["active_profile_id"], "default")
 
+        started = Event()
+        responses = []
+
+        def inspect(_binding, audited, operation, _installed):
+            self.assertEqual(audited["id"], "other")
+            started.set()
+            operation.done.wait(2)
+
         old_gen = backend._profile_gen
-        result = api.switch_profile(request)
+        with patch("backend.live_backend.inspect_isolation", side_effect=inspect):
+            worker = Thread(target=lambda: responses.append(api.studio_run_audit(request)), daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(1))
+            result = api.switch_profile(request)
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(responses[0]["error"]["code"], "PROFILE_CHANGED")
         self.assertTrue(result["ok"], result)
         fresh = result["data"]
         self.assertNotEqual(fresh["snapshot_epoch"], old_epoch)
@@ -101,6 +116,73 @@ class LiveBackendTests(unittest.TestCase):
         power.assert_called_once_with("start")
         self.assertEqual(dock.connect.call_args.args[0]["vm_id"], second_id)
         self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "connected")
+
+    def test_audit_is_click_only_and_cosmetic_actions_keep_the_run(self):
+        started, release = Event(), Event()
+        responses = []
+
+        def inspect(_binding, _profile, token, _installed):
+            started.set()
+            release.wait(3)
+            token.record("rdp_locks", "RDP_GUEST_UNKNOWN")
+
+        with patch.object(LiveBackend, "_work"), patch.object(LiveBackend, "_work_medium"):
+            backend = LiveBackend(self.store)
+        self.addCleanup(backend.close)
+        self.addCleanup(release.set)
+        api = BackendAPI(backend)
+        request = {"profile_id": "default", "catalog_revision": 0}
+        with patch("backend.live_backend.inspect_isolation", side_effect=inspect) as probe:
+            self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "disconnected")
+            self.assertEqual(api.studio_run_audit({**request, "catalog_revision": 1})["error"]["code"], "PROFILE_CHANGED")
+            probe.assert_not_called()
+            with backend._action_lock:
+                worker = Thread(target=lambda: responses.append(api.studio_run_audit(request)), daemon=True)
+                worker.start()
+                self.assertTrue(started.wait(1))
+            self.assertEqual(api.studio_run_audit(request)["error"]["code"], "AUDIT_BUSY")
+            self.assertTrue(api.save_config({"ui": {"theme": "dark"}})["ok"])
+            self.assertTrue(api.save_config({"bridge": {"plan": {"label": "Fixture"}}})["ok"])
+            self.assertTrue(api.vm_toggle_clipboard({"enabled": False})["ok"])
+            self.assertTrue(api.vm_disconnect()["ok"])
+            self.assertTrue(worker.is_alive())
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(responses[0]["ok"], responses[0])
+        self.assertEqual(responses[0]["data"]["checks"][0]["code"], "RDP_GUEST_UNKNOWN")
+        self.assertEqual(api.studio_cancel_audit()["data"], {"cancelled": False})
+
+    def test_audit_cancel_and_probe_failure_leave_profile_actions_usable(self):
+        started, release = Event(), Event()
+        responses = []
+
+        def inspect(_binding, _profile, operation, _installed):
+            started.set()
+            release.wait(2)
+            operation.record("rdp_locks", "RDP_LOCKED")
+
+        with patch.object(LiveBackend, "_work"), patch.object(LiveBackend, "_work_medium"):
+            backend = LiveBackend(self.store)
+        self.addCleanup(backend.close)
+        self.addCleanup(release.set)
+        api = BackendAPI(backend)
+        request = {"profile_id": "default", "catalog_revision": 0}
+        with patch("backend.live_backend.inspect_isolation", side_effect=inspect):
+            worker = Thread(target=lambda: responses.append(api.studio_run_audit(request)), daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(1))
+            self.assertEqual(api.studio_cancel_audit()["data"], {"cancelled": True})
+            worker.join(1)
+            release.set()
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(responses[0]["error"]["code"], "AUDIT_CANCELLED")
+        with patch("backend.live_backend.inspect_isolation", side_effect=RuntimeError("private diagnostics")):
+            error = api.studio_run_audit(request)["error"]
+            self.assertEqual(error["code"], "AUDIT_UNAVAILABLE")
+            self.assertNotIn("private", error["message"])
+        self.assertTrue(api.profile_list()["ok"])
+        self.assertTrue(api.vm_disconnect()["ok"])
 
     def test_installed_bridge_is_selected_by_profile_pin_and_rejects_route_mismatch(self):
         self.store.catalog_edit("migrate", 0)

@@ -67,6 +67,21 @@ class MockApiTests(unittest.TestCase):
             self.assertIsNone(payload.default)
             self.error(getattr(self.api, name)([]), "INVALID_PAYLOAD")
 
+    def test_isolation_audit_envelopes_validate_target_and_demo_evidence(self):
+        from backend.isolation_audit import CHECKS
+
+        self.error(self.api.studio_run_audit(), "INVALID_PAYLOAD")
+        self.error(self.api.studio_run_audit({"profile_id": "default", "catalog_revision": True}), "INVALID_PAYLOAD")
+        self.error(self.api.studio_run_audit({"profile_id": "default", "catalog_revision": 1}), "PROFILE_CHANGED")
+        self.error(self.api.studio_run_audit({"profile_id": "missing", "catalog_revision": 0}), "NOT_FOUND")
+        result = self.success(self.api.studio_run_audit({"profile_id": "default", "catalog_revision": 0}))
+        self.assertEqual(set(result), {"checks"})
+        self.assertEqual([row["check"] for row in result["checks"]], list(CHECKS))
+        for row in result["checks"]:
+            self.assertEqual(set(row), {"check", "status", "code", "summary"})
+            self.assertEqual((row["status"], row["code"]), ("skip", "DEMO"))
+        self.assertEqual(self.success(self.api.studio_cancel_audit()), {"cancelled": False})
+
     def test_snapshot_and_config_schema(self):
         snapshot = self.success(self.api.get_snapshot())
         config = self.success(self.api.get_config())

@@ -109,6 +109,20 @@ class HttpTests(unittest.TestCase):
         })
         self.assertTrue(hidden["data"]["hidden_ack"])
 
+    def test_audit_actions_share_http_payload_and_origin_rules(self):
+        payload = {"profile_id": "default", "catalog_revision": 0}
+        url = "actions/studio_run_audit"
+        status, _, response = self.request("POST", url, payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(response["ok"])
+        self.assertEqual(len(response["data"]["checks"]), 9)
+        self.assertEqual(self.request("POST", url, {**payload, "catalog_revision": -1})[2]["error"]["code"],
+                         "INVALID_PAYLOAD")
+        self.assertEqual(self.request("POST", url, payload, headers={"Origin": "https://example.invalid"})[0], 403)
+        status, _, response = self.request("POST", "actions/studio_cancel_audit", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(response["data"], {"cancelled": False})
+
     def test_cors_preflight_echoes_exact_allowlist(self):
         for origin in ("http://localhost:5173", f"http://{LOOPBACK}:5173", "https://example.invalid"):
             with self.subTest(origin=origin):

@@ -6,6 +6,7 @@ from time import time
 from .adapters.bridge import bridge_snapshot
 from .adapters.services import service_snapshot
 from .common import BackendError, iso_utc
+from .isolation_audit import AuditBinding, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, with_rdp
 
@@ -112,6 +113,14 @@ class MockBackend:
 
             self.store.catalog_edit(operation, revision, before_commit=before_commit, **options)
             return self.snapshot() if operation == "switch" else self.store.profile_list()
+
+    def studio_run_audit(self, profile_id, catalog_revision):
+        with self._lock:
+            AuditBinding.from_store(self.store).select(profile_id, catalog_revision)
+            return report()
+
+    def studio_cancel_audit(self):
+        return {"cancelled": False}
 
     def _reset_binding(self):
         self.dock.quiesce()

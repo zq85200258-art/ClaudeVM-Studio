@@ -556,6 +556,21 @@ class AdapterTests(unittest.TestCase):
             "PSModulePath": str(expected.parent / "Modules"), "STUDIO_VM_NAME": "Demo",
         })
 
+    def test_audit_powershell_uses_fixed_launcher_and_stdin_under_the_job(self):
+        from backend.adapters.windows import audit_powershell
+        from backend.isolation_audit import AuditOperation, GUEST_EVIDENCE
+
+        operation = AuditOperation()
+        deadline = operation.deadline()
+        with patch("backend.adapters.windows.run_job", return_value="{}") as run:
+            self.assertEqual(audit_powershell(GUEST_EVIDENCE, operation=operation, deadline=deadline), "{}")
+        command, environment = run.call_args.args
+        self.assertLess(len(command[-1]), 4096)
+        self.assertEqual(run.call_args.kwargs["input_data"], GUEST_EVIDENCE.encode("utf-8"))
+        self.assertIs(run.call_args.kwargs["operation"], operation)
+        self.assertEqual(run.call_args.kwargs["deadline"], deadline)
+        self.assertNotIn("CLAUDEVM_HTTP_TOKEN", environment)
+
     def trace_sockets(self):
         raw, tls = MagicMock(), MagicMock()
         raw.__enter__.return_value = raw
