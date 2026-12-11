@@ -99,7 +99,7 @@ Explores aggressive designs for letting Claude Code / Claude Desktop inside the 
 - **Airlock Bypass & Host Identity Leakage**: Direct shares leak non-ASCII comments/filenames, real host paths/usernames, `.env` secrets, `git log` timezone offsets, NTFS owner SIDs, and `Zone.Identifier` ADS into guest Claude sessions.
 - **Data Loss & Concurrency**: Requires a dedicated throwaway `git worktree` (never the dirty primary checkout), explicit host diff approval, sharing-violation conflict handling, and a non-admin broker (never reusing the privileged `SYSTEM` job daemon).
 
-Read the full specification, threat model, and mandatory prototype guardrails in [rfcs/0001-host-direct-edit.md](rfcs/0001-host-direct-edit.md) or browse [rfcs/README.md](rfcs/README.md).
+Read the full specification, threat model, and mandatory prototype guardrails in [rfcs/0001-host-direct-edit.md](rfcs/0001-host-direct-edit.md), review the v2 hardening/multi-profile engineering plan in [rfcs/0002-v2-hardening-and-multi-profile.md](rfcs/0002-v2-hardening-and-multi-profile.md), or read the deferred L3 WireGuard SNAT TCP-alignment concept in [rfcs/0003-l3-wireguard-snat-tcp-alignment.md](rfcs/0003-l3-wireguard-snat-tcp-alignment.md) (all indexed in [rfcs/README.md](rfcs/README.md)).
 
 ## Documentation
 
