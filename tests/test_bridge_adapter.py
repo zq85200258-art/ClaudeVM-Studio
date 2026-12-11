@@ -1,3 +1,4 @@
+import os
 import unittest
 from os import utime
 from pathlib import Path
@@ -334,6 +335,52 @@ class BridgeAdapterTests(unittest.TestCase):
         self.assertIsNone(quota["source_kind"])
         self.assertIsNone(quota["sampled_at"])
 
+    def test_call_history_prefers_collection_and_limits_future_clock_skew(self):
+        path = self.put("call_history_file", {
+            "ts": self.now,
+            "history_coverage_since_utc": iso_utc(self.now - 86400),
+            "updated_at": iso_utc(self.now),
+            "calls": [
+                {"ts": self.now - 604800}, {"ts": self.now - 604801},
+                {"ts": self.now - 18000}, {"ts": self.now + 5}, {"ts": self.now + 6},
+                {"ts": "invalid", "extra": iso_utc(self.now)},
+            ],
+        })
+        quota = self.adapter.snapshot()["quota"]
+        self.assertEqual(quota["five_hour"]["calls_count"], 2)
+        self.assertEqual(quota["weekly"]["calls_count"], 3)
+        self.assertEqual(quota["local_guard"]["cooldown_remaining_sec"], self.config["plan"]["cooldown_sec"])
+        atomic_json(path, {"history_coverage_since_utc": iso_utc(self.now), "updated_at": self.now,
+                           "metadata": {"timestamp": self.now}})
+        self.assertEqual(self.adapter.snapshot()["quota"]["weekly"]["calls_count"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows file sharing")
+    def test_real_sharing_retries_write_and_keeps_only_last_good_input_on_read(self):
+        import _winapi
+
+        heartbeat = iso_utc(self.now - 55)
+        status = self.put("status_file", {"heartbeat_at": heartbeat, "queues": {"queued": 2}})
+        self.put("call_history_file", {"calls": [{"ts": self.now - 30}]})
+        self.assertTrue(self.adapter.snapshot()["daemon_healthy"])
+        with status.open("rb") as reader:
+            with patch("backend.common.sleep", side_effect=lambda _: reader.close()) as delay:
+                atomic_json(status, {"heartbeat_at": heartbeat, "queues": {"queued": 3}})
+            delay.assert_called_once_with(0.02)
+        self.assertEqual(self.adapter.snapshot()["queues"]["queued"], 3)
+
+        handle = _winapi.CreateFile(str(status), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            self.put("call_history_file", {"calls": [{"ts": self.now + 1}, {"ts": self.now + 2}]})
+            with patch("backend.common.sleep") as delay, patch("backend.adapters.bridge.time", return_value=self.now + 6):
+                snapshot = self.adapter.snapshot()
+            self.assertEqual([call.args[0] for call in delay.call_args_list], [0.02, 0.03, 0.04, 0.05])
+            self.assertTrue(snapshot["daemon_stale"])
+            self.assertEqual(snapshot["heartbeat_age_sec"], 61)
+            self.assertEqual(snapshot["queues"]["queued"], 3)
+            self.assertEqual(snapshot["quota"]["five_hour"]["calls_count"], 2)
+        finally:
+            _winapi.CloseHandle(handle)
+
     def test_transient_sharing_violation_reuses_last_sample_only_for_same_binding(self):
         status = self.put("status_file", {"official_usage": {"five_hour": {"used_percent": 27}}})
         before = self.adapter.snapshot()
@@ -424,6 +471,17 @@ class BridgeAdapterTests(unittest.TestCase):
                         operation()
                     self.assertEqual(raised.exception.code, "CONFIG_INVALID")
         self.assertFalse((self.base / "outside.json").exists())
+
+    def test_studio_actions_preserve_mcp_owned_history_and_lock(self):
+        for name in ("call_history.json", "client.lock"):
+            path = self.adapter.root / "state" / name
+            atomic_json(path, {"fixture": True})
+            for field, action in (("circuit_breaker_file", self.adapter.reset_breaker),
+                                  ("sessions_file", lambda: self.adapter.reset_session("*"))):
+                self.config[field] = f"state/{name}"
+                with self.subTest(field=field, name=name), self.assertRaises(BackendError):
+                    action()
+                self.assertEqual(read_json(path), {"fixture": True})
 
     def test_bridge_cannot_write_project_code_or_config(self):
         targets = ("backend/state.json", "native/state.json", "config.example.json", "config.local.json")

@@ -5,16 +5,19 @@ Pure Python 3.12 stdlib JSON-RPC 2.0 stdio server (protocolVersion 2024-11-05).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import datetime as dt
+import hashlib
 import json
 import locale
+import math
 import os
 from pathlib import Path, PurePosixPath
 import random
 import re
 import secrets
-import shutil
+import stat
 import socket
 import subprocess
 import sys
@@ -60,6 +63,10 @@ POLL_GRACE_SEC = 45.0
 RATE_LIMIT_COOLDOWN_SEC = 1800.0
 CALL_WINDOW_1H_SEC = 3600.0
 CALL_WINDOW_5H_SEC = 18000.0
+CALL_RETENTION_SEC = 604800
+CALL_CLOCK_SKEW_SEC = 5
+STAGED_SWEEP_INTERVAL_SEC = 3600
+PRODUCED_JOB_ID = re.compile(r"job-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}")
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -84,12 +91,23 @@ def _parse_iso_utc(ts: Any) -> dt.datetime | None:
     s = re.sub(r"(\.\d{6})\d+", r"\1", s)
     try:
         parsed = dt.datetime.fromisoformat(s)
-    except ValueError:
+        return parsed.replace(tzinfo=parsed.tzinfo or dt.timezone.utc).astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
 
+
+def _call_age(value: Any, now: float) -> float | None:
+    try:
+        if isinstance(value, str):
+            parsed = _parse_iso_utc(value)
+            value = parsed.timestamp() if parsed else None
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return None
+        age = now - value
+    except (OverflowError, OSError):
+        return None
+    # Treat a call up to five seconds ahead of this clock as occurring now.
+    return max(0.0, age) if age >= -CALL_CLOCK_SKEW_SEC else None
 
 def _blocked_host_prefixes() -> tuple[Path, ...]:
     raw_prefixes: list[str] = [r"C:\Windows", r"C:\ProgramData"]
@@ -121,20 +139,43 @@ def _path_is_under(path: Path, parent: Path) -> bool:
     return p_norm.startswith(par_norm + os.sep) or p_norm.startswith(par_norm + "/")
 
 
+def _retry_sharing(operation, *values):
+    for attempt in range(5):
+        try:
+            return operation(*values)
+        except OSError as exc:
+            if attempt == 4 or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(0.02 + attempt * 0.01)
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     payload = json.dumps(data, ensure_ascii=True, indent=2)
+    owned = False
     try:
-        tmp.write_text(payload, encoding="ascii")
-        os.replace(tmp, path)
+        with tmp.open("x", encoding="ascii") as stream:
+            owned = True
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _retry_sharing(os.replace, tmp, path)
     finally:
-        if tmp.exists():
+        if owned:
             try:
-                tmp.unlink()
+                tmp.unlink(missing_ok=True)
             except OSError:
                 pass
 
+
+def _read_call_history(path: Path) -> dict:
+    # Sharing failures must not turn existing rolling quota inputs into an empty history.
+    try:
+        history = json.loads(_retry_sharing(path.read_text, "utf-8"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    return history if isinstance(history, dict) else {}
 
 def _read_json_safe(path: Path) -> Any | None:
     if not path.is_file():
@@ -153,32 +194,136 @@ def _tcp_listening(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
-def _pid_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    if pid == os.getpid():
-        return True
-    if os.name == "nt":
-        import ctypes
+_LOCAL_PROCESS_CREATION = time.time_ns() // 100
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
+
+def _process_identity(pid: int) -> tuple[bool | None, int | None]:
+    """Return liveness and creation ticks from one process handle, or unknown on denial."""
+    if os.name != "nt":
         try:
-            exit_code = ctypes.c_ulong()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return exit_code.value == STILL_ACTIVE
-            return False
-        finally:
-            kernel32.CloseHandle(handle)
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False, None
+        except OSError:
+            return None, None
+        return True, _LOCAL_PROCESS_CREATION if pid == os.getpid() else None
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x101000, False, pid)
+    if not handle:
+        return (False if ctypes.get_last_error() == 87 else None), None
     try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
+        created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in (created, exited, kernel_time, user_time))):
+            return None, None
+        wait = kernel.WaitForSingleObject(handle, 0)
+        if wait != 258:  # WAIT_TIMEOUT means the process is still running.
+            return (False if wait == 0 else None), None
+        return True, (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _lock_owner_liveness(record: Any) -> bool | None:
+    if not isinstance(record, dict):
+        return None
+    pid = record.get("pid")
+    if not _is_strict_int(pid) or not 0 < pid <= 2**31 - 1:
+        return None
+    live, creation = _process_identity(pid)
+    recorded = record.get("process_creation_time_100ns")
+    job_id = record.get("job_id")
+    token = record.get("ownership_token")
+    if (live is True and creation is not None and _is_strict_int(recorded) and recorded > 0
+            and isinstance(job_id, str) and PRODUCED_JOB_ID.fullmatch(job_id)
+            and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token)):
+        return creation == recorded
+    return live
+
+
+@contextmanager
+def _lock_transition(state_dir: Path):
+    """Serialize client lock creation and compare-before-delete across MCP processes."""
+    if os.name != "nt":
+        import fcntl
+
+        fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.ReleaseMutex.restype = kernel.CloseHandle.restype = wintypes.BOOL
+    # Hash the canonical path string to keep the mutex name valid for every local root.
+    root_key = hashlib.sha256(os.fsencode(os.path.normcase(state_dir.resolve()))).hexdigest()
+    mutex = kernel.CreateMutexW(None, False, f"Global\\ClaudeVMBridgeClient-{root_key}")
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        wait = kernel.WaitForSingleObject(mutex, 2000)
+        if wait not in (0, 128):  # WAIT_OBJECT_0 or WAIT_ABANDONED
+            raise OSError("Could not serialize the Bridge client lock.")
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(mutex)
+    finally:
+        kernel.CloseHandle(mutex)
+
+
+def _plain_stat(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Reparse point in Bridge cleanup path.")
+    return info
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_size
+
+
+def _observe_descriptor(path: Path, max_bytes: int = 12 * 1024 * 1024):
+    if gate.has_reparse_in_hierarchy(path.parent):
+        raise ValueError("Unsafe Bridge descriptor directory.")
+    info = _plain_stat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+        raise ValueError("Expected a bounded regular Bridge descriptor.")
+    with path.open("rb") as stream:
+        if _file_identity(os.fstat(stream.fileno())) != _file_identity(info):
+            raise ValueError("Bridge descriptor changed during open.")
+        data = stream.read(info.st_size + 1)
+    if _file_identity(_plain_stat(path)) != _file_identity(info):
+        raise ValueError("Bridge descriptor changed during read.")
+    return _file_identity(info), data
+
+def _unlink_observed_descriptor(path: Path, observation, max_bytes: int) -> bool:
+    if _observe_descriptor(path, max_bytes) != observation:
         return False
+    path.unlink()
+    return True
 
 
 def _schema(properties: dict[str, Any], *required: str) -> dict[str, Any]:
@@ -375,6 +520,8 @@ class ClaudeVMBridgeServer:
         self.rate_limit_cooldown_sec = rate_limit_cooldown_sec
         self.max_calls_1h = policy["budget_1h_max"] if max_calls_1h is None else max_calls_1h
         self.max_calls_5h = policy["budget_5h_max"] if max_calls_5h is None else max_calls_5h
+        self._owned_lock = None
+        self._next_staged_sweep = 0.0
 
     def _ensure_dirs(self) -> None:
         for d in (
@@ -420,23 +567,12 @@ class ClaudeVMBridgeServer:
         return healthy, stale, age
 
     def _get_call_budget_counts(self) -> tuple[int, int]:
-        history = _read_json_safe(self.state_dir / "call_history.json")
-        if not isinstance(history, dict):
-            return 0, 0
-        calls = history.get("calls")
-        if not isinstance(calls, list):
-            return 0, 0
+        calls = _read_call_history(self.state_dir / "call_history.json").get("calls")
         now = time.time()
-        c_1h = 0
-        c_5h = 0
-        for item in calls:
-            if not isinstance(item, dict):
-                continue
-            ts = item.get("ts")
-            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-                continue
-            age = now - float(ts)
-            if age <= CALL_WINDOW_5H_SEC:
+        c_1h = c_5h = 0
+        for item in calls if isinstance(calls, list) else ():
+            age = _call_age(item.get("ts"), now) if isinstance(item, dict) else None
+            if age is not None and 0 <= age <= CALL_WINDOW_5H_SEC:
                 c_5h += 1
                 if age <= CALL_WINDOW_1H_SEC:
                     c_1h += 1
@@ -448,13 +584,14 @@ class ClaudeVMBridgeServer:
         last_call = _read_json_safe(self.state_dir / "last_call.json")
         sessions = _read_json_safe(self.state_dir / "sessions.json")
         circuit_breaker = _read_json_safe(self.state_dir / "circuit_breaker.json")
-        lock_path = self.state_dir / "client.lock"
-        lock_info = _read_json_safe(lock_path) if lock_path.is_file() else None
-        lock_active = (
-            bool(lock_info and _is_strict_int(lock_info.get("pid")) and _pid_alive(lock_info["pid"]))
-            if lock_path.is_file()
-            else False
-        )
+        try:
+            self.state_dir.lstat()
+            _, lock_bytes = _observe_descriptor(self.state_dir / "client.lock", 4096)
+            lock_active = _lock_owner_liveness(json.loads(lock_bytes)) is not False
+        except FileNotFoundError:
+            lock_active = False
+        except (OSError, ValueError, RecursionError):
+            lock_active = True
         calls_1h, calls_5h = self._get_call_budget_counts()
 
         seconds_since_last: float | None = None
@@ -695,78 +832,153 @@ class ClaudeVMBridgeServer:
             )
 
     def _acquire_lock(self, job_id: str) -> Path:
+        if not PRODUCED_JOB_ID.fullmatch(job_id):
+            raise ValueError("Expected a producer job ID.")
         self._ensure_dirs()
         self._check_active_vm_jobs()
         lock_path = self.state_dir / "client.lock"
-        lock_payload = json.dumps(
-            {"pid": os.getpid(), "job_id": job_id, "acquired_at": _utc_iso()},
-            ensure_ascii=True,
-        ).encode("ascii")
+        pid = os.getpid()
+        live, creation = _process_identity(pid)
+        if live is not True or creation is None:
+            raise OSError("Could not identify the Bridge client process.")
+        payload = json.dumps({
+            "pid": pid,
+            "process_creation_time_100ns": creation,
+            "ownership_token": secrets.token_hex(16),
+            "job_id": job_id,
+            "acquired_at": _utc_iso(),
+        }).encode("ascii")
 
-        for attempt in range(2):
-            try:
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with _lock_transition(self.state_dir):
+            for attempt in range(2):
                 try:
-                    os.write(fd, lock_payload)
-                finally:
-                    os.close(fd)
-                # Re-check active VM jobs after acquiring lock to prevent race.
-                try:
-                    self._check_active_vm_jobs()
-                except ToolExecutionError:
-                    self._release_lock(lock_path, job_id)
-                    raise
-                return lock_path
-            except FileExistsError:
-                try:
-                    lock_age = max(0.0, time.time() - lock_path.stat().st_mtime)
-                except OSError:
-                    lock_age = 0.0
-
-                existing = _read_json_safe(lock_path)
-                if existing is None:
-                    # Guard against 0-byte TOCTOU race while another process is writing the lock file.
-                    if attempt == 0 and lock_age >= self.lock_min_stale_age_sec:
-                        try:
-                            lock_path.unlink()
-                            continue
-                        except OSError:
-                            pass
-                    raise ToolExecutionError(
-                        {
-                            "error": "single_flight_locked",
-                            "message": "Another claude-vm job is currently initializing state/client.lock. Wait for it to finish.",
-                            "lock_info": None,
-                        }
-                    )
-
-                existing_pid = existing.get("pid") if isinstance(existing, dict) else None
-                pid_live = _is_strict_int(existing_pid) and _pid_alive(existing_pid)
-                if attempt == 0 and not pid_live:
-                    if isinstance(existing, dict) or lock_age >= self.lock_min_stale_age_sec:
-                        try:
-                            lock_path.unlink()
-                            continue
-                        except OSError:
-                            pass
-                raise ToolExecutionError(
-                    {
+                    with lock_path.open("xb") as stream:
+                        stream.write(payload)
+                except FileExistsError:
+                    if attempt == 0 and self._reap_stale_lock(lock_path):
+                        continue
+                    raise ToolExecutionError({
                         "error": "single_flight_locked",
-                        "message": "Another claude-vm job is currently in flight (state/client.lock active). Wait for it to finish.",
-                        "lock_info": existing,
-                    }
-                )
-        raise ToolExecutionError({"error": "single_flight_locked", "message": "Unable to acquire state/client.lock"})
+                        "message": "Another claude-vm job owns state/client.lock. Wait for it to finish.",
+                    }) from None
+                observation = _observe_descriptor(lock_path, 4096)
+                if observation[1] != payload:
+                    raise OSError("The newly created Bridge client lock changed.")
+                self._owned_lock = job_id, observation
+                break
 
-    def _release_lock(self, lock_path: Path | None, job_id: str | None = None) -> None:
-        if lock_path is None or not lock_path.exists():
-            return
-        if job_id is not None:
-            lock_info = _read_json_safe(lock_path)
-            if not isinstance(lock_info, dict) or lock_info.get("job_id") != job_id:
-                return
         try:
-            lock_path.unlink()
+            self._check_active_vm_jobs()
+        except (OSError, ToolExecutionError):
+            self._release_lock(lock_path, job_id)
+            raise
+        return lock_path
+
+    def _reap_stale_lock(self, lock_path: Path) -> bool:
+        try:
+            observation = _observe_descriptor(lock_path, 4096)
+            identity, data = observation
+            if not data:
+                # A legacy client can briefly expose an empty lock while writing it.
+                stale = time.time() - identity[3] / 1e9 >= self.lock_min_stale_age_sec
+            else:
+                stale = _lock_owner_liveness(json.loads(data)) is False
+            if stale:
+                return _retry_sharing(_unlink_observed_descriptor, lock_path, observation, 4096)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError, RecursionError):
+            pass
+        return False
+
+    def _owns_lock(self, lock_path: Path, job_id: str) -> bool:
+        owned = self._owned_lock
+        try:
+            return bool(owned and owned[0] == job_id and _observe_descriptor(lock_path, 4096) == owned[1])
+        except (OSError, ValueError):
+            return False
+
+    def _release_lock(self, lock_path: Path | None, job_id: str) -> None:
+        if lock_path is None:
+            return
+        try:
+            with _lock_transition(self.state_dir):
+                owned = self._owned_lock
+                if owned and owned[0] == job_id:
+                    _retry_sharing(_unlink_observed_descriptor, lock_path, owned[1], 4096)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self._owned_lock and self._owned_lock[0] == job_id:
+                self._owned_lock = None
+
+    def _job_is_inactive(self, job_id: str) -> bool:
+        # Claim is an atomic queue-to-running move. Check the source first.
+        for directory in (self.queued_dir, self.running_dir):
+            if gate.has_reparse_in_hierarchy(directory):
+                return False
+            try:
+                (directory / f"{job_id}.json").lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        return True
+
+    def _withdraw_queued_job(self, lock_path: Path, job_id: str, record: dict) -> None:
+        path = self.queued_dir / f"{job_id}.json"
+        try:
+            observation = _observe_descriptor(path)
+            if json.loads(observation[1]) == record and self._owns_lock(lock_path, job_id):
+                if _observe_descriptor(path) == observation:
+                    path.unlink()
+        except (OSError, ValueError, RecursionError):
+            # A successful claim or uncertain observation leaves the descriptor with the daemon.
+            pass
+
+    def _remove_staging(self, job_id: str) -> None:
+        if not PRODUCED_JOB_ID.fullmatch(job_id) or not self._job_is_inactive(job_id):
+            return
+        path = self.staged_dir / job_id
+        if gate.has_reparse_in_hierarchy(path) or not stat.S_ISDIR(_plain_stat(path).st_mode):
+            return
+        # Inspect the whole tree before deletion and never enumerate a reparse entry.
+        entries = [path]
+        for entry in entries:
+            if gate.has_reparse_in_hierarchy(entry):
+                return
+            mode = _plain_stat(entry).st_mode
+            if stat.S_ISDIR(mode):
+                entries.extend(entry.iterdir())
+            elif not stat.S_ISREG(mode):
+                return
+        if not self._job_is_inactive(job_id):
+            return
+        for entry in reversed(entries):
+            if gate.has_reparse_in_hierarchy(entry):
+                return
+            mode = _plain_stat(entry).st_mode
+            if stat.S_ISDIR(mode):
+                entry.rmdir()
+            elif stat.S_ISREG(mode):
+                entry.unlink()
+
+    def _sweep_staging(self, active_job_id: str) -> None:
+        now = time.monotonic()
+        if now < self._next_staged_sweep:
+            return
+        self._next_staged_sweep = now + STAGED_SWEEP_INTERVAL_SEC
+        cutoff = time.time() - self.config["retention"]["stale_staged_age_hours"] * 3600
+        try:
+            if gate.has_reparse_in_hierarchy(self.staged_dir):
+                return
+            for path in self.staged_dir.iterdir():
+                if path.name == active_job_id or not PRODUCED_JOB_ID.fullmatch(path.name):
+                    continue
+                try:
+                    if _plain_stat(path).st_mtime <= cutoff:
+                        self._remove_staging(path.name)
+                except (OSError, ValueError):
+                    continue
         except OSError:
             pass
 
@@ -890,22 +1102,26 @@ class ClaudeVMBridgeServer:
 
     def _record_call_history(self, job_id: str, mode: str) -> None:
         now = time.time()
-        history = _read_json_safe(self.state_dir / "call_history.json")
-        existing_calls = history.get("calls") if isinstance(history, dict) else []
-        if not isinstance(existing_calls, list):
-            existing_calls = []
-        pruned: list[dict[str, Any]] = []
-        for item in existing_calls:
-            if not isinstance(item, dict):
-                continue
-            ts = item.get("ts")
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and (now - float(ts)) <= CALL_WINDOW_5H_SEC:
-                pruned.append(item)
-        pruned.append({"ts": now, "job_id": job_id, "mode": mode})
-        _atomic_write_json(
-            self.state_dir / "call_history.json",
-            {"calls": pruned, "updated_at": _utc_iso()},
-        )
+        path = self.state_dir / "call_history.json"
+        history = _read_call_history(path)
+        calls = history.get("calls")
+        retained = []
+        earliest = now
+        for item in calls if isinstance(calls, list) else ():
+            age = _call_age(item.get("ts"), now) if isinstance(item, dict) else None
+            if age is not None and age <= CALL_RETENTION_SEC:
+                retained.append(item)
+                earliest = min(earliest, now - age)
+        coverage = _parse_iso_utc(history.get("history_coverage_since_utc"))
+        if coverage is not None:
+            # Moving the retention floor forward never adds earlier coverage.
+            earliest = max(now - CALL_RETENTION_SEC, coverage.timestamp())
+        retained.append({"ts": now, "job_id": job_id, "mode": mode})
+        _atomic_write_json(path, {
+            "calls": retained,
+            "updated_at": _utc_iso(),
+            "history_coverage_since_utc": dt.datetime.fromtimestamp(earliest, dt.timezone.utc).isoformat(),
+        })
 
     def _enforce_cooldown(self) -> None:
         min_cd, max_cd = self.cooldown_range
@@ -1082,11 +1298,14 @@ class ClaudeVMBridgeServer:
         job_staged_dir = self.staged_dir / job_id
         queued_path = self.queued_dir / f"{job_id}.json"
 
-        cleanup_staging = True
         staging_created = False
+        queued_record = None
+        result_data: dict[str, Any] | None = None
         try:
             # 3. Single-flight lock + Pro anti-bot pacing.
             lock_path = self._acquire_lock(job_id)
+            self._sweep_staging(job_id)
+            self._check_call_budget()
             self._enforce_cooldown()
 
             # 4. Resolve session_id ('auto', 'new'/'none'/'fresh'/'reset', or strict UUID).
@@ -1119,16 +1338,11 @@ class ClaudeVMBridgeServer:
             }
             self._check_active_vm_jobs()
             _atomic_write_json(queued_path, job_record)
-            cleanup_staging = False
+            queued_record = job_record
 
             # 7. Kick Scheduled Task (require healthy non-stale status if schtasks fails).
             daemon_ok, kick_detail = self._kick_daemon()
             if not daemon_ok:
-                try:
-                    queued_path.unlink()
-                    cleanup_staging = True
-                except OSError:
-                    pass
                 raise ToolExecutionError(
                     {
                         "error": "daemon_not_installed",
@@ -1150,13 +1364,11 @@ class ClaudeVMBridgeServer:
             poll_limit = float(timeout_sec) + float(self.poll_grace_sec)
             deadline = time.monotonic() + poll_limit
 
-            result_data: dict[str, Any] | None = None
             while time.monotonic() < deadline:
                 if result_path.is_file():
                     parsed = _read_json_safe(result_path)
                     if isinstance(parsed, dict):
                         result_data = parsed
-                        cleanup_staging = True
                         break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1166,11 +1378,6 @@ class ClaudeVMBridgeServer:
             self._record_last_call(job_id)
 
             if result_data is None:
-                try:
-                    queued_path.unlink()
-                    cleanup_staging = True
-                except OSError:
-                    pass
                 raise ToolExecutionError(
                     {
                         "error": "timeout",
@@ -1242,9 +1449,16 @@ class ClaudeVMBridgeServer:
 
             return response_payload
         finally:
-            if cleanup_staging and staging_created and not gate.has_reparse_in_hierarchy(job_staged_dir):
-                shutil.rmtree(job_staged_dir, ignore_errors=True)
-            self._release_lock(lock_path, job_id)
+            try:
+                if lock_path is not None and self._owns_lock(lock_path, job_id):
+                    if queued_record is not None and result_data is None:
+                        self._withdraw_queued_job(lock_path, job_id, queued_record)
+                    if staging_created:
+                        self._remove_staging(job_id)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self._release_lock(lock_path, job_id)
 
     def claude_ask(
         self,

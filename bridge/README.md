@@ -79,6 +79,13 @@ In the repository's `config.local.json`, merge these settings into the existing 
 
 Match `bridge.root_dir` to your bridge runtime directory if you changed it. Studio reads `state/status.json` and requests quota updates through `state/quota_refresh_request.json`. Quota sync uses local Claude Code and Claude Desktop telemetry. A window appears after Claude emits a usable sample.
 
+### Bridge retention
+
+- The MCP client keeps seven days of call history in `state/call_history.json`. `history_coverage_since_utc` marks the earliest time covered by the retained history. Rolling quotas count calls up to five seconds ahead of the local clock as current and exclude calls farther ahead.
+- A client timeout ends the wait for a result. The daemon can finish a claimed job and publish its result. The MCP client can withdraw a descriptor it still owns in the queue. At admission it checks for stale staging at most once an hour per process, using `retention.stale_staged_age_hours` (24 by default). Active jobs and paths with uncertain ownership stay in place.
+- The daemon checks completed jobs hourly. It uses the publication time of `result.json` and gives jobs a ten-minute grace period. It prunes expired jobs first, then the oldest eligible jobs until the count and size fit `retention.max_completed_jobs` (100) and `retention.max_completed_total_mb` (256 MiB). `retention.max_completed_age_days` defaults to 14. Active jobs and jobs within the grace period take precedence over the limits. Legacy and reparse entries stay in place.
+- The daemon removes stale JSON writer temporaries from its protected directory and cleans the current guest run after processing. Guest workspaces have an operator-managed lifetime. Studio keeps the last successful read of each state file during exhausted Windows sharing retries and continues to age the displayed telemetry.
+
 ### Check a deployment
 
 Review `logs/daemon.log` and `state/status.json` in the bridge runtime directory if the heartbeat or guest check fails. Run the bridge tests from the repository root.

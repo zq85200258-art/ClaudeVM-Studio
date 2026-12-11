@@ -44,6 +44,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         ],
     },
     "guest_sampling": {"usage_interval_sec": 300, "health_interval_sec": 1200},
+    "retention": {
+        "max_completed_jobs": 100,
+        "max_completed_age_days": 14,
+        "max_completed_total_mb": 256,
+        "stale_staged_age_hours": 24,
+    },
     "airlock": {
         "extra_forbidden_terms": [],
         "extra_forbidden_ips": [],
@@ -161,6 +167,9 @@ def validate_config(config, *, installed=False):
     for interval in config["guest_sampling"].values():
         if not 15 <= interval <= 86400:
             raise ValueError("Invalid guest sampling interval")
+    for key, value in config["retention"].items():
+        if not 0 <= value <= 2**31 - 1:
+            raise ValueError(f"Invalid Bridge retention bound {key}")
 
 
 def _read_object(path):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import datetime as dt
 import json
 import os
@@ -28,13 +29,30 @@ TEST_UUID_2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 
 def setUpModule() -> None:
-    config_dir = tempfile.TemporaryDirectory()
+    config_dir = tempfile.TemporaryDirectory(dir=SCRIPT_DIR)
     unittest.addModuleCleanup(config_dir.cleanup)
+    temp_root = mock.patch.object(tempfile, "tempdir", config_dir.name)
+    temp_root.start()
+    unittest.addModuleCleanup(temp_root.stop)
+    if os.name == "nt":
+        try:
+            import ctypes  # noqa: F401
+        except ImportError:
+            # AppContainer can block _ctypes.pyd. Exercise lock policy with a fixture process.
+            for name, replacement in (
+                ("_process_identity", lambda pid: (pid == os.getpid(), 100)),
+                ("_lock_transition", lambda path: nullcontext()),
+            ):
+                patcher = mock.patch.object(mcp_server, name, replacement)
+                patcher.start()
+                unittest.addModuleCleanup(patcher.stop)
     environment = mock.patch.dict(os.environ, {
         "CLAUDE_VM_BRIDGE_CONFIG": str(Path(config_dir.name) / "bridge.config.local.json"),
         "CLAUDE_VM_BRIDGE_ROOT": "",
         "USERNAME": "",
         "COMPUTERNAME": "",
+        "TEMP": config_dir.name,
+        "TMP": config_dir.name,
     })
     environment.start()
     unittest.addModuleCleanup(environment.stop)
@@ -86,6 +104,20 @@ class TestConfigLoader(unittest.TestCase):
             self.assertEqual(
                 config_loader.load_config(env={"CLAUDE_VM_BRIDGE_ROOT": str(root)})["policy"]["budget_1h_max"], 7,
             )
+
+    def test_partial_retention_config_validates_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "settings.json"
+            path.write_text('{"retention": {"max_completed_jobs": 15}}', encoding="utf-8")
+            retention = config_loader.load_config(path, env={})["retention"]
+            self.assertEqual(retention, {
+                "max_completed_jobs": 15, "max_completed_age_days": 14,
+                "max_completed_total_mb": 256, "stale_staged_age_hours": 24,
+            })
+            for bound in (-1, True, "24", 1.5):
+                path.write_text(json.dumps({"retention": {"stale_staged_age_hours": bound}}), encoding="utf-8")
+                with self.subTest(bound=bound), self.assertRaises(ValueError):
+                    config_loader.load_config(path, env={})
 
     def test_malformed_local_config_raises(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1027,20 +1059,20 @@ class TestMCPServer(unittest.TestCase):
             lock_path = state_dir / "client.lock"
             lock_path.write_bytes(b"")
             with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
-                srv._acquire_lock("job-new")
+                srv._acquire_lock("job-20000101-000000-00000001")
             self.assertEqual(ctx.exception.payload["error"], "single_flight_locked")
             self.assertTrue(lock_path.exists())
 
             # 2. Old 0-byte client.lock (>= 2.0s old) IS treated as stale and reclaimed
             old_ts = time.time() - 5.0
             os.utime(lock_path, (old_ts, old_ts))
-            acquired = srv._acquire_lock("job-owner-1")
+            acquired = srv._acquire_lock("job-20000101-000000-00000002")
             self.assertEqual(acquired, lock_path)
 
             # 3. _release_lock refuses to unlink a lock owned by another job_id
             srv._release_lock(lock_path, "job-wrong-owner")
             self.assertTrue(lock_path.exists())
-            srv._release_lock(lock_path, "job-owner-1")
+            srv._release_lock(lock_path, "job-20000101-000000-00000002")
             self.assertFalse(lock_path.exists())
 
             # 4. Active job in running_dir blocks _acquire_lock
@@ -1048,8 +1080,165 @@ class TestMCPServer(unittest.TestCase):
             running_dir.mkdir(parents=True, exist_ok=True)
             (running_dir / "job-inflight.json").write_text("{}", encoding="utf-8")
             with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
-                srv._acquire_lock("job-after")
+                srv._acquire_lock("job-20000101-000000-00000003")
             self.assertEqual(ctx.exception.payload["error"], "vm_job_in_progress")
+
+    def test_client_lock_distinguishes_pid_reuse_and_rechecks_ownership(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=td)
+            srv._ensure_dirs()
+            lock = srv.state_dir / "client.lock"
+            job = "job-20000101-000000-123456ab"
+            old_job = "job-20000101-000000-012345ab"
+            legacy = {"pid": 201, "job_id": old_job}
+            reused = dict(legacy, process_creation_time_100ns=100, ownership_token="1" * 32)
+            with mock.patch.object(mcp_server, "_process_identity",
+                                   side_effect=lambda pid: (True, 200) if pid == 201 else (True, 300)):
+                lock.write_text(json.dumps(legacy), encoding="ascii")
+                with self.assertRaisesRegex(mcp_server.ToolExecutionError, "owns state/client.lock"):
+                    srv._acquire_lock(job)
+                self.assertTrue(srv.claude_vm_status()["client_lock_active"])
+                lock.write_text(json.dumps(reused), encoding="ascii")
+                self.assertFalse(srv.claude_vm_status()["client_lock_active"])
+                self.assertEqual(srv._acquire_lock(job), lock)
+                record = json.loads(lock.read_text(encoding="ascii"))
+                self.assertEqual((record["pid"], record["process_creation_time_100ns"]), (os.getpid(), 300))
+                self.assertRegex(record["ownership_token"], r"^[0-9a-f]{32}$")
+                replacement = dict(record, ownership_token="2" * 32)
+                lock.write_text(json.dumps(replacement), encoding="ascii")
+                srv._release_lock(lock, job)
+                self.assertEqual(json.loads(lock.read_text(encoding="ascii")), replacement)
+
+            lock.write_text(json.dumps(reused), encoding="ascii")
+
+            def replace_during_observation(pid):
+                if pid == 201:
+                    lock.write_text(json.dumps(replacement), encoding="ascii")
+                    return True, 200
+                return True, 300
+
+            with mock.patch.object(mcp_server, "_process_identity", side_effect=replace_during_observation):
+                with self.assertRaises(mcp_server.ToolExecutionError):
+                    srv._acquire_lock(job)
+                self.assertEqual(json.loads(lock.read_text(encoding="ascii")), replacement)
+
+            lock.write_text(json.dumps(reused), encoding="ascii")
+            with mock.patch.object(mcp_server, "_process_identity",
+                                   side_effect=lambda pid: (None, None) if pid == 201 else (True, 300)):
+                with self.assertRaises(mcp_server.ToolExecutionError):
+                    srv._acquire_lock(job)
+                self.assertEqual(json.loads(lock.read_text(encoding="ascii")), reused)
+
+    def test_call_history_retains_seven_days_and_tracks_known_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=td)
+            srv._ensure_dirs()
+            path = srv.state_dir / "call_history.json"
+            now = 1_800_000_000
+            week = 604800
+            times = [now - week - 1, now - week, now - 18000, now - 3600, now + 5, now + 6,
+                     False, "not a timestamp", float("nan"), 10**400]
+            path.write_text(json.dumps({"calls": [{"ts": stamp} for stamp in times]}), encoding="ascii")
+            with mock.patch.object(mcp_server.time, "time", return_value=now):
+                self.assertEqual(srv._get_call_budget_counts(), (2, 3))
+                srv._record_call_history("job-example", "ask")
+                data = json.loads(path.read_text(encoding="ascii"))
+                self.assertEqual([row["ts"] for row in data["calls"]], [*times[1:5], now])
+                self.assertEqual(mcp_server._parse_iso_utc(data["history_coverage_since_utc"]).timestamp(), now - week)
+                # An older row arriving later cannot extend the known history range.
+                data["calls"].append({"ts": now - week + 1})
+                data["history_coverage_since_utc"] = dt.datetime.fromtimestamp(now - 100, dt.timezone.utc).isoformat()
+                path.write_text(json.dumps(data), encoding="ascii")
+                srv._record_call_history("job-example-2", "code")
+                recorded = json.loads(path.read_text(encoding="ascii"))
+                self.assertEqual(recorded["history_coverage_since_utc"], data["history_coverage_since_utc"])
+
+    def test_staged_sweep_preserves_active_and_legacy_entries_and_is_rate_limited(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=td)
+            active = "job-20000101-000000-00000001"
+            queued = "job-20000101-000000-00000002"
+            running = "job-20000101-000000-00000003"
+            stale = "job-20000101-000000-00000004"
+            recent = "job-20000101-000000-00000005"
+            legacy = "legacy-job"
+            lock = srv._acquire_lock(active)
+            try:
+                now = time.time()
+                for job_id in (active, queued, running, stale, recent, legacy):
+                    folder = srv.staged_dir / job_id
+                    folder.mkdir()
+                    (folder / "payload.txt").write_bytes(b"original")
+                    stamp = now if job_id == recent else now - 25 * 3600
+                    os.utime(folder, (stamp, stamp))
+                unsafe = srv.staged_dir / "job-20000101-000000-00000006"
+                junction = unsafe / "junction"
+                junction.mkdir(parents=True)
+                os.utime(unsafe, (now - 25 * 3600, now - 25 * 3600))
+                (srv.queued_dir / f"{queued}.json").write_bytes(b"{}")
+                running_path = srv.running_dir / f"{running}.json"
+                running_path.write_bytes(b"{}")
+                lstat, iterdir = Path.lstat, Path.iterdir
+
+                def observe(path):
+                    info = lstat(path)
+                    if path == junction:
+                        return mock.Mock(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                    return info
+
+                def enumerate_dir(path):
+                    self.assertNotEqual(path, junction)
+                    return iterdir(path)
+
+                with mock.patch.object(Path, "lstat", observe), mock.patch.object(Path, "iterdir", enumerate_dir):
+                    srv._sweep_staging(active)
+                self.assertEqual({folder.name for folder in srv.staged_dir.iterdir()},
+                                 {active, queued, running, recent, legacy, unsafe.name})
+                running_path.unlink()
+                srv._sweep_staging(active)
+                self.assertTrue((srv.staged_dir / running).is_dir())
+            finally:
+                srv._release_lock(lock, active)
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows file sharing")
+    def test_atomic_write_retries_an_open_reader_and_keeps_the_old_file_on_exhaustion(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "fixture.json"
+            mcp_server._atomic_write_json(path, {"old": True})
+            with path.open("rb") as reader, mock.patch.object(mcp_server.time, "sleep") as delay:
+                with self.assertRaises(OSError) as err:
+                    mcp_server._atomic_write_json(path, {"new": True})
+                self.assertIn(err.exception.winerror, (5, 32))
+                self.assertEqual(len(delay.call_args_list), 4)
+                self.assertEqual(json.load(reader), {"old": True})
+                self.assertEqual(list(path.parent.iterdir()), [path])
+            with path.open("rb") as reader, mock.patch.object(mcp_server.time, "sleep",
+                                                              side_effect=lambda _: reader.close()) as delay:
+                mcp_server._atomic_write_json(path, {"new": True})
+                delay.assert_called_once_with(0.02)
+            self.assertEqual(json.loads(path.read_text(encoding="ascii")), {"new": True})
+
+    def test_timeout_preserves_staging_when_daemon_wins_claim(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = mcp_server.ClaudeVMBridgeServer(
+                bridge_root=td, cooldown_range=(0, 0), schtasks_enabled=False, poll_grace_sec=-30,
+            )
+            unlink = Path.unlink
+
+            def claim_at_withdrawal(path, *values, **options):
+                if path.parent == srv.queued_dir and path.suffix == ".json":
+                    path.rename(srv.running_dir / path.name)
+                return unlink(path, *values, **options)
+
+            with mock.patch.object(Path, "unlink", claim_at_withdrawal):
+                with self.assertRaises(mcp_server.ToolExecutionError) as err:
+                    srv.claude_ask(prompt="Fixture prompt", timeout_sec=30,
+                                   inline_files=[{"path": "a.txt", "content": "fixture"}])
+            self.assertEqual(err.exception.payload["error"], "timeout")
+            job_id = err.exception.payload["job_id"]
+            self.assertTrue((srv.running_dir / f"{job_id}.json").is_file())
+            self.assertEqual((srv.staged_dir / job_id / "a.txt").read_text(encoding="ascii"), "fixture")
+            self.assertFalse((srv.state_dir / "client.lock").exists())
 
     def test_bool_int_validation_timeout_cleanup_circuit_breaker_and_budget(self) -> None:
         with tempfile.TemporaryDirectory() as td:

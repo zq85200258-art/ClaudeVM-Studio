@@ -8,6 +8,7 @@ import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import sleep
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -105,21 +106,61 @@ def reject_reparse_chain(path: Path, stop_at: Path | None = None, *, allow_unrea
             raise ValueError("Reparse paths are forbidden.")
 
 
+def is_sharing_error(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) in (5, 32)
+
+
+def retry_sharing(operation, *values, **options):
+    for attempt in range(5):
+        try:
+            return operation(*values, **options)
+        except OSError as exc:
+            if attempt == 4 or not is_sharing_error(exc):
+                raise
+            sleep(0.02 + attempt * 0.01)
+
+
 def read_json(path: Path, max_bytes=MAX_JSON_BYTES):
+    data = retry_sharing(_read_json_bytes, path, max_bytes)
+    return json.loads(data.decode("utf-8-sig"))
+
+
+def _open_json_fd(path: Path) -> int:
+    if os.name != "nt":
+        return os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    import _winapi
+    import msvcrt
+
+    # The CRT maps sharing violations from os.open() to errno 13 and discards the WinError.
+    share_read_write_delete = 0x7
+    open_reparse_point = 0x00200000
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, share_read_write_delete, 0,
+        _winapi.OPEN_EXISTING, open_reparse_point, 0,
+    )
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+
+
+def _read_json_bytes(path: Path, max_bytes: int) -> bytes:
     reject_reparse_chain(path.absolute())
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
         raise ValueError("Expected a bounded regular JSON file.")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    with os.fdopen(_open_json_fd(path), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or opened.st_size > max_bytes:
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_size > max_bytes
+                or getattr(opened, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise ValueError("Expected a bounded regular JSON file.")
         reject_reparse_chain(path.absolute())
         data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("JSON file exceeds the size limit.")
-    return json.loads(data.decode("utf-8-sig"))
+    return data
 
 
 def _check_json_destination(path: Path) -> None:
@@ -132,12 +173,17 @@ def _check_json_destination(path: Path) -> None:
         raise ValueError("Expected a regular JSON destination.")
 
 
-def atomic_json(path: Path, value) -> None:
+def _replace_json(temp: Path, path: Path) -> None:
     _check_json_destination(path)
+    reject_reparse_chain(temp.absolute(), path.parent.absolute())
+    os.replace(temp, path)
+
+
+def atomic_json(path: Path, value) -> None:
+    retry_sharing(_check_json_destination, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:
-        _check_json_destination(path)
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, prefix=".studio-", suffix=".tmp", delete=False
         ) as stream:
@@ -146,9 +192,7 @@ def atomic_json(path: Path, value) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        _check_json_destination(path)
-        reject_reparse_chain(temp.absolute(), path.parent.absolute())
-        os.replace(temp, path)
+        retry_sharing(_replace_json, temp, path)
     finally:
         if temp is not None:
             try:

@@ -102,7 +102,13 @@ Assert-LocalPath $BridgeRoot
 if ($BridgeRoot -ine (Get-CanonicalLocalPath $BridgeRoot)) { throw 'The data root must be absolute and canonical.' }
 Assert-BridgeLayout $CredDir $null $BridgeRoot
 $layout = Get-DataLayout $BridgeRoot
-Assert-DaemonOwnership $layout
+# Validate the protected roots without rejecting abandoned entries that maintenance must leave alone.
+foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp', 'Status')) {
+    Assert-TrustedPath $layout[$name]
+}
+foreach ($name in @('State', 'Queued', 'Staged')) { Assert-TrustedPath $layout[$name] -AllowIngress }
+Assert-ProtectedTree $layout.Logs
+foreach ($name in @('Queued', 'Running', 'State')) { Assert-PlainTree $layout[$name] }
 
 $StateDir = $layout.State
 $LogsDir = $layout.Logs
@@ -181,53 +187,204 @@ function Write-AtomicJson {
         [Parameter(Mandatory = $true)]$Object,
         [int]$Depth = 10
     )
-    Assert-NoReparsePath $Path
     Assert-TrustedPath $StatusTempDir
-    $parent = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    }
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    Assert-NoReparsePath $parent
+    if (-not [IO.Directory]::Exists($parent)) { $null = [IO.Directory]::CreateDirectory($parent) }
     $tmpName = '{0}.{1}.tmp' -f ([IO.Path]::GetFileName($Path)), ([guid]::NewGuid().ToString('N'))
     $tmp = Join-Path $StatusTempDir $tmpName
     Assert-NoReparsePath $tmp
-    $json = $Object | ConvertTo-Json -Depth $Depth
+    $bytes = $Utf8NoBom.GetBytes(($Object | ConvertTo-Json -Depth $Depth))
+    $owned = $false
     try {
-        [System.IO.File]::WriteAllText($tmp, $json, $Utf8NoBom)
-        if (Test-Path -LiteralPath $Path) {
-            for ($attempt = 0; $attempt -le 3; $attempt++) {
-                try {
+        $stream = [IO.FileStream]::new($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None,
+            4096, [IO.FileOptions]::None)
+        $owned = $true
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        if ([IO.Path]::GetFileName($Path) -cin @('status.json', 'result.json')) {
+            Set-BridgeLockedAcl $tmp -ReadAccount $usersSid
+        }
+
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            try {
+                Assert-NoReparsePath $Path
+                Assert-NoReparsePath $tmp
+                if ([IO.File]::Exists($Path)) {
                     [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
-                    break
-                } catch [System.IO.IOException] {
-                    if ($attempt -eq 3) { throw }
-                    Start-Sleep -Milliseconds 50
+                } else {
+                    [IO.File]::Move($tmp, $Path)
                 }
+                break
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                if ($attempt -eq 4) { throw }
+                Start-Sleep -Milliseconds (20 + 10 * $attempt)
             }
-        } else {
-            [System.IO.File]::Move($tmp, $Path)
         }
     } finally {
-        Assert-NoReparsePath $tmp
-        if (Test-Path -LiteralPath $tmp) {
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($owned) {
+            try {
+                Assert-NoReparsePath $tmp
+                [IO.File]::Delete($tmp)
+            } catch {}
         }
     }
 }
 
-function Clear-StaleStatusTmpFiles {
+function Clear-StaleAtomicTemps {
+    param([DateTime]$Now)
     try {
         Assert-TrustedPath $StatusTempDir
-        $stale = @(Get-ChildItem -LiteralPath $StatusTempDir -Filter 'status.json.*.tmp' -File -ErrorAction SilentlyContinue)
-        foreach ($f in $stale) {
-            if ($f.Name -cnotmatch '\Astatus\.json\.[0-9a-f]{32}\.tmp\z') { continue }
-            Assert-NoReparsePath $f.FullName
-            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+        $removed = 0
+        foreach ($entry in Get-ChildItem -LiteralPath $StatusTempDir -Force -File) {
+            if ($entry.Name -cnotmatch '\A(?:status|result|job)\.json\.[0-9a-f]{32}\.tmp\z' -or
+                ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $entry.LastWriteTimeUtc -gt $Now.AddHours(-1)) { continue }
+            try {
+                Assert-TrustedPath $entry.FullName
+                $current = Get-Item -LiteralPath $entry.FullName -Force
+                if ($current.PSIsContainer -or $current.LastWriteTimeUtc -gt $Now.AddHours(-1)) { continue }
+                # A writer owns its newly minted temp; an open exclusive temp also prevents deletion.
+                [IO.File]::Delete($entry.FullName)
+                $removed++
+            } catch {}
         }
-        if ($stale.Count -gt 0) {
-            Write-DaemonLog -Message "Purged $($stale.Count) stale status.json.*.tmp file(s) on startup." -Level 'INFO'
+        if ($removed) { Write-DaemonLog -Message "Removed $removed stale daemon JSON temporary file(s)." }
+    } catch {
+        Write-DaemonLog -Message 'Daemon JSON temporary cleanup was unavailable.' -Level 'WARN'
+    }
+}
+
+function Get-ActiveClientLock {
+    $lockPath = Join-Path $StateDir 'client.lock'
+    try {
+        Assert-TrustedPath $StateDir -AllowIngress
+        try { $item = Get-Item -LiteralPath $lockPath -Force }
+        catch [System.Management.Automation.ItemNotFoundException] { return @{ Certain = $true; Id = '' } }
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return @{ Certain = $false } }
+        $text = $Utf8NoBom.GetString([BridgeFileBoundary]::Read($lockPath, 4096).Bytes)
+        if (-not $text.TrimStart().StartsWith('{')) { return @{ Certain = $false } }
+        $record = $text | ConvertFrom-Json
+        $ownerPid = $record.pid
+        if (($ownerPid -isnot [int] -and $ownerPid -isnot [long]) -or $ownerPid -lt 1 -or
+            $ownerPid -gt [int]::MaxValue) { return @{ Certain = $false } }
+        try { $process = [Diagnostics.Process]::GetProcessById([int]$ownerPid) }
+        catch [ArgumentException] { return @{ Certain = $true; Id = '' } }
+        try {
+            if ($process.HasExited) { return @{ Certain = $true; Id = '' } }
+            if ($record.PSObject.Properties['process_creation_time_100ns']) {
+                $created = $record.process_creation_time_100ns
+                if (($created -isnot [int] -and $created -isnot [long]) -or $created -le 0 -or
+                    $record.ownership_token -isnot [string] -or $record.ownership_token -cnotmatch '\A[0-9a-f]{32}\z') {
+                    return @{ Certain = $false }
+                }
+                if ($process.StartTime.ToFileTimeUtc() -ne $created) { return @{ Certain = $true; Id = '' } }
+            }
+            if ($record.job_id -is [string] -and $record.job_id -cmatch $ProducedJobIdPattern) {
+                return @{ Certain = $true; Id = $record.job_id }
+            }
+        } finally { $process.Dispose() }
+    } catch {
+        # An inaccessible, changing or incomplete lock cannot prove inactivity.
+    }
+    return @{ Certain = $false }
+}
+
+function Test-InactiveCompletedJob {
+    param([string]$Id)
+    try {
+        foreach ($directory in @($QueuedDir, $RunningDir)) {
+            Assert-NoReparsePath $directory
+            if (-not [IO.Directory]::Exists($directory)) { return $false }
+            try {
+                $null = Get-Item -LiteralPath (Join-Path $directory "$Id.json") -Force
+                return $false
+            } catch [System.Management.Automation.ItemNotFoundException] {}
+        }
+        $lock = Get-ActiveClientLock
+        return $lock.Certain -and $lock.Id -cne $Id
+    } catch { return $false }
+}
+
+function Get-ProtectedCompletedTree {
+    param([string]$Root)
+    Assert-TrustedPath $CompletedDir
+    Assert-TrustedPath $Root
+    $items = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+    $items.Add((Get-Item -LiteralPath $Root -Force))
+    for ($index = 0; $index -lt $items.Count; $index++) {
+        $item = $items[$index]
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe completed job entry.' }
+        Assert-TrustedPath $item.FullName
+        if ($item -is [IO.DirectoryInfo]) {
+            foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) { $items.Add($child) }
+        }
+    }
+    return $items.ToArray()
+}
+
+function Clear-CompletedJobs {
+    param([DateTime]$Now)
+    try {
+        Assert-TrustedPath $CompletedDir
+        $totalBytes = [long]0
+        $skipped = $removed = 0
+        $jobs = @(foreach ($entry in Get-ChildItem -LiteralPath $CompletedDir -Force) {
+            if (-not $entry.PSIsContainer -or $entry.Name -cnotmatch $ProducedJobIdPattern -or
+                ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $skipped++
+                continue
+            }
+            try {
+                $tree = @(Get-ProtectedCompletedTree $entry.FullName)
+                $resultPath = Join-Path $entry.FullName 'result.json'
+                $result = $tree | Where-Object { $_.FullName -ceq $resultPath -and $_ -is [IO.FileInfo] }
+                if (-not $result) { $skipped++; continue }
+                # The atomic writer's result file is the terminal publication marker.
+                $bytes = [long]0
+                foreach ($file in $tree) {
+                    if ($file -is [IO.FileInfo]) { $bytes += $file.Length }
+                }
+                $totalBytes += $bytes
+                @{ Id = $entry.Name; Path = $entry.FullName; Result = $resultPath
+                   Published = $result.LastWriteTimeUtc; Bytes = $bytes }
+            } catch { $skipped++ }
+        })
+        $count = $jobs.Count
+        $byteLimit = [long]$config.retention.max_completed_total_mb * 1MB
+        foreach ($job in $jobs | Sort-Object -Property { $_.Published }, { $_.Id }) {
+            $age = $Now - $job.Published
+            if ($age.TotalMinutes -lt 10 -or
+                ($age.TotalDays -le $config.retention.max_completed_age_days -and
+                    $count -le $config.retention.max_completed_jobs -and $totalBytes -le $byteLimit)) { continue }
+            if (-not (Test-InactiveCompletedJob $job.Id)) { continue }
+            try {
+                $tree = @(Get-ProtectedCompletedTree $job.Path)
+                $result = $tree | Where-Object { $_.FullName -ceq $job.Result -and $_ -is [IO.FileInfo] }
+                if (-not $result -or $result.LastWriteTimeUtc -ne $job.Published -or
+                    -not (Test-InactiveCompletedJob $job.Id)) { continue }
+                for ($index = $tree.Count - 1; $index -gt 0; $index--) {
+                    $item = $tree[$index]
+                    if ($item.FullName -ceq $job.Result) { continue }
+                    Assert-NoReparsePath $item.FullName
+                    if ($item -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($item.FullName, $false) }
+                    else { [IO.File]::Delete($item.FullName) }
+                }
+                Assert-NoReparsePath $job.Result
+                [IO.File]::Delete($job.Result)
+                [IO.Directory]::Delete($job.Path, $false)
+                $removed++
+                $count--
+                $totalBytes -= $job.Bytes
+            } catch { $skipped++ }
+        }
+        if ($removed -or $skipped -or $count -gt $config.retention.max_completed_jobs -or $totalBytes -gt $byteLimit) {
+            Write-DaemonLog -Message "Completed retention removed $removed, retained $count ($totalBytes bytes), and skipped $skipped legacy, unsafe or incomplete entries."
         }
     } catch {
-        Write-DaemonLog -Message "Failed to purge stale status tmp files: $($_.Exception.Message)" -Level 'WARN'
+        Write-DaemonLog -Message 'Completed job cleanup was unavailable.' -Level 'WARN'
     }
 }
 
@@ -534,6 +691,9 @@ function Publish-GuestTransfer {
         if ([IO.Directory]::Exists($destination)) { throw 'Guest output path has a file/directory conflict.' }
     }
     if ($null -eq $result) { throw 'Guest result was missing.' }
+    Assert-TrustedPath $CompletedDir
+    $jobOutput = [IO.Path]::GetDirectoryName($root)
+    if ([IO.Directory]::Exists($jobOutput)) { Assert-ProtectedTree $jobOutput }
     $relativeFiles = @(foreach ($destination in $files.Keys | Sort-Object) {
         Assert-NoReparsePath $destination
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
@@ -1063,7 +1223,10 @@ function Write-JobResult {
     if (-not (Test-QueueId $JobId)) { throw 'Invalid result job identifier.' }
     $jobOutDir = Join-Path $CompletedDir $JobId
     $outputsDir = Join-Path $jobOutDir 'outputs'
+    Assert-TrustedPath $CompletedDir
     Assert-NoReparsePath $outputsDir
+    if ([IO.Directory]::Exists($jobOutDir)) { Assert-TrustedPath $jobOutDir }
+    if ([IO.Directory]::Exists($outputsDir)) { Assert-TrustedPath $outputsDir }
     if (-not (Test-Path -LiteralPath $outputsDir)) {
         New-Item -ItemType Directory -Path $outputsDir -Force | Out-Null
     }
@@ -1120,6 +1283,64 @@ function Recover-OrphanedRunningJobs {
     } catch {
         Write-DaemonLog -Message "Orphaned running jobs recovery error: $($_.Exception.Message)" -Level 'ERROR'
     }
+}
+
+function Clear-GuestRun {
+    param($Session, [string]$Id, [string]$WorkRoot)
+    if ($Id -cnotmatch $ProducedJobIdPattern) { return }
+    Assert-LocalPath $WorkRoot
+    Invoke-DirectCommand -Session $Session -ArgumentList @($Id, $WorkRoot) -ScriptBlock {
+        param([string]$RunId, [string]$GuestRoot)
+        $ErrorActionPreference = 'Stop'
+        if ($RunId -cnotmatch '\Ajob-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\z' -or
+            $GuestRoot -notmatch '^[A-Za-z]:\\[^\\]' -or $GuestRoot.Substring(2) -match '[:*?"<>|\p{Cc}]') {
+            throw 'Unsafe guest run root.'
+        }
+        $canonical = [IO.Path]::GetFullPath($GuestRoot)
+        if ($canonical.TrimEnd('\') -ine $GuestRoot.TrimEnd('\')) { throw 'Noncanonical guest run root.' }
+        $directory = Join-Path (Join-Path $canonical 'runs') $RunId
+
+        function Get-PlainRunItem {
+            param([string]$Path)
+            $parts = [Collections.Generic.Stack[string]]::new()
+            $current = $Path
+            while ($current) {
+                $parts.Push($current)
+                $current = [IO.Path]::GetDirectoryName($current)
+            }
+            while ($parts.Count) {
+                try { $item = Get-Item -LiteralPath ($parts.Pop()) -Force }
+                catch [System.Management.Automation.ItemNotFoundException] { return }
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+                if ($parts.Count -and $item -isnot [IO.DirectoryInfo]) { return }
+            }
+            return $item
+        }
+
+        $run = Get-PlainRunItem $directory
+        if ($run -isnot [IO.DirectoryInfo]) { return }
+        $entries = [Collections.Generic.List[string]]::new()
+        $entries.Add($directory)
+        for ($index = 0; $index -lt $entries.Count; $index++) {
+            $item = Get-PlainRunItem $entries[$index]
+            if ($item -is [IO.DirectoryInfo]) {
+                foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                    if (-not ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        $entries.Add($child.FullName)
+                    }
+                }
+            }
+        }
+        for ($index = $entries.Count - 1; $index -ge 0; $index--) {
+            try {
+                $item = Get-PlainRunItem $entries[$index]
+                if ($item -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($item.FullName, $false) }
+                elseif ($item) { [IO.File]::Delete($item.FullName) }
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                # Retain a busy or nonempty directory so partial cleanup is safe to retry.
+            }
+        }
+    } | Out-Null
 }
 
 function Invoke-QueuedJob {
@@ -1254,32 +1475,23 @@ function Invoke-QueuedJob {
         Write-JobResult -JobId $jobId -State error -Model $model -ErrorMessage $message -DurationMs $sw.ElapsedMilliseconds
         return $message
     } finally {
-        if ($session) {
-            try {
-                if ($guestRunDir -and $session.State -eq 'Opened' -and $jobId -cmatch $ProducedJobIdPattern) {
-                    Invoke-DirectCommand -Session $session -ArgumentList @($guestRunDir) -ScriptBlock {
-                        param([string]$Directory)
-                        function Clear-RunEntries {
-                            param([string]$Path)
-                            $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-                            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest run reparse point.' }
-                            if ($item.PSIsContainer) {
-                                foreach ($child in Get-ChildItem -LiteralPath $Path -Force) { Clear-RunEntries $child.FullName }
-                                [IO.Directory]::Delete($Path)
-                            } else { [IO.File]::Delete($Path) }
-                        }
-                        $parent = [IO.Path]::GetDirectoryName($Directory)
-                        while ($parent) {
-                            $item = Get-Item -LiteralPath $parent -Force -ErrorAction Stop
-                            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest run reparse point.' }
-                            $parent = [IO.Path]::GetDirectoryName($parent)
-                        }
-                        Clear-RunEntries $Directory
-                    } | Out-Null
+        try {
+            if ($guestRunDir -and $jobId -cmatch $ProducedJobIdPattern) {
+                if (-not $session -or $session.State -ne 'Opened') {
+                    if ($session) { Close-DirectSession $session }
+                    $session = Open-DirectSession -VmId $VmId -Credential $Credential -TimeoutMs 5000
                 }
-            } catch {} finally { Close-DirectSession $session }
+                Clear-GuestRun -Session $session -Id $jobId -WorkRoot $GuestWorkRoot
+            }
+        } catch {
+            Write-DaemonLog -Message "Guest run cleanup was unavailable for $jobId." -Level 'WARN'
+        } finally {
+            if ($session) { Close-DirectSession $session }
         }
-        if ($capture) { Remove-ProtectedCapture $capture }
+        if ($capture) {
+            try { Remove-ProtectedCapture $capture }
+            catch { Write-DaemonLog -Message 'Protected capture cleanup was unavailable.' -Level 'WARN' }
+        }
         # The descriptor is a single validated protocol file in the protected running directory.
         [IO.File]::Delete($runningPath)
     }
@@ -1335,8 +1547,9 @@ if (-not $createdNew) {
 
 try {
     Write-DaemonLog -Message "Host-VMBusDaemon starting (BridgeRoot=$BridgeRoot, GatePy=$GatePyPath, GuestProbeIntervalSec=$GuestProbeIntervalSec, GuestUsageIntervalSec=$GuestUsageIntervalSec)."
-    Clear-StaleStatusTmpFiles
     Recover-OrphanedRunningJobs
+    $housekeepingClock = [Diagnostics.Stopwatch]::StartNew()
+    $nextHousekeepingSec = 0.0
     $cred = $null
     $lastError = $null
     try {
@@ -1350,6 +1563,14 @@ try {
     $lastHeartbeat = [DateTime]::UtcNow
 
     while ($true) {
+        $elapsedSec = $housekeepingClock.Elapsed.TotalSeconds
+        if ($elapsedSec -ge $nextHousekeepingSec) {
+            $nextHousekeepingSec = $elapsedSec + 3600
+            $nowUtc = [DateTime]::UtcNow
+            Clear-StaleAtomicTemps $nowUtc
+            Clear-CompletedJobs $nowUtc
+        }
+
         if (-not $cred) {
             try {
                 $cred = Get-VMBusCredential

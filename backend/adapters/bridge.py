@@ -10,7 +10,7 @@ from time import monotonic, sleep, time
 
 from ..common import (
     ROOT, BackendError, as_dict, atomic_json, count, is_unsafe_path_str, iso_utc, parse_time,
-    read_json, read_telemetry, reject_reparse_chain, timestamp_or_none,
+    is_sharing_error, read_json, read_telemetry, reject_reparse_chain, retry_sharing, timestamp_or_none,
 )
 from ..config_store import bridge_file, identifier, secret_key
 
@@ -18,6 +18,8 @@ from ..config_store import bridge_file, identifier, secret_key
 SESSION_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE | re.ASCII)
 HISTORY_TIMES = ("timestamp", "called_at", "created_at", "started_at", "ts", "time", "at")
 HISTORY_COLLECTIONS = ("calls", "history", "call_history", "entries", "timestamps", "records")
+HISTORY_METADATA = frozenset({"history_coverage_since_utc", "updated_at", "version", "schema_version", "metadata"})
+CALL_CLOCK_SKEW_SEC = 5
 ALLOWED_SOURCE_KINDS = frozenset({
     "claude_desktop_history", "claude_code_stream", "claude_code_statusline",
     "claude_local_cache", "oauth_api", "mixed",
@@ -30,17 +32,21 @@ def history_times(raw):
             yield from history_times(entry)
         return
     if isinstance(raw, dict):
+        for name in HISTORY_COLLECTIONS:
+            if isinstance(raw.get(name), (dict, list)):
+                yield from history_times(raw[name])
+                return
         for name in HISTORY_TIMES:
             if name in raw:
                 stamp = parse_time(raw[name])
                 if stamp is not None:
                     yield stamp
                     return
-        for name in HISTORY_COLLECTIONS:
-            if isinstance(raw.get(name), (dict, list)):
-                yield from history_times(raw[name])
-                return
+        if any(name in raw for name in HISTORY_TIMES):
+            return
         for key, entry in raw.items():
+            if key in HISTORY_METADATA:
+                continue
             stamp = parse_time(key)
             if stamp is not None and stamp >= 100_000_000:
                 yield stamp
@@ -151,11 +157,12 @@ def quota_snapshot(plan, status, calls, now):
     cooldown = plan["cooldown_sec"]
     quota = as_dict(status.get("quota"))
     guard = as_dict(status.get("local_guard", quota.get("local_guard")))
-    recent_end = bisect_right(calls, now)
+    # A call up to five seconds ahead of this clock counts as occurring now.
+    recent_end = bisect_right(calls, now + CALL_CLOCK_SKEW_SEC)
     until = parse_time(guard.get("cooldown_until"))
     remaining = guard.get("cooldown_remaining_sec")
     if until is None and type(remaining) is not int and recent_end:
-        until = calls[recent_end - 1] + cooldown
+        until = min(calls[recent_end - 1], now) + cooldown
     if until is not None:
         remaining = max(0, math.ceil(until - now))
     return {
@@ -269,7 +276,7 @@ class BridgeAdapter:
         self._read_lock = Lock()
         self.cached_sample = None
 
-    def _path(self, field, *, strict=False):
+    def _path(self, field, *, strict=False, propagate_sharing=False):
         value = self.config[field]
         if self.root is None or not value:
             return None
@@ -284,7 +291,9 @@ class BridgeAdapter:
             if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
                 raise ValueError
             return candidate
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError) as exc:
+            if propagate_sharing and isinstance(exc, OSError) and is_sharing_error(exc):
+                raise
             if strict:
                 raise BackendError("CONFIG_INVALID", "Use a safe relative bridge state path inside bridge.root_dir.") from None
             return None
@@ -295,23 +304,31 @@ class BridgeAdapter:
             reject_reparse_chain(path)
             resolved = path.resolve(strict=False)
             protected = ("backend", "native", "config.example.json", "config.local.json")
-            if path.is_dir() or any(resolved.is_relative_to(ROOT / name) for name in protected):
+            client_owned = resolved.parent.name.casefold() == "state" and resolved.name.casefold() in {
+                "call_history.json", "client.lock",
+            }
+            if client_owned or path.is_dir() or any(resolved.is_relative_to(ROOT / name) for name in protected):
                 raise ValueError
         except (OSError, ValueError, RuntimeError):
             raise BackendError("CONFIG_INVALID", "Choose a safe, writable bridge state file.") from None
 
     def _read_sample(self, field):
-        path = self._path(field)
+        binding = self.root, self.config["root_dir"], self.config[field]
         with self._read_lock:
+            previous_binding, previous_value = self._last_read.get(field, (None, None))
+            if previous_binding != binding:
+                self._last_read.pop(field, None)
+                previous_value = None
             try:
+                path = retry_sharing(self._path, field, propagate_sharing=True)
                 value = read_json(path) if path is not None else None
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) in (32, 33):
-                    return self._last_read.get(field)
+            except OSError as exc:
+                if is_sharing_error(exc):
+                    return previous_value
                 value = None
-            except (OSError, ValueError, RecursionError):
+            except (ValueError, RecursionError):
                 value = None
-            self._last_read[field] = value
+            self._last_read[field] = binding, value
             return value
 
     def snapshot(self):

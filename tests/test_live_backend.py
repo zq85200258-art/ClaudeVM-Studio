@@ -485,6 +485,35 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual(backend.snapshot()["bridge"], result)
         self.assertEqual(backend._generations["bridge"], 1)
 
+    def test_bridge_sharing_fallback_ages_samples_and_is_cleared_on_rebind(self):
+        backend = self.backend_with_manual_sampling()
+        adapter = backend._bridge_adapter
+        now = int(time())
+        status = adapter.root / adapter.config["status_file"]
+        atomic_json(status, {
+            "heartbeat_at": iso_utc(now - 55), "queues": {"queued": 3},
+            "local_guard": {"cooldown_until": iso_utc(now + 4)},
+        })
+        backend._bridge_action(lambda _: None)
+        with patch("backend.live_backend.time", return_value=now):
+            self.assertEqual(backend.snapshot()["bridge"]["queues"]["queued"], 3)
+        denied = PermissionError("fixture sharing conflict")
+        denied.winerror = 5
+        with (
+            patch("backend.adapters.bridge.read_json", side_effect=denied),
+            patch("backend.adapters.bridge.time", return_value=now + 6),
+            patch("backend.live_backend.time", return_value=now + 6),
+        ):
+            result = backend._bridge_action(lambda _: None)
+            self.assertEqual(result["queues"]["queued"], 3)
+            self.assertTrue(result["daemon_stale"])
+            self.assertEqual(result["quota"]["local_guard"]["cooldown_remaining_sec"], 0)
+
+            backend.save_config({"bridge": {"root_dir": "other-bridge"}})
+            backend._bridge_action(lambda _: None)
+            self.assertEqual(backend.snapshot()["bridge"]["queues"]["queued"], 0)
+            self.assertIsNone(backend.snapshot()["bridge"]["heartbeat_at"])
+
     def test_live_reads_age_cached_bridge_and_reuse_running_vm_anchor(self):
         backend = LiveBackend(self.store, dock=Mock())
         backend.close()

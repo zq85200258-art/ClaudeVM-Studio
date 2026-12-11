@@ -1,4 +1,4 @@
-"""PR-1 boundary checks using isolated fixtures with no live task or guest."""
+"""Privileged bridge boundary checks using isolated fixtures with no live task or guest."""
 
 import json
 import os
@@ -78,6 +78,24 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
                           "Get-CredentialEntropy", "ProtectedData]::Unprotect", "'LocalMachine'")
         self.assert_order(function("Get-VMBusCredential", source(DAEMON)), "Read-MachineCredential",
                           "-VmId", "-GuestUser", "-BlobPath", "-SaltPath")
+
+    def test_retention_uses_protected_paths_and_powershell_51_publication(self):
+        daemon = source(DAEMON)
+        writer = function("Write-AtomicJson", daemon)
+        self.assert_order(writer, "[IO.FileMode]::CreateNew", "[IO.FileAccess]::Write", "[IO.FileShare]::None",
+                          "[IO.FileOptions]::None", "Flush($true)", "for ($attempt", "Assert-NoReparsePath $Path",
+                          "Assert-NoReparsePath $tmp", "[IO.File]::Exists($Path)", "[NullString]::Value",
+                          "[IO.File]::Move", "Start-Sleep")
+        self.assert_order(function("Test-InactiveCompletedJob", daemon), "$QueuedDir", "$RunningDir",
+                          "Get-ActiveClientLock")
+        self.assert_order(function("Clear-CompletedJobs", daemon), "Get-ProtectedCompletedTree", "LastWriteTimeUtc",
+                          "Sort-Object", "$age.TotalMinutes -lt 10", "Test-InactiveCompletedJob",
+                          "Get-ProtectedCompletedTree", "Test-InactiveCompletedJob", "[IO.Directory]::Delete")
+        guest_cleanup = function("Clear-GuestRun", daemon)
+        self.assert_order(guest_cleanup, "$parts.Push", "$parts.Pop", "ReparsePoint", "Get-ChildItem",
+                          "ReparsePoint", "$entries.Count - 1", "[IO.Directory]::Delete($item.FullName, $false)")
+        self.assert_order(function("Invoke-QueuedJob", daemon), "finally {", "Clear-GuestRun",
+                          "[IO.File]::Delete($runningPath)")
 
     def test_sampling_requires_running_vm_and_bounds_work_and_request_lifetime(self):
         daemon = source(DAEMON)
@@ -236,6 +254,137 @@ foreach ($script in @('Install-Bridge.ps1','Host-VMBusDaemon.ps1','Guest-RunClau
 }
 """)
 
+    def test_atomic_json_retries_real_sharing_and_rechecks_replace_or_move(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-LocalPath','Assert-NoReparsePath',
+    'Write-AtomicJson','Clear-StaleAtomicTemps'))
+function Assert-TrustedPath { param($Path) Assert-NoReparsePath $Path }
+function Write-DaemonLog { param($Message, $Level) }
+$StatusTempDir = Join-Path $root 'temps'
+$null = [IO.Directory]::CreateDirectory($StatusTempDir)
+$target = Join-Path $root 'fixture.json'
+$script:retryCount = 0
+$script:releaseReader = $false
+function Start-Sleep {
+    param([int]$Milliseconds)
+    Assert-Fixture ($Milliseconds -ge 20 -and $Milliseconds -le 50) 'Retry delay was out of bounds'
+    $script:retryCount++
+    if ($script:releaseReader) {
+        $reader.Dispose()
+        [IO.File]::Delete($target)
+    }
+}
+Write-AtomicJson $target @{ old = $true }
+$reader = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    $failed = $false
+    try { Write-AtomicJson $target @{ latest = 1 } } catch { $failed = $true }
+    Assert-Fixture ($failed -and $script:retryCount -eq 4) 'Open reader did not exhaust the retry budget'
+    Assert-Fixture ((Get-Content -Raw -LiteralPath $target | ConvertFrom-Json).old) 'Old result was lost'
+    Assert-Fixture (@(Get-ChildItem -LiteralPath $StatusTempDir).Count -eq 0) 'Writer temp leaked after failure'
+
+    $script:releaseReader = $true
+    Write-AtomicJson $target @{ latest = 2 }
+    Assert-Fixture ($script:retryCount -eq 5) 'Retry did not recover when the destination disappeared'
+    Assert-Fixture ((Get-Content -Raw -LiteralPath $target | ConvertFrom-Json).latest -eq 2) 'New result was incomplete'
+} finally { $reader.Dispose() }
+
+$now = [DateTime]::UtcNow
+$stale = Join-Path $StatusTempDir 'result.json.11111111111111111111111111111111.tmp'
+$live = Join-Path $StatusTempDir 'job.json.22222222222222222222222222222222.tmp'
+$nearMatch = Join-Path $StatusTempDir 'unknown.json.33333333333333333333333333333333.tmp'
+foreach ($path in @($stale, $live, $nearMatch)) {
+    [IO.File]::WriteAllText($path, '{}')
+    [IO.File]::SetLastWriteTimeUtc($path, $now.AddHours(-2))
+}
+$recent = Join-Path $StatusTempDir 'status.json.44444444444444444444444444444444.tmp'
+[IO.File]::WriteAllText($recent, '{}')
+$writer = [IO.File]::Open($live, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+try { Clear-StaleAtomicTemps $now } finally { $writer.Dispose() }
+Assert-Fixture (-not [IO.File]::Exists($stale)) 'A stale minted temp survived'
+foreach ($path in @($live, $nearMatch, $recent)) {
+    Assert-Fixture ([IO.File]::Exists($path)) 'A live temp or unrelated file was removed'
+}
+""")
+
+    def test_completed_retention_checks_age_count_bytes_and_activity(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-LocalPath','Assert-NoReparsePath',
+    'Get-ActiveClientLock','Test-InactiveCompletedJob','Get-ProtectedCompletedTree','Clear-CompletedJobs'))
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Initialize-FileBoundary'))
+$assignment = (Read-ScriptAst 'Install-Bridge.ps1').Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$fileBoundarySource'
+}, $false)
+. ([scriptblock]::Create($assignment.Extent.Text))
+Initialize-FileBoundary
+function Assert-TrustedPath { param($Path, [switch]$AllowIngress) Assert-NoReparsePath $Path }
+function Write-DaemonLog { param($Message, $Level) }
+$ProducedJobIdPattern = '\Ajob-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\z'
+$StateDir = Join-Path $root 'state'
+$CompletedDir = Join-Path $root 'completed'
+$QueuedDir = Join-Path $root 'queued'
+$RunningDir = Join-Path $root 'running'
+foreach ($path in @($StateDir, $CompletedDir, $QueuedDir, $RunningDir)) { $null = [IO.Directory]::CreateDirectory($path) }
+$now = [DateTime]::UtcNow
+function New-CompletedFixture {
+    param([string]$Id, [double]$AgeDays, [int]$Bytes = 0)
+    $job = Join-Path $CompletedDir $Id
+    $output = Join-Path $job 'outputs\nested'
+    $null = [IO.Directory]::CreateDirectory($output)
+    [IO.File]::WriteAllBytes((Join-Path $output 'test.txt'), [byte[]]::new($Bytes))
+    $resultPath = Join-Path $job 'result.json'
+    [IO.File]::WriteAllText($resultPath, (@{ job_id = $Id; state = 'completed' } | ConvertTo-Json), $utf8NoBom)
+    [IO.File]::SetLastWriteTimeUtc($resultPath, $now.AddDays(-$AgeDays))
+    return $job
+}
+$active = New-CompletedFixture 'job-20200101-000000-00000001' 21
+$queued = New-CompletedFixture 'job-20200101-000000-00000002' 21
+$running = New-CompletedFixture 'job-20200101-000000-00000003' 21
+$grace = New-CompletedFixture 'job-20200101-000000-00000004' (9 / 1440.0)
+$expired = New-CompletedFixture 'job-20200101-000000-00000005' 15
+$legacy = New-CompletedFixture 'legacy-job' 30
+$lockPath = Join-Path $StateDir 'client.lock'
+$current = [Diagnostics.Process]::GetCurrentProcess()
+try { $created = $current.StartTime.ToFileTimeUtc() } finally { $current.Dispose() }
+$lock = @{ pid = $PID; process_creation_time_100ns = $created
+           ownership_token = '11111111111111111111111111111111'; job_id = (Split-Path -Leaf $active) }
+function Write-FixtureLock {
+    [IO.File]::WriteAllText($lockPath, ($lock | ConvertTo-Json), $utf8NoBom)
+}
+$lock.process_creation_time_100ns = $created - 1
+Write-FixtureLock
+Assert-Fixture (Test-InactiveCompletedJob $lock.job_id) 'A reused PID was treated as the original owner'
+$lock.process_creation_time_100ns = $created
+Write-FixtureLock
+[IO.File]::WriteAllText((Join-Path $QueuedDir ((Split-Path -Leaf $queued) + '.json')), '{}')
+[IO.File]::WriteAllText((Join-Path $RunningDir ((Split-Path -Leaf $running) + '.json')), '{}')
+
+$config = @{ retention = @{ max_completed_jobs = 100; max_completed_age_days = 14; max_completed_total_mb = 256 } }
+Clear-CompletedJobs $now
+Assert-Fixture (-not [IO.Directory]::Exists($expired)) 'Expired terminal publication survived'
+foreach ($path in @($active, $queued, $running, $grace, $legacy)) {
+    Assert-Fixture ([IO.Directory]::Exists($path)) 'A protected completed job was pruned'
+}
+
+$bytesOld = New-CompletedFixture 'job-20200101-000000-00000006' 2 800KB
+$newer = New-CompletedFixture 'job-20200101-000000-00000007' 1 400KB
+$config.retention.max_completed_total_mb = 1
+Clear-CompletedJobs $now
+Assert-Fixture (-not [IO.Directory]::Exists($bytesOld) -and [IO.Directory]::Exists($newer)) 'Byte limit pruned wrong jobs'
+
+$countOld = New-CompletedFixture 'job-20200101-000000-00000008' 3
+$config.retention.max_completed_jobs = 5
+Clear-CompletedJobs $now
+Assert-Fixture (-not [IO.Directory]::Exists($countOld) -and [IO.Directory]::Exists($newer)) 'Count limit pruned wrong jobs'
+
+[IO.File]::WriteAllText($lockPath, '{')
+$config.retention.max_completed_jobs = 0
+Clear-CompletedJobs $now
+Assert-Fixture ([IO.Directory]::Exists($newer)) 'Uncertain lock ownership allowed pruning'
+""")
+
     def test_busy_job_refuses_stop_and_recovery_without_changing_staging(self):
         self.run_ps(QUEUE_FIXTURE + r"""
 $lock = Join-Path $dataRoot 'state\client.lock'
@@ -364,6 +513,34 @@ foreach ($pair in @(@('A.txt','a.txt'),@('Folder/a.txt','folder/b.txt'),@('file'
 Assert-Fixture (-not [IO.Directory]::Exists($CompletedDir)) 'Rejected output created files or directories'
 """)
         self.assertEqual(list(target.iterdir()), [])
+
+    def test_guest_run_cleanup_leaves_junction_targets_and_workspaces(self):
+        job = "job-20200101-000000-00000001"
+        run = self.fixture / "runs" / job
+        run.mkdir(parents=True)
+        (run / "prompt.txt").write_text("fixture", encoding="ascii")
+        nested = run / "nested"
+        nested.mkdir()
+        (nested / "result.json").write_text("{}", encoding="ascii")
+        workspace = self.fixture / "workspace"
+        workspace.mkdir()
+        (workspace / "keep.txt").write_text("keep", encoding="ascii")
+        junction = run / "link"
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(workspace)],
+                                capture_output=True, text=True, errors="replace", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.addCleanup(junction.rmdir)
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-LocalPath','Clear-GuestRun'))
+function Invoke-DirectCommand {
+    param($Session, $ArgumentList, $ScriptBlock)
+    & $ScriptBlock @ArgumentList
+}
+$ProducedJobIdPattern = '\Ajob-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\z'
+Clear-GuestRun $null 'job-20200101-000000-00000001' $root
+""")
+        self.assertEqual([path.name for path in run.iterdir()], ["link"])
+        self.assertEqual((workspace / "keep.txt").read_text(encoding="ascii"), "keep")
 
     def test_dpapi_entropy_binds_vm_principal_and_installation_salt(self):
         self.run_ps(r"""
