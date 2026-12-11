@@ -68,7 +68,7 @@ class MockBackend:
         for port in network["ports"]:
             port["open"] = True
         result["bridge"] = bridge_snapshot(
-            config["bridge"],
+            {**config["bridge"], "config_path": ""},
             {
                 "heartbeat_at": self._heartbeat,
                 "guest_claude_installed": True,
@@ -209,7 +209,10 @@ class MockBackend:
     def bridge_refresh_quota(self):
         return self.snapshot()["bridge"]
 
-    def bridge_update_plan_settings(self, plan):
+    def bridge_update_plan_settings(self, plan, *, effort=None, effort_revision=None):
         with self._lock:
-            self.save_config({"bridge": {"plan": plan}})
+            patch = {"plan": plan} if plan else {}
+            if effort is not None:
+                patch["default_effort"] = effort
+            self.save_config({"bridge": patch})
             return self.snapshot()["bridge"]

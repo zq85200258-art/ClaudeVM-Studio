@@ -44,6 +44,58 @@ class BridgeAdapterTests(unittest.TestCase):
         )
         return snapshot, delays
 
+    def test_bound_effort_updates_only_policy_and_fences_stale_writes(self):
+        path = self.base / "bridge.config.local.json"
+        self.config.update(enabled=True, config_path=path.name, default_effort="low")
+        initial = {"policy": {"default_effort": "medium", "budget_1h_max": 18}, "gateway": {"expected_country": ""}}
+        atomic_json(path, initial)
+        snapshot = self.adapter.snapshot()
+        self.assertEqual((snapshot["default_effort"], snapshot["effort_source"]), ("medium", "bridge"))
+        self.adapter.update_effort("auto", snapshot["effort_revision"])
+        expected = {**initial, "policy": {**initial["policy"], "default_effort": "auto"}}
+        self.assertFalse(path.with_name(f".{path.name}.effort.lock").exists())
+        self.assertEqual(read_json(path), expected)
+        new = self.adapter.snapshot()
+        self.assertNotEqual(new["effort_revision"], snapshot["effort_revision"])
+        with self.assertRaisesRegex(BackendError, "changed"):
+            self.adapter.update_effort("max", snapshot["effort_revision"])
+
+        replace = atomic_json
+
+        def competing_edit(destination, value, **options):
+            replace(path, {**expected, "gateway": {"expected_country": "GB"}})
+            return replace(destination, value, **options)
+
+        with patch("backend.adapters.bridge.atomic_json", side_effect=competing_edit):
+            with self.assertRaisesRegex(BackendError, "changed"):
+                self.adapter.update_effort("max", new["effort_revision"])
+        self.assertEqual(read_json(path)["policy"]["default_effort"], "auto")
+        self.assertEqual(read_json(path)["gateway"]["expected_country"], "GB")
+
+    def test_read_only_or_protected_effort_binding_is_safe(self):
+        import stat
+
+        self.config.update(enabled=True, config_path="bridge.config.local.json")
+        path = self.base / self.config["config_path"]
+        atomic_json(path, {"policy": {"default_effort": "xhigh"}})
+        old = self.adapter.snapshot()
+        path.chmod(stat.S_IREAD)
+        self.addCleanup(lambda: path.chmod(stat.S_IREAD | stat.S_IWRITE))
+        readonly = self.adapter.snapshot()
+        self.assertEqual(readonly["default_effort"], "xhigh")
+        self.assertIsNone(readonly["effort_revision"])
+        with self.assertRaisesRegex(BackendError, "read-only"):
+            self.adapter.update_effort("max", old["effort_revision"])
+        self.assertEqual(read_json(path)["policy"]["default_effort"], "xhigh")
+
+        self.config["config_path"] = "bin/bridge.config.local.json"
+        protected = self.base / self.config["config_path"]
+        atomic_json(protected, {"policy": {"default_effort": "high"}})
+        self.assertEqual(self.adapter.snapshot()["effort_source"], "unavailable")
+        with self.assertRaises(BackendError):
+            self.adapter.update_effort("max", old["effort_revision"])
+        self.assertEqual(read_json(protected)["policy"]["default_effort"], "high")
+
     def test_refresh_exits_on_each_status_signature_change(self):
         self.config["status_file"] = "daemon/status.json"
         for changed in ("mtime", "updated_at", "sampled_at"):

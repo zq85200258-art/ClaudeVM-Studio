@@ -4,7 +4,7 @@ from functools import wraps
 from math import isfinite
 
 from .common import BackendError, iso_utc
-from .config_store import identifier, nonempty
+from .config_store import EFFORT_LEVELS, identifier, nonempty
 
 
 ACTIONS = frozenset({
@@ -166,11 +166,14 @@ class BackendAPI:
 
     @endpoint
     def bridge_update_plan_settings(self, payload: dict | None = None):
-        plan = {
-            "label": _field(payload, "plan_label", nonempty),
-            **{
-                key: _field(payload, key, _bool)
-                for key in ("has_five_hour_limit", "has_weekly_limit", "has_weekly_opus_limit")
-            },
-        }
-        return self._backend.bridge_update_plan_settings(plan)
+        effort = _field(payload, "default_effort", _one_of(*EFFORT_LEVELS)) if "default_effort" in payload else None
+        revision = _field(payload, "effort_revision", identifier) if "effort_revision" in payload else None
+        fields = ("has_five_hour_limit", "has_weekly_limit", "has_weekly_opus_limit")
+        plan = {}
+        if effort is None or any(key in payload for key in ("plan_label", *fields)):
+            plan = {"label": _field(payload, "plan_label", nonempty), **{
+                key: _field(payload, key, _bool) for key in fields
+            }}
+        if effort is None:
+            return self._backend.bridge_update_plan_settings(plan)
+        return self._backend.bridge_update_plan_settings(plan, effort=effort, effort_revision=revision)

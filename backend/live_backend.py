@@ -10,7 +10,7 @@ from .adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellatio
 from .adapters.hyperv import HyperVAdapter
 from .adapters.services import ServiceAdapter
 from .adapters.windows import restart_task
-from .common import BackendError, parse_time
+from .common import BackendError, as_dict, iso_utc, parse_time, read_telemetry
 from .rdp_dock import RdpDock
 from .state import SnapshotState, connect_result, snapshot_for, with_rdp
 
@@ -32,6 +32,7 @@ class LiveBackend:
         self._visible = True
         self._route_generation = 0
         self._route_ports = None
+        self._telemetry_generation = None
         self._trace_slot = Lock()
         self._trace = None
         self._trace_status = ""
@@ -79,12 +80,12 @@ class LiveBackend:
             now = time()
             updates = {}
             if self._bridge_sample is not None:
-                config, sample = self._bridge_sample
-                updates["bridge"] = render_bridge(config, sample, now=now)
+                config, sample, effort = self._bridge_sample
+                updates["bridge"] = render_bridge(config, sample, now=now, effort=effort)
             network = self._snapshot["network"]
             if self._expire_trace():
                 updates["network"] = self._unverified(network)
-            elif not self._config["network"]["trace_url"] and self._config["network"]["gateway_status_path"]:
+            elif self._trace_result is None and self._config["network"]["gateway_status_path"]:
                 checked = parse_time(network["last_checked_at"])
                 if checked is not None and now - checked > STATUS_MAX_AGE_SEC and network["actual_exit_ip"]:
                     updates["network"] = self._unverified(network)
@@ -117,7 +118,7 @@ class LiveBackend:
             elif section == "bridge":
                 self._bridge_sample = None
                 if bridge_adapter is not None and bridge_adapter.cached_sample is not None:
-                    self._bridge_sample = bridge_adapter.config, bridge_adapter.cached_sample
+                    self._bridge_sample = (bridge_adapter.config, bridge_adapter.cached_sample, bridge_adapter.cached_effort)
             self._state.commit(**{section: value})
 
     def _publish_rdp(self, status, seq=None):
@@ -256,6 +257,7 @@ class LiveBackend:
                 if route_changed:
                     self._invalidate_route()
                     self._route_ports = None
+                    self._telemetry_generation = None
                     self._deep_pending = not demo and bool(config["network"]["trace_url"])
                 elif schedule_changed and config["network"]["trace_url"]:
                     self._schedule_trace()
@@ -370,8 +372,75 @@ class LiveBackend:
             "gateway_state": "degraded" if network["gateway_state"] == "online" else network["gateway_state"],
         }
 
+    @staticmethod
+    def _gateway_telemetry(adapter):
+        path = adapter.config["gateway_status_path"]
+        if not path:
+            return None, None, False
+        status = as_dict(read_telemetry(adapter.base / path))
+        attributed = "Routes" in status or "Route" in status
+        routes = status.get("Routes", [status])
+        if not isinstance(routes, list):
+            return None, None, attributed
+        endpoints = {
+            (item["host"].casefold(), item["port"]) for item in adapter.config["probe_ports"]
+            if item["id"] in ("socks", "vm_relay")
+        }
+        if not endpoints:
+            return None, None, attributed
+        matches = []
+        for item in routes:
+            record = as_dict(item)
+            ports = as_dict(record.get("Route")).get("ProbePorts")
+            if not isinstance(ports, list) or not all(
+                isinstance(port, dict) and isinstance(port.get("host"), str) and type(port.get("port")) is int
+                for port in ports
+            ):
+                continue
+            if len(ports) == len(endpoints) and {(port["host"].casefold(), port["port"]) for port in ports} == endpoints:
+                matches.append(record)
+        if len(matches) != 1:
+            return None, None, attributed
+        record = matches[0]
+        stamp = parse_time(record.get("Time"))
+        generation = record.get("Generation")
+        return (
+            (record, stamp) if stamp is not None and -300 <= time() - stamp <= STATUS_MAX_AGE_SEC else None,
+            str(generation) if type(generation) in (int, str) else None,
+            attributed,
+        )
+
+    @staticmethod
+    def _apply_gateway_telemetry(adapter, sample, telemetry):
+        record, stamp = telemetry
+        sample = {**sample, "actual_exit_ip": "", "actual_country": "", "colo": "",
+                  "last_checked_at": iso_utc(stamp), "exit_verified": False}
+        state = record.get("State")
+        if state == "Online":
+            adapter._apply_exit_fields(sample, record)
+        reachable = all(port["open"] for port in sample["ports"] if port["id"] in ("socks", "vm_relay"))
+        expected_ip, expected_country = sample["expected_exit_ip"], sample["expected_country"]
+        sample["exit_verified"] = bool(
+            reachable and sample["actual_exit_ip"]
+            and (not expected_ip or adapter._same_ip(sample["actual_exit_ip"], expected_ip))
+            and (not expected_country or sample["actual_country"] == expected_country)
+        )
+        sample["gateway_state"] = (
+            "online" if sample["exit_verified"] and all(port["open"] for port in sample["ports"])
+            else "degraded" if any(port["open"] for port in sample["ports"]) else "offline"
+        )
+        return sample
+
+    @staticmethod
+    def _probe_adapter(adapter, attributed):
+        if attributed and not adapter.config["trace_url"]:
+            # Apply only the selected record when the gateway publishes route bindings.
+            return EgressAdapter({**adapter.config, "gateway_status_path": ""}, adapter.base)
+        return adapter
+
     def _sample_network(self, adapter, generation, section_generation):
-        sample = adapter.sample_local()
+        telemetry, telemetry_generation, attributed = self._gateway_telemetry(adapter)
+        sample = self._probe_adapter(adapter, attributed).sample_local()
         with self._state_lock:
             if (
                 self._stopped.is_set() or self._restarting or generation != self._route_generation
@@ -382,13 +451,25 @@ class LiveBackend:
             before = self._route_ports
             self._route_ports = ports
             changed = before is not None and ports != before
-            if changed and any(before.get(key) and not state for key, state in ports.items()):
+            generation_changed = (
+                telemetry_generation is not None and self._telemetry_generation is not None
+                and telemetry_generation != self._telemetry_generation
+            )
+            if telemetry_generation is not None:
+                self._telemetry_generation = telemetry_generation
+            if generation_changed or (changed and any(before.get(key) and not state for key, state in ports.items())):
                 self._invalidate_route()
-            if adapter.config["trace_url"] and changed and any(state and not before.get(key) for key, state in ports.items()):
+            opened = changed and any(state and not before.get(key) for key, state in ports.items())
+            if adapter.config["trace_url"] and (opened or generation_changed):
                 if self._trace is None or self._trace():
                     self._deep_pending = True
                     self._medium_wake.set()
-            if not adapter.config["trace_url"]:
+            if telemetry is not None:
+                sample = self._apply_gateway_telemetry(adapter, sample, telemetry)
+                if self._trace_result is not None:
+                    self._trace_result = None
+                    self._trace_at = None
+            elif not adapter.config["trace_url"]:
                 current = self._snapshot["network"]
                 if not sample["last_checked_at"] and not adapter.config["gateway_status_path"] and not changed:
                     if current["last_checked_at"] and current["ports"] == sample["ports"]:
@@ -434,14 +515,24 @@ class LiveBackend:
                 generation = self._route_generation
                 self._deep_pending = False
                 self._schedule_trace()
-            result = adapter.probe(cancelled=token)
+            telemetry, telemetry_generation, attributed = self._gateway_telemetry(adapter)
+            prober = self._probe_adapter(adapter, attributed)
+            if telemetry is not None:
+                result = self._apply_gateway_telemetry(adapter, prober.sample_local(), telemetry)
+            else:
+                result = prober.probe(cancelled=token)
             with self._state_lock:
                 if token() or generation != self._route_generation:
                     return deepcopy(self._snapshot["network"])
-                if adapter.config["trace_url"]:
+                if adapter.config["trace_url"] and telemetry is None:
                     self._trace_status = "" if result["actual_exit_ip"] else "deep_failed"
                     self._trace_at = monotonic() if result["actual_exit_ip"] else None
                     self._trace_result = result if result["actual_exit_ip"] else None
+                if telemetry_generation is not None:
+                    self._telemetry_generation = telemetry_generation
+                if telemetry is not None:
+                    self._trace_status = ""
+                    self._trace_at = self._trace_result = None
                 if self._route_ports is None:
                     self._route_ports = self._route_state(result)
                 self._state.commit(network=result)
@@ -513,9 +604,20 @@ class LiveBackend:
             self._publish("bridge", result, section_generation, bridge_adapter=adapter)
             return result
 
-    def bridge_update_plan_settings(self, plan):
+    def bridge_update_plan_settings(self, plan, *, effort=None, effort_revision=None):
         with self._action_lock, self._blocks["bridge"]:
-            config = self._save_config({"bridge": {"plan": plan}}, preserve_bridge=True)
+            patch = {"plan": plan} if plan else {}
+            if effort is not None:
+                if self._bridge_adapter.effort_bound:
+                    if self._demo:
+                        raise BackendError("CONFIG_INVALID", "Save a local profile before editing the Bridge configuration.")
+                    self._bridge_adapter.update_effort(effort, effort_revision)
+                else:
+                    patch["default_effort"] = effort
+            if patch:
+                config = self._save_config({"bridge": patch}, preserve_bridge=True)
+            else:
+                config, _, _, _ = self._current("bridge")
             _, base, section_generation, _ = self._current("bridge")
             result = self._refresh_bridge(config, base)
             self._publish("bridge", result, section_generation, bridge_adapter=self._bridge_adapter)

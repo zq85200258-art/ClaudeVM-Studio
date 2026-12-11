@@ -10,6 +10,8 @@ from threading import RLock
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from bridge.config_loader import EFFORT_LEVELS
+
 from .common import (
     ROOT, BackendError, atomic_json, is_device_name, is_unsafe_path_str, read_json,
     reject_reparse_chain, scheduler_task_parts,
@@ -137,6 +139,13 @@ def local_path(value):
     return string(value) and not is_unsafe_path_str(value)
 
 
+def bridge_config_path(value):
+    if not local_path(value) or not value:
+        return value == ""
+    name = PureWindowsPath(value).name.casefold()
+    return name.endswith(".json") and name not in {"bridge.config.example.json", "config.example.json", "config.local.json"}
+
+
 def credential_path(value):
     return local_path(value) and (not value or value.lower().endswith(".xml"))
 
@@ -227,6 +236,11 @@ SAMPLING_DEFAULTS = {
     "medium_hidden_sec": 45,
     "deep_interval_sec": 0,
 }
+PROFILE_DEFAULTS = {
+    "sampling": SAMPLING_DEFAULTS,
+    "vm": {"rdp": {"dynamic_resize": True, "fixed_resolution": "1920x1080"}},
+    "bridge": {"default_effort": "auto", "config_path": ""},
+}
 SCHEMA = {
     "schema_version": choice("1.1"),
     "profile_name": nonempty,
@@ -237,6 +251,7 @@ SCHEMA = {
             "host": rdp_host, "port": PORT, "redirect_clipboard": boolean,
             "redirect_drives": boolean, "allowed_drive_letter": choice(""),
             "redirect_timezone": boolean, "redirect_audio_capture": boolean,
+            "dynamic_resize": boolean, "fixed_resolution": choice("", "1920x1080", "1600x900"),
             "dpi_scale_percent": integer(100, 500),
         },
         "memory_presets_mb": [PRESET],
@@ -252,7 +267,7 @@ SCHEMA = {
     "bridge": {
         "enabled": boolean, "root_dir": local_path, "daemon_task_name": task_name,
         **dict.fromkeys(BRIDGE_FILES, bridge_file),
-        "default_model": nonempty,
+        "default_model": nonempty, "default_effort": choice(*EFFORT_LEVELS), "config_path": bridge_config_path,
         "plan": {
             "label": nonempty, "has_five_hour_limit": boolean, "has_weekly_limit": boolean,
             "has_weekly_opus_limit": boolean, "cooldown_sec": integer(0, 86400),
@@ -297,7 +312,7 @@ def field_errors(value, schema, path="config"):
 def validate_profile(value: dict, base: Path | None = None) -> list[str]:
     if contains_secrets(value):
         return ["Plaintext secret fields are forbidden. Use credential_ref for RDP credentials."]
-    value = merge({"sampling": SAMPLING_DEFAULTS}, value)
+    value = merge(PROFILE_DEFAULTS, value)
     errors = list(field_errors(value, SCHEMA))
     if errors:
         return errors
@@ -311,6 +326,8 @@ def validate_profile(value: dict, base: Path | None = None) -> list[str]:
     if any(not p["min_mb"] <= p["startup_mb"] <= p["max_mb"] for p in value["vm"]["memory_presets_mb"]):
         errors.append("Memory presets must satisfy min_mb <= startup_mb <= max_mb.")
     rdp = value["vm"]["rdp"]
+    if not rdp["dynamic_resize"] and not rdp["fixed_resolution"]:
+        errors.append("Select a supported fixed RDP resolution.")
     if any(rdp[key] for key in ("redirect_drives", "redirect_timezone", "redirect_audio_capture")):
         errors.append("Drive, timezone and audio capture redirection must stay disabled.")
     if base is not None:
@@ -319,6 +336,7 @@ def validate_profile(value: dict, base: Path | None = None) -> list[str]:
             ("vm.credential_ref", base, value["vm"]["credential_ref"]),
             ("network.gateway_status_path", base, value["network"]["gateway_status_path"]),
             ("bridge.root_dir", base, bridge["root_dir"]),
+            ("bridge.config_path", base, bridge["config_path"]),
         ]
         if bridge["root_dir"]:
             locations.extend((f"bridge.{key}", base / bridge["root_dir"], bridge[key]) for key in BRIDGE_FILES)
@@ -351,7 +369,7 @@ class ConfigStore:
             override = {} if self._source == self._example else read_json(self._source)
             if not isinstance(defaults, dict) or not isinstance(override, dict):
                 raise ValueError
-            self._config = merge(merge({"sampling": SAMPLING_DEFAULTS}, defaults), redact_secrets(override))
+            self._config = merge(merge(PROFILE_DEFAULTS, defaults), redact_secrets(override))
             if validate_profile(self._config, self._source.parent):
                 raise ValueError
         except (OSError, ValueError, RecursionError):

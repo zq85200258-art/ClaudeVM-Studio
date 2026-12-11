@@ -61,8 +61,8 @@ function createInitialMockConfig(): EditableConfig {
       provider: 'hyperv',
       vm_name: 'Claude-Sandbox-VM',
       vm_id: '',
-      computer_name: 'WORKSTATION-01',
-      credential_ref: 'example.credential.xml',
+      computer_name: '',
+      credential_ref: '',
       rdp: {
         host: '127.0.0.1',
         port: 13389,
@@ -71,6 +71,8 @@ function createInitialMockConfig(): EditableConfig {
         allowed_drive_letter: '',
         redirect_timezone: false,
         redirect_audio_capture: false,
+        dynamic_resize: true,
+        fixed_resolution: '1920x1080',
         dpi_scale_percent: 100,
       },
       memory_presets_mb: [
@@ -85,7 +87,7 @@ function createInitialMockConfig(): EditableConfig {
       gateway_status_path: 'state/gateway-status.json',
       expected_exit_ip: '203.0.113.42',
       expected_country: 'US',
-      trace_url: 'https://www.cloudflare.com/cdn-cgi/trace',
+      trace_url: '',
       probe_ports: [
         { id: 'socks', label: '本地网关 SOCKS', host: '127.0.0.1', port: 1080 },
         { id: 'vm_relay', label: '虚拟机隔离转发', host: '172.16.0.1', port: 8080 },
@@ -94,13 +96,15 @@ function createInitialMockConfig(): EditableConfig {
     },
     bridge: {
       enabled: true,
-      root_dir: 'claude-vm-bridge',
+      root_dir: '',
       status_file: 'state/status.json',
       call_history_file: 'state/call_history.json',
       circuit_breaker_file: 'state/circuit_breaker.json',
       sessions_file: 'state/sessions.json',
       daemon_task_name: 'ClaudeVM-Bridge',
       default_model: 'opus',
+      default_effort: 'auto',
+      config_path: '',
       plan: {
         label: 'Claude Pro',
         has_five_hour_limit: true,
@@ -184,6 +188,9 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       guest_claude_installed: true,
       guest_claude_logged_in: true,
       default_model: cfg.bridge.default_model,
+      default_effort: cfg.bridge.default_effort,
+      effort_source: 'studio',
+      effort_revision: null,
       guest_exit_ip: cfg.network.expected_exit_ip,
       last_error: '',
       queues: { queued: 0, running: 0, completed: 11 },
@@ -546,7 +553,7 @@ class StudioBridgeClient {
       };
       this.mockState.network.gateway_name = this.mockConfig.network.gateway_name;
       this.mockState.network.expected_exit_ip = this.mockConfig.network.expected_exit_ip;
-      this.mockState.network.expected_country = (this.mockConfig.network.expected_country || 'US').toUpperCase();
+      this.mockState.network.expected_country = this.mockConfig.network.expected_country.toUpperCase();
       if (this.mockConfig.network.expected_exit_ip) {
         this.mockState.network.actual_exit_ip = this.mockConfig.network.expected_exit_ip;
         this.mockState.bridge.guest_exit_ip = this.mockConfig.network.expected_exit_ip;
@@ -566,6 +573,7 @@ class StudioBridgeClient {
       };
       this.mockState.bridge.enabled = this.mockConfig.bridge.enabled;
       this.mockState.bridge.default_model = this.mockConfig.bridge.default_model || 'opus';
+      this.mockState.bridge.default_effort = this.mockConfig.bridge.default_effort;
       this.mockState.bridge.quota.plan_label = this.mockConfig.bridge.plan.label;
       this.mockState.bridge.quota.five_hour.enabled = this.mockConfig.bridge.plan.has_five_hour_limit;
       this.mockState.bridge.quota.weekly.enabled = this.mockConfig.bridge.plan.has_weekly_limit;
@@ -609,6 +617,11 @@ class StudioBridgeClient {
 
       case 'bridge_update_plan_settings': {
         const plan = payload as unknown as PlanSettingsPayload;
+        if ('default_effort' in plan) {
+          this.mockConfig.bridge.default_effort = plan.default_effort;
+          this.mockState.bridge.default_effort = plan.default_effort;
+          return ok(this.mockState.bridge);
+        }
         this.mockConfig.bridge.plan.label = plan.plan_label || this.mockConfig.bridge.plan.label;
         this.mockConfig.bridge.plan.has_five_hour_limit = Boolean(plan.has_five_hour_limit);
         this.mockConfig.bridge.plan.has_weekly_limit = Boolean(plan.has_weekly_limit);

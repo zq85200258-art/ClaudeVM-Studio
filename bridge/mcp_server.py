@@ -27,15 +27,21 @@ from typing import Any
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
 if __package__:
     from . import gate
-    from .config_loader import load_config, task_parts
+    from . import config_loader
 else:
     if str(DEFAULT_BRIDGE_ROOT) not in sys.path:
         sys.path.insert(0, str(DEFAULT_BRIDGE_ROOT))
     import gate
-    from config_loader import load_config, task_parts
+    import config_loader
 
+EFFORT_LEVELS = config_loader.EFFORT_LEVELS
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 VALID_MODELS = ("opus", "sonnet")
+_EFFORT_OMITTED = object()
+EFFORT_UNSUPPORTED_RE = re.compile(
+    r"(?:unknown|unsupported|invalid|unrecognized|unexpected|not supported)[^\r\n]{0,120}(?:--effort|effort level)"
+    r"|(?:--effort|effort level)[^\r\n]{0,120}(?:unsupported|invalid|not supported|not available|not recognized)", re.I,
+)
 NON_RETRYABLE_STATES = frozenset({
     "rate_limited",
     "auth_required",
@@ -378,6 +384,11 @@ TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
                     "enum": list(VALID_MODELS),
                     "description": "Claude model. Omit to use the configured default.",
                 },
+                "effort": {
+                    "type": "string",
+                    "enum": list(EFFORT_LEVELS),
+                    "description": "Thinking effort. Omit to inherit the Bridge default. Use auto for the native default.",
+                },
                 "resume_session_id": {
                     "type": "string",
                     "description": (
@@ -439,6 +450,11 @@ TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
                     "enum": list(VALID_MODELS),
                     "description": "Claude model. Omit to use the configured default.",
                 },
+                "effort": {
+                    "type": "string",
+                    "enum": list(EFFORT_LEVELS),
+                    "description": "Thinking effort. Omit to inherit the Bridge default. Use auto for the native default.",
+                },
                 "resume_session_id": {
                     "type": "string",
                     "description": (
@@ -490,10 +506,13 @@ class ClaudeVMBridgeServer:
         *,
         config_path: Path | str | None = None,
     ):
-        self.config = load_config(config_path, bridge_root=bridge_root or DEFAULT_BRIDGE_ROOT)
+        lookup = bridge_root or DEFAULT_BRIDGE_ROOT
+        self._config_path, _, _ = config_loader.config_location(config_path, bridge_root=lookup)
+        self.config = config_loader.load_config(self._config_path, bridge_root=lookup)
+        self._has_operator_config = self._config_path.is_file()
         self.root = Path(bridge_root or self.config["host"]["bridge_root"]).absolute()
         self.task_name = self.config["host"]["daemon_task_name"]
-        task_path, task_leaf = task_parts(self.task_name)
+        task_path, task_leaf = config_loader.task_parts(self.task_name)
         self._task_path = task_path + task_leaf
         self.gateway = self.config["gateway"]
         if not isinstance(self.gateway["enabled"], bool):
@@ -1220,6 +1239,26 @@ class ClaudeVMBridgeServer:
 
         return False, f"daemon unhealthy/stale (stale={daemon_stale}, heartbeat_age_sec={heartbeat_age}; {combined})"
 
+    def _effective_effort(self, effort):
+        if effort is not _EFFORT_OMITTED:
+            if effort not in EFFORT_LEVELS:
+                raise ToolExecutionError({"error": "invalid_argument", "message": "Invalid thinking effort."})
+            return effort
+        try:
+            config_loader.reject_reparse_chain(self._config_path)
+            try:
+                overrides = config_loader._read_object(self._config_path)
+            except FileNotFoundError:
+                if self._has_operator_config:
+                    raise
+                return self.config["policy"]["default_effort"]
+            self._has_operator_config = True
+            return config_loader.config_from_overrides(overrides)["policy"]["default_effort"]
+        except (OSError, ValueError, RecursionError):
+            raise ToolExecutionError({
+                "error": "config_invalid", "message": "The Bridge effort configuration could not be read.",
+            }) from None
+
     def _run_job(
         self,
         *,
@@ -1234,6 +1273,7 @@ class ClaudeVMBridgeServer:
         resume_session_id: str | None = None,
         max_turns: int = 10,
         timeout_sec: int = 420,
+        effort: Any = _EFFORT_OMITTED,
     ) -> dict[str, Any]:
         if model is None:
             model = self.default_model
@@ -1249,6 +1289,8 @@ class ClaudeVMBridgeServer:
             )
         if not isinstance(allow_bash, bool):
             raise ToolExecutionError({"error": "invalid_argument", "message": "allow_bash must be a boolean"})
+
+        effort = self._effective_effort(effort)
 
         # 1. Collect files & run deterministic Zero-CN + Anthropic Usage Policy Airlock BEFORE touching queue or lock.
         collected = self._collect_files(files=files, inline_files=inline_files, target_root=target_root)
@@ -1302,7 +1344,7 @@ class ClaudeVMBridgeServer:
         queued_record = None
         result_data: dict[str, Any] | None = None
         try:
-            # 3. Single-flight lock + Pro anti-bot pacing.
+            # 3. Single-flight lock and configured pacing.
             lock_path = self._acquire_lock(job_id)
             self._sweep_staging(job_id)
             self._check_call_budget()
@@ -1329,6 +1371,7 @@ class ClaudeVMBridgeServer:
                 "project_slug": project_slug,
                 "prompt": prompt,
                 "model": model,
+                "effort": effort,
                 "resume_session_id": resolved_session,
                 "max_turns": max_turns,
                 "allow_bash": bool(allow_bash) if mode == "code" else False,
@@ -1404,14 +1447,21 @@ class ClaudeVMBridgeServer:
             # Escalate structured error diagnostics into fail-closed enforcement states (never scan clean replies).
             if state not in ("completed", "ok", "success") or error_msg:
                 raw_meta = result_data.get("raw_cli_meta")
-                stderr_diag = raw_meta.get("stderr", "") if isinstance(raw_meta, dict) else ""
-                err_diag = "\n".join(str(x) for x in (error_msg or "", stderr_diag or "") if x)
+                meta = raw_meta if isinstance(raw_meta, dict) else {}
+                err_diag = "\n".join(
+                    value[:16384] for value in (error_msg, meta.get("stderr"), meta.get("diagnostic"))
+                    if isinstance(value, str)
+                )
                 if state != "account_restricted" and ACCOUNT_RESTRICTED_RE.search(err_diag):
                     state = "account_restricted"
                     response_payload["state"] = state
                 elif state not in ("account_restricted", "policy_blocked") and POLICY_BLOCK_RE.search(err_diag):
                     state = "policy_blocked"
                     response_payload["state"] = state
+                elif state == "error" and effort != "auto" and EFFORT_UNSUPPORTED_RE.search(err_diag):
+                    message = "The guest Claude CLI or selected model does not support this thinking effort."
+                    response_payload.update(error=message, message=message, response_text="", retryable=False)
+                    raise ToolExecutionError(response_payload)
 
             # Never retry on non-retryable states; trip circuit breaker & surface as isError=true.
             if state in NON_RETRYABLE_STATES:
@@ -1437,6 +1487,7 @@ class ClaudeVMBridgeServer:
                         "Claude Code inside the isolated guest VM requires login (auth_required). Circuit breaker tripped; "
                         "open the VM desktop and run 'Claude Code Login' shortcut once. Do NOT retry automatically."
                     )
+                response_payload.update(error=response_payload["message"], response_text="")
                 raise ToolExecutionError(response_payload)
 
             if state not in ("completed", "ok", "success") or error_msg:
@@ -1470,6 +1521,7 @@ class ClaudeVMBridgeServer:
         resume_session_id: str | None = None,
         max_turns: int = 10,
         timeout_sec: int = 420,
+        effort: Any = _EFFORT_OMITTED,
     ) -> dict[str, Any]:
         return self._run_job(
             mode="ask",
@@ -1480,6 +1532,7 @@ class ClaudeVMBridgeServer:
             target_root=None,
             allow_bash=False,
             model=model,
+            effort=effort,
             resume_session_id=resume_session_id,
             max_turns=max_turns,
             timeout_sec=timeout_sec,
@@ -1497,6 +1550,7 @@ class ClaudeVMBridgeServer:
         resume_session_id: str | None = None,
         max_turns: int = 15,
         timeout_sec: int = 600,
+        effort: Any = _EFFORT_OMITTED,
     ) -> dict[str, Any]:
         return self._run_job(
             mode="code",
@@ -1507,6 +1561,7 @@ class ClaudeVMBridgeServer:
             target_root=target_root,
             allow_bash=allow_bash,
             model=model,
+            effort=effort,
             resume_session_id=resume_session_id,
             max_turns=max_turns,
             timeout_sec=timeout_sec,

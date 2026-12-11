@@ -140,6 +140,16 @@ class HttpTests(unittest.TestCase):
         self.assertFalse(result["data"]["quota"]["five_hour"]["enabled"])
         self.assertTrue(result["data"]["quota"]["weekly"]["opus_enabled"])
 
+    def test_effort_update_via_allowlisted_action(self):
+        endpoint = "actions/bridge_update_plan_settings"
+        code, _, result = self.request("POST", endpoint, {"default_effort": "xhigh"})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["data"]["default_effort"], "xhigh")
+        self.assertIsNone(result["data"]["effort_revision"])
+        code, _, result = self.request("POST", endpoint, {"default_effort": "HIGH"})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["error"]["code"], "INVALID_PAYLOAD")
+
     def test_rejects_unknown_actions_paths_and_dev_server_binding(self):
         for verb, path in (("GET", "missing"), ("POST", "actions/__dict__"), ("POST", "actions/get_snapshot")):
             code, _, result = self.request(verb, path, headers={"Content-Type": "application/json"})

@@ -17,7 +17,7 @@ import sys
 from typing import Any, Iterable, Mapping
 
 if __package__:
-    from .config_loader import installed_config, load_config
+    from .config_loader import EFFORT_LEVELS, installed_config, load_config
 elif sys.flags.isolated:
     import importlib.util
 
@@ -26,8 +26,9 @@ elif sys.flags.isolated:
     config_loader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(config_loader)
     installed_config, load_config = config_loader.installed_config, config_loader.load_config
+    EFFORT_LEVELS = config_loader.EFFORT_LEVELS
 else:
-    from config_loader import installed_config, load_config
+    from config_loader import EFFORT_LEVELS, installed_config, load_config
 
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB
 
@@ -54,6 +55,7 @@ BLOCKED_DIR_NAMES = frozenset({
     ".aws",
     ".secrets",
     ".claude",
+    ".mcp.json",
     ".gemini",
     ".gnupg",
     ".kube",
@@ -61,6 +63,7 @@ BLOCKED_DIR_NAMES = frozenset({
     ".hg",
 })
 BLOCKED_BASENAMES = frozenset({
+    ".mcp.json",
     "id_rsa",
     "id_ed25519",
     ".envrc",
@@ -693,6 +696,9 @@ def check_job_file(
 
     if not isinstance(job, dict):
         return ["job_file: root JSON value must be an object"]
+
+    if "effort" in job and job["effort"] not in EFFORT_LEVELS:
+        return ["job_file: invalid effort"]
 
     prompt = job.get("prompt", "")
     project_slug = job.get("project_slug", "")

@@ -121,8 +121,12 @@ def retry_sharing(operation, *values, **options):
 
 
 def read_json(path: Path, max_bytes=MAX_JSON_BYTES):
-    data = retry_sharing(_read_json_bytes, path, max_bytes)
+    data = read_json_bytes(path, max_bytes)
     return json.loads(data.decode("utf-8-sig"))
+
+
+def read_json_bytes(path: Path, max_bytes=MAX_JSON_BYTES) -> bytes:
+    return retry_sharing(_read_json_bytes, path, max_bytes)
 
 
 def _open_json_fd(path: Path) -> int:
@@ -173,13 +177,15 @@ def _check_json_destination(path: Path) -> None:
         raise ValueError("Expected a regular JSON destination.")
 
 
-def _replace_json(temp: Path, path: Path) -> None:
+def _replace_json(temp: Path, path: Path, before_replace=None) -> None:
     _check_json_destination(path)
     reject_reparse_chain(temp.absolute(), path.parent.absolute())
+    if before_replace is not None:
+        before_replace()
     os.replace(temp, path)
 
 
-def atomic_json(path: Path, value) -> None:
+def atomic_json(path: Path, value, *, before_replace=None) -> None:
     retry_sharing(_check_json_destination, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
@@ -192,7 +198,10 @@ def atomic_json(path: Path, value) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        retry_sharing(_replace_json, temp, path)
+        if before_replace is None:
+            retry_sharing(_replace_json, temp, path)
+        else:
+            retry_sharing(_replace_json, temp, path, before_replace)
     finally:
         if temp is not None:
             try:

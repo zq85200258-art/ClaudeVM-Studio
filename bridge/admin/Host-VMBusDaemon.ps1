@@ -81,7 +81,8 @@ $DefaultsPath = Join-Path $ScriptBinDir 'bridge.config.example.json'
 $ValidatorPath = Join-Path $ScriptBinDir 'config_loader.py'
 $GatePyPath = Join-Path $ScriptBinDir 'gate.py'
 $GuestRunSrc = Join-Path $ScriptBinDir 'Guest-RunClaude.ps1'
-foreach ($path in @($ConfigPath, $DefaultsPath, $ValidatorPath, $GatePyPath, $GuestRunSrc)) { Assert-TrustedPath $path }
+$GuestHelperSrc = Join-Path $ScriptBinDir 'GuestJobHelper.dll'
+foreach ($path in @($ConfigPath, $DefaultsPath, $ValidatorPath, $GatePyPath, $GuestRunSrc, $GuestHelperSrc)) { Assert-TrustedPath $path }
 $raw = Read-ConfigObject $ConfigPath
 if ($raw.host.locked_dir -isnot [string] -or $raw.host.python_exe -isnot [string]) { throw 'Invalid pinned host settings.' }
 $CredDir = $raw.host.locked_dir
@@ -128,13 +129,25 @@ $GatewayStatus = $config.gateway.status_file
 $GatewayPaused = $config.gateway.paused_file
 $GatewayTask = if ($GatewayEnabled) { Split-ExactTask $config.gateway.task_name } else { @{} }
 $ExpectedExitIP = $config.gateway.expected_exit_ip
+$ExpectedCountry = $config.gateway.expected_country
+$TraceUrl = $config.gateway.trace_url
+$RequireRouteProof = [bool]($ExpectedExitIP -or $TraceUrl -or ($GatewayEnabled -and $ExpectedCountry))
 $GatewayProbePorts = $config.gateway.probe_ports
 
 $VmId = [guid]$config.vm.id
 $VmName = $config.vm.name
 $GuestUser = "$($config.vm.guest_computer_name)\$($config.vm.guest_username)"
 $GuestProfileDir = $config.vm.guest_profile_dir
-$GuestWorkRoot = $config.vm.guest_work_root
+$GuestControlRoot = $config.vm.guest_control_root
+$GuestWorkspaceRoot = $config.vm.guest_workspace_root
+$GuestEnrollment = $config.guest_installation
+$GuestRunner = if ($GuestEnrollment.runner_script) { $GuestEnrollment.runner_script } else { 'Guest-RunClaude.ps1' }
+$StreamCache = if ($GuestEnrollment.stream_cache) { $GuestEnrollment.stream_cache } else { 'cli-rate-limits.json' }
+$StatuslineCache = if ($GuestEnrollment.statusline_cache) { $GuestEnrollment.statusline_cache } else { 'statusline-rate-limits.json' }
+$CacheMutex = if ($GuestEnrollment.cache_mutex) { $GuestEnrollment.cache_mutex } else { 'ClaudeVMBridgeStreamQuota' }
+$DefaultEffort = $config.policy.default_effort
+$EffortLevels = @('auto', 'low', 'medium', 'high', 'xhigh', 'max')
+$GuestHelperBytes = [Convert]::ToBase64String([BridgeFileBoundary]::Read($GuestHelperSrc, 1048576).Bytes)
 $DefaultModel = $config.policy.default_model
 $taskKey = Split-ExactTask $config.host.daemon_task_name
 $mutexKey = ($taskKey.TaskPath + $taskKey.TaskName).ToUpperInvariant().Replace('\', '/')
@@ -422,6 +435,7 @@ function Get-GatewayStatusObject {
         return $null
     }
     try {
+        Assert-TrustedPath $GatewayStatus
         return Read-ConfigObject $GatewayStatus
     } catch {
         return $null
@@ -442,34 +456,154 @@ function Test-GatewayStatusFresh {
     return ($ageSec -le $MaxAgeSec -and $ageSec -ge -300)
 }
 
-function Ensure-GatewayHealthy {
-    if (-not $GatewayEnabled) { return $true }
+function Get-GatewayRouteStatus {
+    param($StatusObject)
+    if (-not $StatusObject) { return }
+    $records = if ($StatusObject.PSObject.Properties['Routes']) { @($StatusObject.Routes) } else { @($StatusObject) }
+    $expected = @($GatewayProbePorts | ForEach-Object { ('{0}|{1}' -f $_.host, $_.port).ToLowerInvariant() } | Sort-Object)
+    if ($expected.Count -eq 0) { return }
+    $matched = @(
+        foreach ($record in $records) {
+            if (-not $record.Route) { continue }
+            $binding = $record.Route
+            if ($binding.VmId -and $binding.VmId -ine $VmId.ToString()) { continue }
+            $observed = @($binding.ProbePorts | ForEach-Object { ('{0}|{1}' -f $_.host, $_.port).ToLowerInvariant() } | Sort-Object)
+            if (($observed -join ';') -ceq ($expected -join ';')) { $record }
+        }
+    )
+    if ($matched.Count -eq 1) { return $matched[0] }
+}
 
+function New-VerifiedRoute {
+    param([string]$Address, [string]$Country, [string]$Stamp)
+    $parsedAddress = $null
+    $pinned = $null
+    if (-not [Net.IPAddress]::TryParse($Address, [ref]$parsedAddress)) { return }
+    if ($ExpectedExitIP -and (-not [Net.IPAddress]::TryParse($ExpectedExitIP, [ref]$pinned) -or
+        -not $parsedAddress.Equals($pinned))) { return }
+    $countryCode = $Country.ToUpperInvariant()
+    if ($ExpectedCountry -and $countryCode -cne $ExpectedCountry) { return }
+    if ($countryCode -cnotmatch '\A[A-Z]{2}\z') { $countryCode = '' }
+    return @{ ip = $parsedAddress.ToString(); country = $countryCode; time = $Stamp }
+}
+
+$script:RouteReady = $false
+$script:RouteGeneration = ''
+$script:RouteTelemetrySeen = $false
+$script:RouteTraceAttempted = $false
+$script:RouteTraceProof = $null
+
+function Read-RouteEvent {
+    param($Ports, [bool]$GuestRunning)
+    $status = Get-GatewayStatusObject
+    $route = Get-GatewayRouteStatus $status
+    $fresh = Test-GatewayStatusFresh $route
+    $availability = if ($fresh) { $route } elseif (
+        $status -and -not $status.PSObject.Properties['Routes'] -and
+        -not $status.PSObject.Properties['Route'] -and (Test-GatewayStatusFresh $status)
+    ) { $status } else { $null }
+    $generation = if ($route -and ($route.Generation -is [ValueType] -or $route.Generation -is [string])) {
+        [string]$route.Generation
+    } else { '' }
+    $available = -not $GatewayEnabled -or (
+        (-not $GatewayPaused -or -not (Test-Path -LiteralPath $GatewayPaused -PathType Leaf)) -and
+        $Ports.Values -notcontains $false -and
+        ($Ports.Count -gt 0 -or $availability.State -eq 'Online') -and
+        (-not $availability -or $availability.State -eq 'Online')
+    )
+    $ready = $available -and $GuestRunning
+    if (-not $ready -or -not $script:RouteReady -or ($generation -and $generation -cne $script:RouteGeneration)) {
+        $script:RouteTraceAttempted = $false
+        $script:RouteTraceProof = $null
+        $script:RouteTelemetrySeen = $false
+    }
+    $script:RouteReady = $ready
+    if ($generation -or -not $ready) { $script:RouteGeneration = $generation }
+    return @{ Available = $available; Ready = $ready; Fresh = $fresh; Record = $route }
+}
+
+function Invoke-GuestRouteTrace {
+    param($Session)
+    return Invoke-DirectCommand -Session $Session -TimeoutMs 8000 -ArgumentList @($TraceUrl) -ScriptBlock {
+        param([string]$Url)
+        $request = [Net.HttpWebRequest]::Create($Url)
+        $request.Proxy = $null
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = 5000
+        $request.ReadWriteTimeout = 3000
+        $response = $request.GetResponse()
+        try {
+            if ([int]$response.StatusCode -ne 200) { return }
+            $stream = $response.GetResponseStream()
+            try {
+                $buffer = [byte[]]::new(4097)
+                $length = 0
+                while ($length -lt $buffer.Length) {
+                    $read = $stream.Read($buffer, $length, $buffer.Length - $length)
+                    if ($read -eq 0) { break }
+                    $length += $read
+                }
+                if ($length -ge $buffer.Length) { return }
+                $ip = ''; $country = ''
+                foreach ($line in ([Text.Encoding]::ASCII.GetString($buffer, 0, $length) -split '\r?\n')) {
+                    if ($line -cmatch '\Aip=([0-9a-fA-F:.]+)\z') { $ip = $Matches[1] }
+                    if ($line -cmatch '\Aloc=([a-zA-Z]{2})\z') { $country = $Matches[1] }
+                }
+                return @{ IP = $ip; Country = $country }
+            } finally { $stream.Dispose() }
+        } finally { $response.Dispose() }
+    }
+}
+
+function Get-VerifiedRoute {
+    param($Observation, [pscredential]$Credential, $ExistingSession = $null)
+    if (-not $Observation.Ready) { return }
+    $record = $Observation.Record
+    if ($Observation.Fresh) {
+        $script:RouteTelemetrySeen = $true
+        $script:RouteTraceProof = $null
+        return New-VerifiedRoute ([string]$record.ExitIP) ([string]$record.Country) ([string]$record.Time)
+    }
+    if ($script:RouteTelemetrySeen) { return }
+    if ($TraceUrl -and -not $script:RouteTraceAttempted -and ($Credential -or $ExistingSession)) {
+        $script:RouteTraceAttempted = $true
+        $session = $ExistingSession
+        try {
+            if (-not $session) { $session = Open-DirectSession -VmId $VmId -Credential $Credential -TimeoutMs 5000 }
+            $sample = Invoke-GuestRouteTrace $session
+            if ($sample) {
+                $script:RouteTraceProof = New-VerifiedRoute $sample.IP $sample.Country ([DateTimeOffset]::UtcNow.ToString('o'))
+            }
+        } catch {
+            Write-DaemonLog -Message 'The guest route trace failed.' -Level 'WARN'
+        } finally {
+            if (-not $ExistingSession -and $session) { Close-DirectSession $session }
+        }
+    }
+    if ($script:RouteTraceProof -and (Test-GatewayStatusFresh ([pscustomobject]$script:RouteTraceProof))) {
+        return $script:RouteTraceProof
+    }
+}
+
+function Ensure-GatewayHealthy {
+    if (-not $GatewayEnabled) { return }
     $task = Get-ScheduledTask @GatewayTask -ErrorAction SilentlyContinue
-    if (-not $task) { throw "Gateway scheduled task '$($config.gateway.task_name)' was not found." }
+    if (-not $task) { throw 'The configured gateway scheduled task was not found.' }
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     $startAttempted = $false
     do {
-        if (Test-Path -LiteralPath $GatewayPaused -PathType Leaf) {
-            throw "Gateway task '$($config.gateway.task_name)' is manually paused."
+        if ($GatewayPaused -and (Test-Path -LiteralPath $GatewayPaused -PathType Leaf)) {
+            throw 'The configured gateway is manually paused.'
         }
-        $ports = Get-GatewayPortStates
-        $st = Get-GatewayStatusObject
-        $fresh = Test-GatewayStatusFresh -StatusObj $st
-        if (($ports.Values -notcontains $false) -and $fresh -and $st.State -eq 'Online' -and
-            (-not $ExpectedExitIP -or $st.ExitIP -eq $ExpectedExitIP)) {
-            return $true
-        }
+        $routeEvent = Read-RouteEvent (Get-GatewayPortStates) ((Get-BridgeVM).State -eq 'Running')
+        if ($routeEvent.Available) { return }
         if (-not $startAttempted -and $task.State -ne 'Running') {
             $startAttempted = $true
-            Write-DaemonLog -Message "Starting gateway scheduled task '$($config.gateway.task_name)'." -Level 'WARN'
             Start-ScheduledTask @GatewayTask -ErrorAction SilentlyContinue
         }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
-
-    $portDetails = ($ports | ConvertTo-Json -Compress)
-    throw "Gateway unhealthy (ports=$portDetails, state=$($st.State), exit IP=$($st.ExitIP), fresh=$fresh). Check $GatewayStatus and '$($config.gateway.task_name)'."
+    throw 'The configured gateway route is unavailable.'
 }
 
 function Get-BridgeVM {
@@ -513,6 +647,11 @@ function Get-VerifiedJob {
     if (($job.mode -and $job.mode -cnotin @('ask', 'code')) -or
         ($job.model -and $job.model -cnotin @('opus', 'sonnet')) -or
         ($null -ne $job.allow_bash -and $job.allow_bash -isnot [bool])) { throw 'Invalid job parameters.' }
+    if ($job.PSObject.Properties['effort']) {
+        if ($job.effort -isnot [string] -or $job.effort -cnotin $EffortLevels) { throw 'Invalid job thinking effort.' }
+    } else {
+        $job | Add-Member -NotePropertyName effort -NotePropertyValue $DefaultEffort
+    }
     foreach ($bound in @(@{ Name = 'max_turns'; Min = 1; Max = 50 }, @{ Name = 'timeout_sec'; Min = 30; Max = 1800 })) {
         $value = $job.($bound.Name)
         if ($null -ne $value -and (($value -isnot [int] -and $value -isnot [long]) -or
@@ -581,7 +720,7 @@ function Sync-GuestRunScript {
     param([System.Management.Automation.Runspaces.PSSession]$Session)
     Assert-TrustedPath $GuestRunSrc
     $source = [BridgeFileBoundary]::Read($GuestRunSrc, 1048576)
-    Send-GuestFile -Session $Session -Path (Join-Path $GuestWorkRoot 'bin\Guest-RunClaude.ps1') -Bytes $source.Bytes
+    Send-GuestFile -Session $Session -Path (Join-Path $GuestControlRoot ('bin\' + $GuestRunner)) -Bytes $source.Bytes
 }
 
 function Stop-GuestClaudeOrphans {
@@ -604,10 +743,10 @@ function Stop-GuestClaudeOrphans {
 
 function Get-GuestTransfer {
     param($Session, [string]$RunDir)
-    return Invoke-DirectCommand -Session $Session -TimeoutMs 30000 -ArgumentList @($RunDir, $fileBoundarySource, $MaxOutputBytes) -ScriptBlock {
-        param([string]$Root, [string]$BoundarySource, [int]$Limit)
+    return Invoke-DirectCommand -Session $Session -TimeoutMs 30000 -ArgumentList @($RunDir, $GuestHelperBytes, $MaxOutputBytes) -ScriptBlock {
+        param([string]$Root, [string]$Helper, [int]$Limit)
         if (-not ('BridgeFileBoundary' -as [type])) {
-            Add-Type -TypeDefinition $BoundarySource -Language CSharp
+            $null = [Reflection.Assembly]::Load([Convert]::FromBase64String($Helper))
         }
         function Assert-ExportChain {
             param([string]$Path)
@@ -718,7 +857,6 @@ $script:LastKnownCredTicks = [int64]0
 $script:CachedGuestInfo = @{
     guest_claude_installed = $null
     guest_claude_logged_in = $null
-    guest_exit_ip          = $null
     official_usage         = $null
     probe_error            = $null
 }
@@ -768,7 +906,6 @@ function Probe-GuestHealth {
     $info = @{
         guest_claude_installed = $script:CachedGuestInfo.guest_claude_installed
         guest_claude_logged_in = $script:CachedGuestInfo.guest_claude_logged_in
-        guest_exit_ip          = $script:CachedGuestInfo.guest_exit_ip
         official_usage         = $script:CachedGuestInfo.official_usage
         probe_error            = $null
     }
@@ -783,9 +920,9 @@ function Probe-GuestHealth {
         $reauthAfter = if ($AllowReauth -and $script:AuthInvalidated -and -not $PostJob) {
             $script:AuthInvalidatedCredTicks
         } else { [long]::MaxValue }
-        $probeInputs = @([bool]$SkipExitIpProbe, $GuestProfileDir, $GuestWorkRoot, $reauthAfter)
+        $probeInputs = @($GuestProfileDir, $GuestControlRoot, $StreamCache, $StatuslineCache, $reauthAfter)
         $res = Invoke-DirectCommand -Session $ps -TimeoutMs 8000 -ArgumentList $probeInputs -ScriptBlock {
-            param([bool]$SkipExit, [string]$ProfileDir, [string]$WorkRoot, [long]$ReauthAfter)
+            param([string]$ProfileDir, [string]$ControlRoot, [string]$StreamCache, [string]$StatuslineCache, [long]$ReauthAfter)
             $ErrorActionPreference = 'Continue'
             $claudeExe = (Join-Path $ProfileDir '.local\bin\claude.exe')
             $installed = Test-Path -LiteralPath $claudeExe -PathType Leaf
@@ -1020,8 +1157,8 @@ function Probe-GuestHealth {
             }
 
             $cliCaches = [ordered]@{}
-            $cliCaches[(Join-Path $WorkRoot 'state\statusline-rate-limits.json')] = 'claude_code_statusline'
-            $cliCaches[(Join-Path $WorkRoot 'state\cli-rate-limits.json')] = 'claude_code_stream'
+            $cliCaches[(Join-Path $ControlRoot ('state\' + $StatuslineCache))] = 'claude_code_statusline'
+            $cliCaches[(Join-Path $ControlRoot ('state\' + $StreamCache))] = 'claude_code_stream'
             foreach ($path in $cliCaches.Keys) {
                 $cache = Read-GuestQuotaJson -Path $path
                 foreach ($name in $windowNames) {
@@ -1060,23 +1197,6 @@ function Probe-GuestHealth {
 
             $officialUsage = Merge-QuotaCandidates -Candidates $candidates
 
-            $exitIp = $null
-            $exitErr = $null
-            if (-not $SkipExit) {
-                try {
-                    $trace = @(& curl.exe -fs --noproxy '*' --connect-timeout 4 --max-time 6 'https://www.cloudflare.com/cdn-cgi/trace' 2>$null)
-                    if ($LASTEXITCODE -eq 0) {
-                        foreach ($line in $trace) {
-                            if ($line -match '^ip=(.+)$') { $exitIp = $Matches[1].Trim() }
-                        }
-                        if (-not $exitIp) { $exitErr = 'Guest trace returned empty IP.' }
-                    } else {
-                        $exitErr = "Guest exit IP probe curl exited with code $LASTEXITCODE."
-                    }
-                } catch {
-                    $exitErr = "Guest exit IP probe failed: $($_.Exception.Message)"
-                }
-            }
             @{
                 installed      = $installed
                 loggedIn       = $loggedIn
@@ -1084,9 +1204,6 @@ function Probe-GuestHealth {
                 reauthenticated = $reauthenticated
                 officialUsage  = $officialUsage
                 preserveUsage  = $quotaRead.failed -and -not $quotaRead.parsed
-                exitIp         = $exitIp
-                exitErr        = $exitErr
-                skippedExit    = $SkipExit
             }
         }
         $credTicks = [int64]$res.credMtimeTicks
@@ -1107,15 +1224,8 @@ function Probe-GuestHealth {
         } else {
             $res.officialUsage
         }
-        if (-not $res.skippedExit) {
-            $info.guest_exit_ip      = $res.exitIp
-            if ($ExpectedExitIP) { $info.probe_error = $res.exitErr }
-        }
     } catch {
         $info.probe_error = "Guest health probe failed: $($_.Exception.Message)"
-        if (-not $SkipExitIpProbe) {
-            $info.guest_exit_ip = $null
-        }
     } finally {
         if ($ownsSession -and $ps) { Close-DirectSession $ps }
     }
@@ -1159,12 +1269,11 @@ function Update-Heartbeat {
         } elseif ($ForceGuestProbe -or $age -ge $GuestProbeIntervalSec) {
             $script:LastGuestProbeUtc = $nowUtc
             $script:LastGuestUsageUtc = $nowUtc
-            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -AllowReauth:(-not $AfterJob)
+            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -SkipExitIpProbe -PostJob:$AfterJob -AllowReauth:(-not $AfterJob)
         } elseif (($AfterJob -and -not $script:PostJobUsageProbed) -or $usageAge -ge $GuestUsageIntervalSec) {
             $script:LastGuestUsageUtc = $nowUtc
             $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -SkipExitIpProbe -PostJob:$AfterJob -AllowReauth:(-not $AfterJob)
         }
-        $exitIp = $script:CachedGuestInfo.guest_exit_ip
         if (-not $effectiveError) { $effectiveError = $script:CachedGuestInfo.probe_error }
     } elseif ($vmState -ne 'Running') {
         $script:LastGuestProbeUtc = [DateTime]::MinValue
@@ -1172,11 +1281,14 @@ function Update-Heartbeat {
         $script:CachedGuestInfo = @{
             guest_claude_installed = $null
             guest_claude_logged_in = $null
-            guest_exit_ip          = $null
             official_usage         = $script:CachedGuestInfo.official_usage
             probe_error            = $null
         }
     }
+
+    $routeEvent = Read-RouteEvent $gatewayPorts ($vmState -eq 'Running' -and $DaemonState -eq 'running')
+    $routeProof = Get-VerifiedRoute $routeEvent $Credential
+    if ($routeProof) { $exitIp = $routeProof.ip }
 
     $qQueued    = @(Get-ChildItem -LiteralPath $QueuedDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
     $qRunning   = @(Get-ChildItem -LiteralPath $RunningDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
@@ -1377,16 +1489,16 @@ function Invoke-QueuedJob {
         $turns = if ($job.max_turns) { [int]$job.max_turns } else { 10 }
         $timeout = if ($job.timeout_sec) { [int]$job.timeout_sec } else { 420 }
 
-        $null = Ensure-GatewayHealthy
+        Ensure-GatewayHealthy
         $session = Ensure-VMRunningAndSession -Credential $Credential
-        $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -ExistingSession $session
-        $script:LastGuestProbeUtc = $script:LastGuestUsageUtc = [DateTime]::UtcNow
-        if ($ExpectedExitIP -and $script:CachedGuestInfo.guest_exit_ip -ne $ExpectedExitIP) {
-            throw 'Pre-job guest exit verification failed.'
+        $routeEvent = Read-RouteEvent (Get-GatewayPortStates) $true
+        $routeProof = Get-VerifiedRoute $routeEvent $Credential $session
+        if (-not $routeEvent.Available -or ($RequireRouteProof -and -not $routeProof)) {
+            throw 'The configured guest route does not have current matching proof.'
         }
-        Sync-GuestRunScript -Session $session
-        $guestWorkspace = Join-Path $GuestWorkRoot "workspace\$slug"
-        $guestRunDir = Join-Path $GuestWorkRoot "runs\$jobId"
+        if (-not $GuestEnrollment.runner_script) { Sync-GuestRunScript -Session $session }
+        $guestWorkspace = Join-Path $GuestWorkspaceRoot $slug
+        $guestRunDir = Join-Path $GuestControlRoot "runs\$jobId"
         $guestPrompt = Join-Path $guestRunDir 'prompt.txt'
         Send-GuestFile -Session $session -Path $guestPrompt -Bytes ($Utf8NoBom.GetBytes($job.prompt))
         foreach ($relative in $job.staged_files) {
@@ -1396,41 +1508,33 @@ function Invoke-QueuedJob {
             Send-GuestFile -Session $session -Path $destination -Bytes $bytes
         }
         $script:PostJobNeedsUsage = $true
-        $remote = @($jobId, $mode, $slug, $guestPrompt, $model, [string]$job.resume_session_id, $turns,
-            [bool]$job.allow_bash, $timeout, $ExpectedExitIP, $GuestProfileDir, $GuestWorkRoot)
+        $invokeParams = @{
+            JobId = $jobId; Mode = $mode; ProjectSlug = $slug; PromptFile = $guestPrompt
+            Model = $model; Effort = [string]$job.effort; MaxTurns = $turns; TimeoutSec = $timeout
+            ExpectedExitIP = [string]$ExpectedExitIP; ExpectedCountry = [string]$ExpectedCountry; TraceUrl = [string]$TraceUrl
+            RequireRouteProof = $RequireRouteProof; VerifiedRoute = $routeProof
+            DisableNonessentialTraffic = [bool]$config.policy.disable_nonessential_traffic
+            GuestProfileDir = $GuestProfileDir; GuestWorkspaceRoot = $GuestWorkspaceRoot; GuestControlRoot = $GuestControlRoot
+            StreamCache = $StreamCache; CacheMutex = $CacheMutex
+        }
+        if ($job.resume_session_id) { $invokeParams.ResumeSessionId = [string]$job.resume_session_id }
+        if ($job.allow_bash) { $invokeParams.AllowBash = $true }
+        $runnerPath = Join-Path $GuestControlRoot ('bin\' + $GuestRunner)
         try {
-            Invoke-DirectCommand -Session $session -TimeoutMs (($timeout + 30) * 1000) -ArgumentList $remote -ScriptBlock {
-            param(
-                [string]$JobId,
-                [string]$Mode,
-                [string]$ProjectSlug,
-                [string]$PromptFile,
-                [string]$Model,
-                [string]$ResumeSessionId,
-                [int]$MaxTurns,
-                [bool]$AllowBash,
-                [int]$TimeoutSec,
-                [string]$ExpectedExitIP,
-                [string]$GuestProfileDir,
-                [string]$GuestWorkRoot
-            )
-            $ErrorActionPreference = 'Stop'
-            try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
-            $invokeParams = @{
-                JobId          = $JobId
-                Mode           = $Mode
-                ProjectSlug    = $ProjectSlug
-                PromptFile     = $PromptFile
-                Model          = $Model
-                MaxTurns       = $MaxTurns
-                TimeoutSec     = $TimeoutSec
-                ExpectedExitIP = $ExpectedExitIP
-                GuestProfileDir = $GuestProfileDir
-                GuestWorkRoot   = $GuestWorkRoot
-            }
-            if ($ResumeSessionId) { $invokeParams['ResumeSessionId'] = $ResumeSessionId }
-            if ($AllowBash)       { $invokeParams['AllowBash'] = $true }
-            & (Join-Path $GuestWorkRoot 'bin\Guest-RunClaude.ps1') @invokeParams | Out-Null
+            Invoke-DirectCommand -Session $session -TimeoutMs (($timeout + 30) * 1000) -ArgumentList @(
+                $runnerPath, $invokeParams, $GuestHelperBytes
+            ) -ScriptBlock {
+                param([string]$Runner, [hashtable]$InvokeParams, [string]$Helper)
+                $ErrorActionPreference = 'Stop'
+                for ($path = $Runner; $path; $path = [IO.Path]::GetDirectoryName($path)) {
+                    $node = Get-Item -LiteralPath $path -Force
+                    if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest wrapper reparse point.' }
+                }
+                if (-not ('ClaudeVMJobObject.NativeJob' -as [type])) {
+                    $null = [Reflection.Assembly]::Load([Convert]::FromBase64String($Helper))
+                }
+                try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
+                & $Runner @InvokeParams | Out-Null
             } | Out-Null
         } catch [TimeoutException] {
             Close-DirectSession $session
@@ -1481,7 +1585,7 @@ function Invoke-QueuedJob {
                     if ($session) { Close-DirectSession $session }
                     $session = Open-DirectSession -VmId $VmId -Credential $Credential -TimeoutMs 5000
                 }
-                Clear-GuestRun -Session $session -Id $jobId -WorkRoot $GuestWorkRoot
+                Clear-GuestRun -Session $session -Id $jobId -WorkRoot $GuestControlRoot
             }
         } catch {
             Write-DaemonLog -Message "Guest run cleanup was unavailable for $jobId." -Level 'WARN'

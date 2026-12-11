@@ -1,18 +1,25 @@
 """Read bridge telemetry and safely update its local guard state."""
 
 import ipaddress
+import json
 import math
+import os
 import re
+import stat
 from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep, time
+from uuid import uuid4
+
+from bridge.config_loader import EFFORT_LEVELS, MAX_CONFIG_BYTES, config_from_overrides
 
 from ..common import (
-    ROOT, BackendError, as_dict, atomic_json, count, is_unsafe_path_str, iso_utc, parse_time,
+    ROOT, BackendError, as_dict, atomic_json, count, is_unsafe_path_str, iso_utc, parse_time, read_json_bytes,
     is_sharing_error, read_json, read_telemetry, reject_reparse_chain, retry_sharing, timestamp_or_none,
 )
-from ..config_store import bridge_file, identifier, secret_key
+from ..config_store import bridge_config_path, bridge_file, identifier, secret_key
 
 
 SESSION_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE | re.ASCII)
@@ -228,7 +235,7 @@ def bridge_sample(status=None, calls=None, breaker=None, sessions=None):
     return status, stamps, breaker, list(session_rows(sessions))
 
 
-def render_bridge(config, sample, *, now=None):
+def render_bridge(config, sample, *, now=None, effort=None):
     now = time() if now is None else now
     status, calls, breaker, sessions = sample
     status = as_dict(status)
@@ -255,6 +262,11 @@ def render_bridge(config, sample, *, now=None):
         "guest_claude_installed": status.get("guest_claude_installed") is True,
         "guest_claude_logged_in": status.get("guest_claude_logged_in") is True,
         "default_model": config["default_model"],
+        **(effort if effort is not None else {
+            "default_effort": config.get("default_effort", "auto"),
+            "effort_source": "unavailable" if enabled and config.get("config_path") else "studio",
+            "effort_revision": None,
+        }),
         "guest_exit_ip": safe_ip(status.get("guest_exit_ip")),
         "last_error": "The bridge reported an error." if status.get("last_error") else "",
         "queues": {key: count(queues.get(key)) for key in ("queued", "running", "completed")},
@@ -271,10 +283,115 @@ def render_bridge(config, sample, *, now=None):
 class BridgeAdapter:
     def __init__(self, config: dict, base: Path):
         self.config = config
+        self.base = base
         self.root = base / config["root_dir"] if config["root_dir"] else None
         self._last_read = {}
         self._read_lock = Lock()
         self.cached_sample = None
+        self.cached_effort = None
+        self._effort_observation = None
+        self._effort_revision = None
+
+    @property
+    def effort_bound(self):
+        return bool(self.config["enabled"] and self.config.get("config_path"))
+
+    def _observe_effort(self):
+        value = self.config["config_path"]
+        if not bridge_config_path(value):
+            raise ValueError("Invalid Bridge config path.")
+        path = (self.base / value).absolute()
+        reject_reparse_chain(path)
+        path = path.resolve(strict=True)
+        # Installed executable configs always live under their instance's protected bin.
+        if path.parent.name.casefold() == "bin":
+            raise ValueError("Protected Bridge configuration.")
+        before = path.stat()
+        raw = read_json_bytes(path, MAX_CONFIG_BYTES)
+        after = path.stat()
+        identity = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_mode)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_mode) != identity:
+            raise BackendError("CONFIG_CONFLICT", "The Bridge configuration changed while it was being read.")
+        overrides = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(overrides, dict):
+            raise ValueError("Invalid Bridge configuration.")
+        config = config_from_overrides(overrides)
+        locked = Path(config["host"]["locked_dir"]).resolve()
+        if path.is_relative_to(locked) or after.st_nlink != 1:
+            raise ValueError("Protected Bridge configuration.")
+        return (path, identity, raw), overrides, config["policy"]["default_effort"]
+
+    def _read_effort(self):
+        if not self.effort_bound:
+            return None
+        try:
+            observed, _, effort = self._observe_effort()
+        except (OSError, ValueError, BackendError, RecursionError, RuntimeError):
+            self._effort_observation = self._effort_revision = None
+            return None
+        if observed != self._effort_observation:
+            self._effort_observation, self._effort_revision = observed, uuid4().hex
+        return {
+            "default_effort": effort,
+            "effort_source": "bridge",
+            "effort_revision": self._effort_revision if observed[1][-1] & stat.S_IWRITE else None,
+        }
+
+    @staticmethod
+    @contextmanager
+    def _lock_effort(path):
+        lock = path.with_name(f".{path.name}.effort.lock")
+        reject_reparse_chain(lock)
+        if os.name == "nt":
+            import _winapi
+
+            # CREATE_NEW keeps the lock exclusive. Windows removes it when the handle closes.
+            create_new, delete_on_close, open_reparse_point, delete_access = 1, 0x04000000, 0x00200000, 0x00010000
+            handle = _winapi.CreateFile(
+                str(lock), _winapi.GENERIC_WRITE | delete_access, 0, 0, create_new,
+                delete_on_close | open_reparse_point, 0,
+            )
+            try:
+                yield
+            finally:
+                _winapi.CloseHandle(handle)
+        else:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                yield
+            finally:
+                os.close(fd)
+                lock.unlink()
+
+    def update_effort(self, value, revision):
+        if value not in EFFORT_LEVELS:
+            raise BackendError("CONFIG_INVALID", "Invalid thinking effort.")
+        try:
+            observed, overrides, previous = self._observe_effort()
+            path = observed[0]
+            if not observed[1][-1] & stat.S_IWRITE:
+                raise PermissionError
+            if not revision or revision != self._effort_revision or observed != self._effort_observation:
+                raise BackendError("CONFIG_CONFLICT", "The Bridge configuration changed. Refresh and try again.")
+            if value == previous:
+                return
+            overrides.setdefault("policy", {})["default_effort"] = value
+            config_from_overrides(overrides)
+
+            def check_before_replace():
+                if self._observe_effort()[0] != observed:
+                    raise BackendError("CONFIG_CONFLICT", "The Bridge configuration changed. Refresh and try again.")
+                # Windows may allow directory-level replacement of a file whose own ACL denies edits.
+                with path.open("r+b"):
+                    pass
+
+            try:
+                with self._lock_effort(path):
+                    atomic_json(path, overrides, before_replace=check_before_replace)
+            except FileExistsError:
+                raise BackendError("CONFIG_CONFLICT", "Another Studio instance is saving the Bridge configuration.") from None
+        except (OSError, ValueError, RecursionError, RuntimeError):
+            raise BackendError("CONFIG_WRITE_FAILED", "The bound Bridge configuration is unavailable or read-only.") from None
 
     def _path(self, field, *, strict=False, propagate_sharing=False):
         value = self.config[field]
@@ -335,7 +452,8 @@ class BridgeAdapter:
         self.cached_sample = bridge_sample(*(self._read_sample(field) for field in (
             "status_file", "call_history_file", "circuit_breaker_file", "sessions_file",
         ))) if self.config["enabled"] else bridge_sample()
-        return render_bridge(self.config, self.cached_sample)
+        self.cached_effort = self._read_effort()
+        return render_bridge(self.config, self.cached_sample, effort=self.cached_effort)
 
     def _state_path(self, field):
         path = self._path(field, strict=True)

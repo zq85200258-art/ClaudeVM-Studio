@@ -146,7 +146,10 @@ export interface BridgeSnapshot {
   heartbeat_at: string | null;
   guest_claude_installed: boolean;
   guest_claude_logged_in: boolean;
-  default_model: 'opus' | 'sonnet' | string;
+  default_model: string;
+  default_effort: ThinkingEffort;
+  effort_source: 'studio' | 'bridge' | 'unavailable';
+  effort_revision: string | null;
   guest_exit_ip: string;
   last_error: string;
   queues: {
@@ -203,6 +206,8 @@ export interface EditableConfig {
       allowed_drive_letter: string;
       redirect_timezone: boolean;
       redirect_audio_capture: boolean;
+      dynamic_resize: boolean;
+      fixed_resolution: '' | '1920x1080' | '1600x900';
       dpi_scale_percent: number;
     };
     memory_presets_mb: MemoryPreset[];
@@ -225,6 +230,8 @@ export interface EditableConfig {
     sessions_file: string;
     daemon_task_name: string;
     default_model: string;
+    default_effort: ThinkingEffort;
+    config_path: string;
     plan: {
       label: string;
       has_five_hour_limit: boolean;
@@ -316,9 +323,15 @@ export interface RdpLayoutResult {
   resolution: string;
 }
 
-export interface PlanSettingsPayload {
+export const THINKING_EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type ThinkingEffort = typeof THINKING_EFFORTS[number];
+
+export type PlanSettingsPayload = {
+  default_effort: ThinkingEffort;
+  effort_revision?: string;
+} | {
   plan_label: string;
   has_five_hour_limit: boolean;
   has_weekly_limit: boolean;
   has_weekly_opus_limit: boolean;
-}
+};

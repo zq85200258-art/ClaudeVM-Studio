@@ -1,13 +1,4 @@
 #Requires -Version 5.1
-<#
-.SYNOPSIS
-    Headless Claude Code CLI runner.
-.DESCRIPTION
-    Verifies US network egress when an expected IP is configured. Runs claude.exe
-    inside a Windows Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) with hard
-    timeout enforcement, captures changed/new workspace files, and writes
-    <GuestWorkRoot>\runs\<JobId>\result.json.
-#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$JobId,
@@ -19,9 +10,18 @@ param(
     [int]$MaxTurns = 10,
     [switch]$AllowBash,
     [int]$TimeoutSec = 420,
+    [string]$Effort = '',
     [string]$ExpectedExitIP = '',
+    [string]$ExpectedCountry = '',
+    [string]$TraceUrl = '',
+    [bool]$RequireRouteProof = $false,
+    [System.Collections.IDictionary]$VerifiedRoute,
+    [bool]$DisableNonessentialTraffic = $false,
     [string]$GuestProfileDir = $env:USERPROFILE,
-    [string]$GuestWorkRoot = 'C:\CCWork'
+    [Parameter(Mandatory = $true)][string]$GuestWorkspaceRoot,
+    [Parameter(Mandatory = $true)][string]$GuestControlRoot,
+    [Parameter(Mandatory = $true)][string]$StreamCache,
+    [Parameter(Mandatory = $true)][string]$CacheMutex
 )
 
 Set-StrictMode -Version Latest
@@ -55,7 +55,7 @@ function Resolve-GuestOutputPath {
     param([string]$Root, [string]$Relative)
     if (-not $Relative -or $Relative -match '[^\x20-\x7e]|[:*?"<>|]') { throw 'Unsafe guest output path.' }
     foreach ($part in ($Relative -split '[\\/]')) {
-        if (-not $part -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
+        if (-not $part -or $part -ieq '.mcp.json' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
             ($part -split '\.', 2)[0].TrimEnd(' ') -match $devicePattern) { throw 'Unsafe guest output component.' }
     }
     $path = [IO.Path]::GetFullPath((Join-Path $Root $Relative))
@@ -66,11 +66,14 @@ function Resolve-GuestOutputPath {
     return $path
 }
 
-$runDir = Join-Path (Join-Path $GuestWorkRoot 'runs') $JobId
+if (($StreamCache -cnotmatch '\A[0-9a-f]{32}\.json\z' -and $StreamCache -cne 'cli-rate-limits.json') -or
+    ($CacheMutex -cnotmatch '\A[0-9a-f]{32}\z' -and $CacheMutex -cne 'ClaudeVMBridgeStreamQuota')) {
+    throw 'Invalid guest cache enrollment.'
+}
+$runDir = Join-Path (Join-Path $GuestControlRoot 'runs') $JobId
 $outputsDir = Join-Path $runDir 'outputs'
-$workspaceDir = Join-Path (Join-Path $GuestWorkRoot 'workspace') $ProjectSlug
+$workspaceDir = Join-Path $GuestWorkspaceRoot $ProjectSlug
 $resultPath = Join-Path $runDir 'result.json'
-$emptyMcpPath = Join-Path $runDir 'empty-mcp.json'
 $claudeBin = Join-Path $GuestProfileDir '.local\bin'
 $claudeExe = Join-Path $claudeBin 'claude.exe'
 $gitRoot = Join-Path $env:ProgramFiles 'Git'
@@ -189,7 +192,7 @@ function Set-AtomicFile {
 function Write-QuotaCache {
     param([string]$Path, [hashtable]$Windows, [DateTimeOffset]$Now)
 
-    $gate = New-Object System.Threading.Mutex($false, 'Global\ClaudeVMBridgeStreamQuota')
+    $gate = [Threading.Mutex]::new($false, ('Global\' + $CacheMutex))
     $held = $false
     $tmp = $null
     try {
@@ -198,6 +201,7 @@ function Write-QuotaCache {
         if (-not $held) { return }
 
         $path = [System.IO.Path]::GetFullPath($Path)
+        Assert-GuestPath $path
         $previous = $null
         if ([System.IO.File]::Exists($path)) {
             try { $previous = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop } catch {}
@@ -404,53 +408,6 @@ function Read-ClaudeOutput {
     }
 }
 
-function Invoke-NativeSafe {
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [string[]]$ArgumentList = @(),
-        [switch]$SuppressStderr
-    )
-    $saveEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $rawOut = @()
-    $exitCode = -1
-    try {
-        if ($SuppressStderr) {
-            if ($ArgumentList -and $ArgumentList.Count -gt 0) {
-                $rawOut = @(& $FilePath @ArgumentList 2>$null)
-            } else {
-                $rawOut = @(& $FilePath 2>$null)
-            }
-        } else {
-            if ($ArgumentList -and $ArgumentList.Count -gt 0) {
-                $rawOut = @(& $FilePath @ArgumentList 2>&1)
-            } else {
-                $rawOut = @(& $FilePath 2>&1)
-            }
-        }
-        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-    } catch {
-        $rawOut = @($_.Exception.Message)
-        $exitCode = -1
-    } finally {
-        $ErrorActionPreference = $saveEap
-    }
-    $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($item in $rawOut) {
-        if ($null -eq $item) { continue }
-        if ($item -is [System.Management.Automation.ErrorRecord]) {
-            $lines.Add([string]$item.Exception.Message)
-        } else {
-            $lines.Add([string]$item)
-        }
-    }
-    return [pscustomobject]@{
-        ExitCode = $exitCode
-        Lines    = @($lines)
-        Text     = ($lines -join "`n")
-    }
-}
-
 function Write-ResultJson {
     param(
         [string]$State,
@@ -508,6 +465,7 @@ function Get-WorkspaceSnapshot {
         Assert-GuestPath $directory
         foreach ($item in Get-ChildItem -LiteralPath $directory -Force) {
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Workspace reparse point.' }
+            if ($item.Name -ieq '.mcp.json') { throw 'Workspace contains an MCP configuration.' }
             if ($item.Name -ieq '.git') { continue }
             if ($item.PSIsContainer) {
                 $pending.Push($item.FullName)
@@ -531,18 +489,6 @@ function Quote-WinArg {
     return '"' + $escaped + '"'
 }
 
-function Test-AccountRestrictedText {
-    param([string]$Text)
-    if (-not $Text) { return $false }
-    return ($Text -imatch '(claude\.ai/restricted|account[\s_-]*(has\s+been\s+)?(suspended|restricted|disabled|banned|terminated)|organization[\s_-]*(has\s+been\s+)?disabled)')
-}
-
-function Test-PolicyBlockText {
-    param([string]$Text)
-    if (-not $Text) { return $false }
-    return ($Text -imatch '(usage[\s_-]*policy|acceptable[\s_-]*use[\s_-]*policy|(content|safety)[\s_-]*policy[\s_-]*violation|\bpolicy[\s_-]*violation\b|flagged[\s_-]*(for|as|under)[\s_-]*[''"]?cryptanalysis|category[''":\s]+cryptanalysis|blocked[\s_-]*(by|under)[\s_-]*(cryptanalysis|cyber[\s_-]*safeguard|usage[\s_-]*policy))')
-}
-
 function Test-RateLimitText {
     param([string]$Text)
     if (-not $Text) { return $false }
@@ -555,9 +501,9 @@ function Test-AuthRequiredText {
     return ($Text -imatch '(not logged in|login required|please run /login|claude /login|invalid api key|authentication_error|unauthorized|oauth.*expired|re-authenticate)')
 }
 
-# Register Win32 Job Object P/Invoke helper once per PowerShell session
-if (-not ('ClaudeVMJobObject.NativeJob' -as [type])) {
-    $csharp = @'
+# The installer compiles this source together with BridgeFileBoundary.
+<#
+BEGIN_GUEST_JOB_HELPER
 using System;
 using System.Runtime.InteropServices;
 
@@ -667,12 +613,11 @@ namespace ClaudeVMJobObject
         }
     }
 }
-'@
-    Add-Type -TypeDefinition $csharp -Language CSharp
-}
+END_GUEST_JOB_HELPER
+#>
 
 # =============================================================================
-# 1. Clean Environment & Optional Fixed Exit IP Verification
+# Prepare the guest process and validate the host route proof.
 # =============================================================================
 foreach ($varName in @(
     'HTTP_PROXY', 'http_proxy',
@@ -685,33 +630,72 @@ foreach ($varName in @(
     Remove-Item -Path ("Env:$varName") -ErrorAction SilentlyContinue
 }
 
-Remove-Item -LiteralPath Env:CLAUDE_VM_VERIFIED_EXIT_IP -ErrorAction SilentlyContinue
-if ($ExpectedExitIP) {
-    $traceErr = ''
-    for ($attempt = 1; $attempt -le 2; $attempt++) {
-        $traceIp = ''
-        $traceLoc = ''
-        try {
-            $traceRes = Invoke-NativeSafe -FilePath 'curl.exe' -ArgumentList @('-fsS', '--noproxy', '*', '--max-time', '15', 'https://www.cloudflare.com/cdn-cgi/trace')
-            if ($traceRes.ExitCode -eq 0 -and $traceRes.Lines.Count -gt 0) {
-                foreach ($line in $traceRes.Lines) {
-                    if ($line -match '^ip=(.+)$') { $traceIp = $Matches[1].Trim() }
-                    elseif ($line -match '^loc=(.+)$') { $traceLoc = $Matches[1].Trim() }
-                }
-                if ($traceIp -eq $ExpectedExitIP -and $traceLoc -eq 'US') { break }
-            } else {
-                $traceErr = "exit=$($traceRes.ExitCode) out='$($traceRes.Text.Trim())'"
-            }
-        } catch {
-            $traceErr = $_.Exception.Message
-        }
-        if ($attempt -lt 2) { Start-Sleep -Seconds 1 }
+if ($Effort -cnotin @('', 'auto', 'low', 'medium', 'high', 'xhigh', 'max')) {
+    return (Write-ResultJson -State 'error' -ErrorText 'Invalid thinking effort.')
+}
+if ($RequireRouteProof -or $ExpectedExitIP -or $TraceUrl) {
+    $stamp = [DateTimeOffset]::MinValue
+    $exitAddress = $null
+    $expected = $null
+    if ($null -eq $VerifiedRoute -or -not [DateTimeOffset]::TryParse([string]$VerifiedRoute.time, [ref]$stamp) -or
+        $stamp -lt [DateTimeOffset]::UtcNow.AddSeconds(-180) -or $stamp -gt [DateTimeOffset]::UtcNow.AddSeconds(300) -or
+        -not [Net.IPAddress]::TryParse([string]$VerifiedRoute.ip, [ref]$exitAddress) -or
+        ($ExpectedExitIP -and (-not [Net.IPAddress]::TryParse($ExpectedExitIP, [ref]$expected) -or -not $exitAddress.Equals($expected))) -or
+        ($ExpectedCountry -and ([string]$VerifiedRoute.country).ToUpperInvariant() -cne $ExpectedCountry.ToUpperInvariant())) {
+        return (Write-ResultJson -State 'error' -ErrorText 'The guest route proof is missing, stale or mismatched.')
     }
+}
 
-    if ($traceIp -ne $ExpectedExitIP -or $traceLoc -ne 'US') {
-        return (Write-ResultJson -State 'error' -ErrorText "Fail-closed: network egress verification failed (got ip='$traceIp' loc='$traceLoc', expected ip='$ExpectedExitIP' loc='US'; $traceErr)")
+function Assert-NoMcpRegistrations {
+    param([string]$Path)
+    Assert-GuestPath $Path
+    try { $file = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    if ($file -isnot [IO.FileInfo] -or $file.Length -gt 4MB) { throw 'Unsafe Claude configuration.' }
+    $settings = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path))
+    if ($settings -isnot [pscustomobject]) { throw 'Invalid Claude configuration.' }
+    $entries = @($settings)
+    $projects = Get-QuotaField $settings 'projects'
+    if ($null -ne $projects) { $entries += @($projects.PSObject.Properties.Value) }
+    foreach ($entry in $entries) {
+        foreach ($key in @('mcpServers', 'enabledPlugins', 'enabledMcpjsonServers')) {
+            $registration = Get-QuotaField $entry $key
+            if ($null -eq $registration) { continue }
+            if ($key -eq 'enabledPlugins' -and $registration -is [pscustomobject]) {
+                if (-not @($registration.PSObject.Properties | Where-Object { $_.Value -ne $false }).Count) { continue }
+            } elseif ($registration -is [pscustomobject] -and -not @($registration.PSObject.Properties).Count) {
+                continue
+            } elseif ($registration -is [array] -and -not $registration.Count) {
+                continue
+            }
+            if ($registration -isnot [bool] -or $registration) {
+                throw 'Unapproved Claude MCP registration.'
+            }
+        }
     }
-    $env:CLAUDE_VM_VERIFIED_EXIT_IP = $traceIp
+}
+
+try {
+    if ($env:CLAUDE_CONFIG_DIR) { throw 'Custom Claude configuration directory.' }
+    for ($directory = $workspaceDir; $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
+        $discovery = Join-Path $directory '.mcp.json'
+        Assert-GuestPath $discovery
+        if (Test-Path -LiteralPath $discovery) { throw 'Workspace ancestor contains an MCP configuration.' }
+        Assert-NoMcpRegistrations (Join-Path $directory '.claude\settings.json')
+        Assert-NoMcpRegistrations (Join-Path $directory '.claude\settings.local.json')
+    }
+    foreach ($path in @(
+        (Join-Path $GuestProfileDir '.claude.json'),
+        (Join-Path $GuestProfileDir '.claude\settings.json'),
+        (Join-Path $GuestProfileDir '.claude\settings.local.json'),
+        (Join-Path $env:ProgramFiles 'ClaudeCode\managed-mcp.json'),
+        (Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json')
+    )) {
+        Assert-NoMcpRegistrations $path
+    }
+    $preSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
+} catch {
+    return (Write-ResultJson -State 'error' -ErrorText 'Guest workspace or Claude MCP discovery checks failed.')
 }
 
 if (-not (Test-Path -LiteralPath $claudeExe)) {
@@ -728,27 +712,16 @@ if ([string]::IsNullOrWhiteSpace($promptText)) {
 }
 
 # =============================================================================
-# 2. Clean English & Telemetry-Off Environment + Workspace Snapshot
-# =============================================================================
-$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
-$env:DISABLE_AUTOUPDATER = '1'
-$env:DISABLE_TELEMETRY = '1'
-$env:DISABLE_ERROR_REPORTING = '1'
+# 2. Prepare the CLI environment.
+if ($DisableNonessentialTraffic) { $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1' }
 if (Test-Path -LiteralPath $gitBashPath -PathType Leaf) {
     $env:CLAUDE_CODE_GIT_BASH_PATH = $gitBashPath
 }
-$env:LANG = 'en_US.UTF-8'
-$env:LC_ALL = 'en_US.UTF-8'
-$env:PYTHONUTF8 = '1'
-$env:GIT_CEILING_DIRECTORIES = $GuestWorkRoot
 $gitCmd = Join-Path $gitRoot 'cmd'
 $env:PATH = "$claudeBin;$gitCmd;$env:PATH"
 
-$preSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
-Write-Utf8NoBom -Path $emptyMcpPath -Content '{"mcpServers":{}}'
-
 # =============================================================================
-# 3. Build claude.exe CLI Arguments (NEVER --dangerously-skip-permissions)
+# 3. Build the Claude CLI arguments.
 # =============================================================================
 $argList = New-Object System.Collections.Generic.List[string]
 $argList.Add('-p')
@@ -759,9 +732,10 @@ $argList.Add('--model')
 $argList.Add($Model)
 $argList.Add('--max-turns')
 $argList.Add([string]$MaxTurns)
-$argList.Add('--strict-mcp-config')
-$argList.Add('--mcp-config')
-$argList.Add($emptyMcpPath)
+if ($Effort -and $Effort -cne 'auto') {
+    $argList.Add('--effort')
+    $argList.Add($Effort)
+}
 
 if (-not [string]::IsNullOrWhiteSpace($ResumeSessionId)) {
     $argList.Add('--resume')
@@ -870,7 +844,7 @@ $cliOutput = Read-ClaudeOutput -Text $trimOut -Now $quotaNow
 $rateLimits = @{}
 if ($cliOutput.windows.Count -gt 0) {
     try {
-        $null = Write-QuotaCache -Path (Join-Path $GuestWorkRoot 'state\cli-rate-limits.json') -Windows $cliOutput.windows -Now $quotaNow
+        $null = Write-QuotaCache -Path (Join-Path $GuestControlRoot ('state\' + $StreamCache)) -Windows $cliOutput.windows -Now $quotaNow
     } catch {
         # Quota telemetry must not change the job outcome.
     }
@@ -883,68 +857,6 @@ if ($cliOutput.windows.Count -gt 0) {
             status = $window.status
         }
     }
-}
-if (-not ('BridgeOutputBoundary' -as [type])) {
-    Add-Type -Language CSharp -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-using Microsoft.Win32.SafeHandles;
-
-public static class BridgeOutputBoundary {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Info {
-        public uint Attributes;
-        public FileTime Creation, Access, Write;
-        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FileTime {
-        public uint Low, High;
-        public long Value { get { return ((long)High << 32) | Low; } }
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
-        IntPtr security, uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder text, uint size, uint flags);
-
-
-    public static byte[] Read(string path, int limit) {
-        using (var handle = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
-            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-            Info info;
-            if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            if ((info.Attributes & 0x450) != 0 || info.Links != 1 || info.SizeHigh != 0 || info.SizeLow > limit)
-                throw new IOException("Invalid output file or byte limit exceeded.");
-            var text = new StringBuilder(32768);
-            uint count = GetFinalPathNameByHandleW(handle, text, (uint)text.Capacity, 0);
-            if (count == 0 || count >= text.Capacity ||
-                !String.Equals(text.ToString(), @"\\?\" + Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
-                throw new IOException("The open output file is outside its expected path.");
-            using (var stream = new FileStream(handle, FileAccess.Read, 4096, false)) {
-                var bytes = new byte[info.SizeLow];
-                int offset = 0;
-                while (offset < bytes.Length) {
-                    int read = stream.Read(bytes, offset, bytes.Length - offset);
-                    if (read == 0) throw new EndOfStreamException();
-                    offset += read;
-                }
-                if (stream.ReadByte() >= 0) throw new IOException("Output file changed while reading.");
-                return bytes;
-            }
-        }
-    }
-}
-'@
 }
 $remainingOutputBytes = 16MB
 $changedFiles = New-Object System.Collections.Generic.List[string]
@@ -963,7 +875,7 @@ foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
     if ($isChanged) {
         $srcFile = Resolve-GuestOutputPath $workspaceDir $relPath
         $dstFile = Resolve-GuestOutputPath $outputsDir $relPath
-        $bytes = [BridgeOutputBoundary]::Read($srcFile, $remainingOutputBytes)
+        $bytes = [BridgeFileBoundary]::Read($srcFile, $remainingOutputBytes).Bytes
         $remainingOutputBytes -= $bytes.Length
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dstFile))
         Assert-GuestPath $dstFile
@@ -989,7 +901,6 @@ $responseText = $cliOutput.last_text
 $isCliError = $null -eq $parsed -and $cliOutput.stream_error
 $rawMeta = [ordered]@{
     exit_code = $exitCode
-    exit_ip   = $traceIp
 }
 
 if ($rateLimits.Count -gt 0) { $rawMeta['rate_limits'] = $rateLimits }
@@ -1037,15 +948,10 @@ $finalState = 'completed'
 $errorMsg = ''
 
 if ($isCliError -or $exitCode -ne 0) {
+    $rawMeta['diagnostic'] = $cliErrorDiag.Substring(0, [Math]::Min(16384, $cliErrorDiag.Length))
     if ($null -eq $parsed -and $exitCode -ne 0 -and $cliOutput.rate_limit_rejected) {
         $finalState = 'rate_limited'
         $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { 'Claude Code reported a rejected rate limit.' }
-    } elseif (Test-AccountRestrictedText -Text $cliErrorDiag) {
-        $finalState = 'account_restricted'
-        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
-    } elseif (Test-PolicyBlockText -Text $cliErrorDiag) {
-        $finalState = 'policy_blocked'
-        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
     } elseif (Test-AuthRequiredText -Text $cliErrorDiag) {
         $finalState = 'auth_required'
         $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }

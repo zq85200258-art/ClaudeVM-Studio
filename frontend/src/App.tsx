@@ -286,13 +286,16 @@ export function App() {
       try {
         const res = await bridgeClient.updatePlanSettings(payload);
         if (!res.ok) {
-          showNotice(res.error?.message || '更新套餐规则失败', 'danger');
+          showNotice(res.error?.message || '更新桥接设置失败', 'danger');
+          if (res.error?.code === 'CONFIG_CONFLICT') await refresh();
           return;
         }
         await refresh();
         await refreshConfig();
         showNotice(
-          payload.has_five_hour_limit
+          'default_effort' in payload
+            ? `已更新默认思考强度为 ${payload.default_effort}`
+            : payload.has_five_hour_limit
             ? `已切换套餐规则：${payload.plan_label}`
             : `已更新：${payload.plan_label}（无 5 小时限制）`,
           'ok'

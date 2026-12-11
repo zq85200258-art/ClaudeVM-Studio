@@ -74,6 +74,23 @@ class RdpDockTests(unittest.TestCase):
         )
         self.assertNotIn(identity[2], json.dumps(result))
 
+    def test_fixed_rdp_modes_keep_host_layout_but_skip_session_resizes(self):
+        rdp = self.config["rdp"]
+        rdp["dynamic_resize"] = False
+        for resolution in ("1600x900", "1920x1080"):
+            rdp["fixed_resolution"] = resolution
+            self.host.ConnectionState = 0
+            self.host.Open.side_effect = lambda *_args: setattr(self.host, "ConnectionState", 1)
+            with patch.object(self.dock, "ensure_available"), patch(
+                "backend.rdp_dock.read_credential", return_value=("", "fixture", "fixture"),
+            ):
+                self.dock.connect(self.config, self.temp)
+            self.host.SetSizingMode.assert_called_with(False, resolution)
+            self.dock.update_layout(self.layout)
+            self.dock.update_layout({**self.layout, "width": 850})
+            self.host.ResizeSession.assert_not_called()
+            self.assertEqual(self.host.Bounds, (12, 25, 1062, 800))
+
     def test_layout_scales_rounds_deduplicates_resize_and_hides_immediately(self):
         self.dock._host = self.host
         self.dock.update_layout(self.layout)
@@ -414,7 +431,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result["uptime_started_at"], iso_utc(1_800_000_000 - 28))
 
     def test_trace_uses_configured_socks_and_matches_ip_country(self):
-        config = {**self.config["network"], "expected_exit_ip": "203.0.113.15", "expected_country": "GB"}
+        config = {**self.config["network"], "expected_exit_ip": "203.0.113.15", "expected_country": "GB",
+                  "trace_url": "https://trace.example.net/route"}
         adapter = EgressAdapter(config, self.temp)
         with patch("backend.adapters.egress.tcp_open", return_value=True), patch(
             "backend.adapters.egress.fetch_trace", return_value={"ip": "203.0.113.15", "loc": "GB"}
@@ -571,6 +589,7 @@ class AdapterTests(unittest.TestCase):
         config = self.config["network"]
         config["probe_ports"] = [port for port in config["probe_ports"] if port["id"] != "socks"]
         config["expected_exit_ip"] = "203.0.113.15"
+        config["trace_url"] = "https://trace.example.net/route"
         adapter = EgressAdapter(config, self.temp)
         with patch("backend.adapters.egress.tcp_open", return_value=True), patch("backend.adapters.egress.fetch_trace") as fetch:
             result = adapter.probe()

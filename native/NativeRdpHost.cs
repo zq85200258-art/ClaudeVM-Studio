@@ -1882,6 +1882,9 @@ namespace ClaudeVMNative
         private int _appliedWidth = -1;
         private int _appliedHeight = -1;
         private int _appliedRadius = -1;
+        private bool _dynamicResize = true;
+        private int _fixedWidth = 1920;
+        private int _fixedHeight = 1080;
         private int _sessionWidth = 0;
         private int _sessionHeight = 0;
         private uint _initialScale = 100;
@@ -2070,6 +2073,16 @@ namespace ClaudeVMNative
             _initialScale = (scaleFactorPercent >= 100 && scaleFactorPercent <= 500) ? scaleFactorPercent : 100u;
         }
 
+        public void SetSizingMode(bool dynamicResize, string fixedResolution)
+        {
+            if (_client != null && _client.Connected != 0) return;
+            if (!dynamicResize && fixedResolution != "1920x1080" && fixedResolution != "1600x900")
+                throw new ArgumentException("Unsupported fixed RDP resolution.");
+            _dynamicResize = dynamicResize;
+            _fixedWidth = fixedResolution == "1600x900" ? 1600 : 1920;
+            _fixedHeight = fixedResolution == "1600x900" ? 900 : 1080;
+        }
+
         public void Open(
             string server,
             int port,
@@ -2084,8 +2097,8 @@ namespace ClaudeVMNative
             _client = (IMsRdpClient10)_ax.GetOcx();
             if (_client.Connected != 0) return;
 
-            int initW = Math.Max(800, Width);
-            int initH = Math.Max(600, Height);
+            int initW = _dynamicResize ? Math.Max(800, Width) : _fixedWidth;
+            int initH = _dynamicResize ? Math.Max(600, Height) : _fixedHeight;
             _sessionWidth = initW;
             _sessionHeight = initH;
 
@@ -2100,7 +2113,7 @@ namespace ClaudeVMNative
             adv.RDPPort = port > 0 ? port : 3389;
             adv.EnableCredSspSupport = true;
             adv.AuthenticationLevel = 2;
-            adv.SmartSizing = true;
+            adv.SmartSizing = !_dynamicResize;
             adv.DisplayConnectionBar = false;
             adv.PinConnectionBar = false;
             adv.ContainerHandledFullScreen = 1;
@@ -2186,7 +2199,7 @@ namespace ClaudeVMNative
             get
             {
                 if (_client == null) return "Disconnected";
-                if (_client.Connected == 1) return "Connected · Auto-fit";
+                if (_client.Connected == 1) return _dynamicResize ? "Connected · 1:1" : "Connected · Auto-fit";
                 if (_client.Connected == 2) return "Connecting...";
                 return "Disconnected";
             }
@@ -2207,7 +2220,7 @@ namespace ClaudeVMNative
 
         public bool ResizeSession(int width, int height, uint scaleFactorPercent)
         {
-            if (_client == null || _client.Connected != 1) return false;
+            if (!_dynamicResize || _client == null || _client.Connected != 1) return false;
             int w = Math.Max(800, width);
             int h = Math.Max(600, height);
             uint scale = scaleFactorPercent >= 100 && scaleFactorPercent <= 500 ? scaleFactorPercent : 100u;

@@ -5,13 +5,16 @@
     "guest_computer_name": "WORKSTATION-01",
     "guest_username": "ClaudeUser",
     "guest_profile_dir": "C:\\Users\\ClaudeUser",
-    "guest_work_root": "C:\\CCWork"
+    "guest_workspace_root": "",
+    "guest_control_root": ""
   },
   "host": {
     "bridge_root": "",
     "locked_dir": "C:\\ProgramData\\ClaudeVM-Bridge",
     "credential_xml": "C:\\ProgramData\\ClaudeVM-Bridge\\guest-cred.xml",
     "daemon_task_name": "ClaudeVM-Bridge",
+    "mcp_server_name": "claude-vm",
+    "operator_config_path": "",
     "python_exe": ""
   },
   "gateway": {
@@ -29,7 +32,9 @@
         "host": "172.16.0.1",
         "port": 8080
       }
-    ]
+    ],
+    "expected_country": "US",
+    "trace_url": ""
   },
   "guest_sampling": {
     "usage_interval_sec": 300,
@@ -48,9 +53,18 @@
   },
   "policy": {
     "default_model": "opus",
-    "cooldown_min_sec": 20,
+    "cooldown_min_sec": 0,
     "cooldown_max_sec": 35,
     "budget_1h_max": 12,
-    "budget_5h_max": 30
+    "budget_5h_max": 30,
+    "default_effort": "auto",
+    "disable_nonessential_traffic": false
+  },
+  "guest_installation": {
+    "runner_script": "",
+    "statusline_script": "",
+    "stream_cache": "",
+    "statusline_cache": "",
+    "cache_mutex": ""
   }
 }

@@ -12,10 +12,12 @@ import sys
 import os
 from pathlib import Path, PureWindowsPath
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
 LOCAL_CONFIG_NAME = "bridge.config.local.json"
+EFFORT_LEVELS = ("auto", "low", "medium", "high", "xhigh", "max")
 DEFAULT_CONFIG: dict[str, Any] = {
     "vm": {
         "name": "Claude-Sandbox-VM",
@@ -23,13 +25,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "guest_computer_name": "WORKSTATION-01",
         "guest_username": "ClaudeUser",
         "guest_profile_dir": r"C:\Users\ClaudeUser",
-        "guest_work_root": r"C:\CCWork",
+        "guest_workspace_root": "",
+        "guest_control_root": "",
     },
     "host": {
         "bridge_root": "",
         "locked_dir": r"C:\ProgramData\ClaudeVM-Bridge",
         "credential_xml": r"C:\ProgramData\ClaudeVM-Bridge\guest-cred.xml",
         "daemon_task_name": "ClaudeVM-Bridge",
+        "mcp_server_name": "claude-vm",
+        "operator_config_path": "",
         "python_exe": "",
     },
     "gateway": {
@@ -38,10 +43,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "status_file": r"C:\ProgramData\ClaudeVM-Network\status.json",
         "paused_file": r"C:\ProgramData\ClaudeVM-Network\paused",
         "expected_exit_ip": "",
+        "expected_country": "US",
+        "trace_url": "",
         "probe_ports": [
             {"host": "127.0.0.1", "port": 1080},
             {"host": "172.16.0.1", "port": 8080},
         ],
+    },
+    "guest_installation": {
+        "runner_script": "", "statusline_script": "",
+        "stream_cache": "", "statusline_cache": "", "cache_mutex": "",
     },
     "guest_sampling": {"usage_interval_sec": 300, "health_interval_sec": 1200},
     "retention": {
@@ -57,7 +68,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "policy": {
         "default_model": "opus",
-        "cooldown_min_sec": 20,
+        "default_effort": "auto",
+        "disable_nonessential_traffic": False,
+        "cooldown_min_sec": 0,
         "cooldown_max_sec": 35,
         "budget_1h_max": 12,
         "budget_5h_max": 30,
@@ -111,6 +124,55 @@ def reject_reparse_chain(path: Path) -> None:
             raise ValueError("Reparse points are forbidden")
 
 
+def trace_url(value):
+    if value == "":
+        return True
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https://(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[0-9]+)?(?:/[A-Za-z0-9/._~-]*)?",
+        value, re.ASCII | re.I,
+    ):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname.removesuffix(".")
+        if url.port == 0 or host == "localhost" or host.endswith(".local"):
+            return False
+        try:
+            address = ipaddress.ip_address(url.hostname)
+        except ValueError:
+            return len(host) <= 253 and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split(".")
+            ) and not re.fullmatch(r"(?:(?:0x[0-9a-f]+|[0-9]+)\.)*(?:0x[0-9a-f]+|[0-9]+)", host)
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        return address.is_global and not address.is_multicast
+    except ValueError:
+        return False
+
+
+def _guest_root(value):
+    return (
+        safe_path(value, absolute=True) and len(PureWindowsPath(value).parts) > 1
+        and not any(char in value for char in "%$" + chr(96) + "'&;()!^,{}[]/#")
+        and all(part not in (".", "..") for part in value.split("\\"))
+    )
+
+
+def _validate_guest_installation(installation):
+    if not any(installation.values()):
+        return
+    suffixes = (".ps1", ".ps1", ".json", ".json", "")
+    names = []
+    for key, suffix in zip(DEFAULT_CONFIG["guest_installation"], suffixes):
+        value = installation[key]
+        stem = value.removesuffix(suffix)
+        if not re.fullmatch(r"[0-9a-f]{32}", stem) or value != stem + suffix or len(set(stem)) == 1:
+            raise ValueError(f"Invalid enrolled basename at guest_installation.{key}")
+        names.append(stem.casefold())
+    if len(set(names)) != len(names):
+        raise ValueError("Enrolled basenames must be distinct")
+
+
 def _validate_types(config, schema, location=""):
     if not isinstance(config, dict) or config.keys() != schema.keys():
         raise ValueError(f"Invalid Bridge fields at {location or 'root'}")
@@ -129,6 +191,8 @@ def validate_config(config, *, installed=False):
     _validate_types(config, DEFAULT_CONFIG)
     vm, host, gateway = (config[key] for key in ("vm", "host", "gateway"))
     task_parts(host["daemon_task_name"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", host["mcp_server_name"]):
+        raise ValueError("Invalid MCP server name")
     if gateway["task_name"] or gateway["enabled"]:
         task_parts(gateway["task_name"])
     if vm["name"] != vm["name"].strip() or re.search(r"[*?\[\]]", vm["name"]) or not (vm["name"] or vm["id"]):
@@ -136,19 +200,36 @@ def validate_config(config, *, installed=False):
     if vm["id"] and not UUID(vm["id"]).int:
         raise ValueError("Expected a nonzero VM ID")
     for key in ("guest_computer_name", "guest_username"):
+        if installed and key == "guest_computer_name" and vm[key].casefold() == "workstation-01":
+            raise ValueError("Replace the example guest computer name")
         if not vm[key].strip() or vm[key] != vm[key].strip() or re.search(r"[/\\]", vm[key]):
             raise ValueError(f"Invalid guest principal field {key}")
-    for key in ("guest_profile_dir", "guest_work_root"):
-        if not safe_path(vm[key], absolute=True):
+    for key in ("guest_profile_dir", "guest_workspace_root", "guest_control_root"):
+        if (vm[key] or key == "guest_profile_dir" or installed) and not _guest_root(vm[key]):
             raise ValueError(f"Invalid guest path {key}")
+    if vm["guest_workspace_root"] and vm["guest_control_root"]:
+        workspace, control = (PureWindowsPath(vm[key]) for key in ("guest_workspace_root", "guest_control_root"))
+        if control.is_relative_to(workspace) or (
+            workspace.is_relative_to(control) and workspace != control / "workspace"
+        ):
+            raise ValueError("Guest control and workspace roots overlap")
+    _validate_guest_installation(config["guest_installation"])
     for key in ("bridge_root", "locked_dir", "credential_xml", "python_exe"):
         if not safe_path(host[key], absolute=(installed or key == "locked_dir")):
             raise ValueError(f"Invalid host path {key}")
+    if not safe_path(host["operator_config_path"], absolute=bool(host["operator_config_path"])):
+        raise ValueError("Invalid operator configuration path")
     for key in ("status_file", "paused_file"):
         if not safe_path(gateway[key]):
             raise ValueError(f"Invalid gateway path {key}")
     if gateway["expected_exit_ip"]:
-        ipaddress.ip_address(gateway["expected_exit_ip"])
+        address = ipaddress.ip_address(gateway["expected_exit_ip"])
+        if installed and address.version == 4 and any(
+            address in ipaddress.ip_network(block) for block in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+        ):
+            raise ValueError("Replace the example exit IP")
+    if (gateway["expected_country"] and not re.fullmatch(r"[A-Za-z]{2}", gateway["expected_country"])) or not trace_url(gateway["trace_url"]):
+        raise ValueError("Invalid gateway route configuration")
     for port in gateway["probe_ports"]:
         if not isinstance(port, dict) or port.keys() != {"host", "port"} or not (
             isinstance(port["host"], str) and re.fullmatch(r"[A-Za-z0-9.:%_-]{1,253}", port["host"])
@@ -159,7 +240,7 @@ def validate_config(config, *, installed=False):
         if not all(isinstance(item, str) for item in config["airlock"][key]):
             raise ValueError(f"Invalid airlock list {key}")
     policy = config["policy"]
-    if policy["default_model"] not in ("opus", "sonnet") or not (
+    if policy["default_effort"] not in EFFORT_LEVELS or policy["default_model"] not in ("opus", "sonnet") or not (
         0 <= policy["cooldown_min_sec"] <= policy["cooldown_max_sec"] <= 86400
         and 1 <= policy["budget_1h_max"] <= 10000 and 1 <= policy["budget_5h_max"] <= 10000
     ):
@@ -195,6 +276,37 @@ def _merge(defaults: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[st
     return merged
 
 
+def config_from_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    config = _merge(DEFAULT_CONFIG, overrides)
+    vm = config["vm"]
+    if "guest_work_root" in vm:
+        legacy = vm.pop("guest_work_root")
+        if not _guest_root(legacy):
+            raise ValueError("Invalid legacy guest work root")
+        vm["guest_control_root"] = vm["guest_control_root"] or legacy
+        vm["guest_workspace_root"] = vm["guest_workspace_root"] or str(PureWindowsPath(legacy) / "workspace")
+    if "guest_profile_dir" not in overrides.get("vm", {}) and isinstance(vm["guest_username"], str):
+        vm["guest_profile_dir"] = str(PureWindowsPath(r"C:\Users") / vm["guest_username"])
+    validate_config(config)
+    profile = PureWindowsPath(vm["guest_profile_dir"])
+    vm["guest_workspace_root"] = vm["guest_workspace_root"] or str(profile / "Projects")
+    vm["guest_control_root"] = vm["guest_control_root"] or str(profile / "AppData" / "Local" / "ClaudeVMBridge")
+    for key in ("guest_profile_dir", "guest_workspace_root", "guest_control_root"):
+        vm[key] = str(PureWindowsPath(vm[key]))
+    config["gateway"]["expected_country"] = config["gateway"]["expected_country"].upper()
+    validate_config(config)
+    return config
+
+
+def config_location(config_path=None, *, bridge_root=None, env=None):
+    env = os.environ if env is None else env
+    env_root = env.get("CLAUDE_VM_BRIDGE_ROOT", "").strip()
+    lookup_root = Path(env_root or bridge_root or DEFAULT_BRIDGE_ROOT).expanduser().absolute()
+    selected = config_path or env.get("CLAUDE_VM_BRIDGE_CONFIG", "").strip()
+    path = Path(selected).expanduser().absolute() if selected else lookup_root / LOCAL_CONFIG_NAME
+    return path, lookup_root, env_root
+
+
 def load_config(
     config_path: Path | str | None = None,
     *,
@@ -206,11 +318,8 @@ def load_config(
     Relative host.bridge_root values are relative to the selected config file.
     A missing config uses defaults. Invalid JSON and unreadable files raise.
     """
-    env = os.environ if env is None else env
-    env_root = env.get("CLAUDE_VM_BRIDGE_ROOT", "").strip()
-    lookup_root = Path(env_root or bridge_root or DEFAULT_BRIDGE_ROOT).expanduser().absolute()
-    selected = config_path or env.get("CLAUDE_VM_BRIDGE_CONFIG", "").strip()
-    path = Path(selected).expanduser().absolute() if selected else lookup_root / LOCAL_CONFIG_NAME
+    path, lookup_root, env_root = config_location(config_path, bridge_root=bridge_root, env=env)
+    reject_reparse_chain(path)
 
     try:
         overrides = _read_object(path)
@@ -219,8 +328,7 @@ def load_config(
         overrides = {}
         found = False
 
-    config = _merge(DEFAULT_CONFIG, overrides)
-    validate_config(config)
+    config = config_from_overrides(overrides)
     configured_root = config["host"]["bridge_root"]
     root = lookup_root
     if not env_root:
@@ -242,7 +350,7 @@ def installed_config(path: Path) -> dict[str, Any]:
     validate_config(defaults)
     if defaults != DEFAULT_CONFIG:
         raise ValueError("Staged defaults differ from the validator")
-    config = _merge(defaults, _read_object(path))
+    config = config_from_overrides(_read_object(path))
     validate_config(config, installed=True)
     for key in ("bridge_root", "locked_dir", "python_exe"):
         candidate = Path(config["host"][key])

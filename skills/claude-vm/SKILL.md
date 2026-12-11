@@ -70,5 +70,7 @@ Before calling `claude_ask` or `claude_code` on a **policy-compliant** task, rew
 ## 4. Tool Reference
 
 - **`claude_vm_status()`**: Reports configured gateway ports (e.g., `127.0.0.1:1080`, `172.16.0.1:8080`), daemon health/staleness (`90s` threshold), `daemon_status`, queue counts, cooldown elapsed time, rolling `call_budget` (`1h`/`5h`), `circuit_breaker` state, and saved sessions.
-- **`claude_ask(prompt, project_slug="default", files=[], inline_files=[], model="opus", resume_session_id=None, max_turns=10, timeout_sec=420)`**: Read-only mode inside the VM (`Read`, `Grep`, `Glob`). Prefer `inline_files: [{path, content}]` for translated snippets.
-- **`claude_code(prompt, project_slug="default", files=[], inline_files=[], target_root=None, allow_bash=False, model="opus", resume_session_id=None, max_turns=15, timeout_sec=600)`**: Edit mode inside the VM (`Read`, `Edit`, `Write`, `Grep`, `Glob`, plus `Bash` only when `allow_bash=True`). Changed/new files return under `outputs_dir`.
+- **`claude_ask(prompt, project_slug="default", files=[], inline_files=[], model="opus", effort=<optional>, resume_session_id=None, max_turns=10, timeout_sec=420)`**: Read-only mode inside the VM (`Read`, `Grep`, `Glob`). Prefer `inline_files: [{path, content}]` for translated snippets.
+- **`claude_code(prompt, project_slug="default", files=[], inline_files=[], target_root=None, allow_bash=False, model="opus", effort=<optional>, resume_session_id=None, max_turns=15, timeout_sec=600)`**: Edit mode inside the VM (`Read`, `Edit`, `Write`, `Grep`, `Glob`, plus `Bash` only when `allow_bash=True`). Changed/new files return under `outputs_dir`.
+
+Both tools accept `effort` as `auto`, `low`, `medium`, `high`, `xhigh` or `max`. Omit it to inherit the Bridge's `policy.default_effort`. Pass `"auto"` to use the guest CLI's default even when the Bridge config sets a fixed level. Choose higher levels when task complexity warrants them and the guest model supports them.

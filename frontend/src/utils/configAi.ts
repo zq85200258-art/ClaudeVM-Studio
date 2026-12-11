@@ -1,4 +1,4 @@
-import type { ConfigValidationResult, EditableConfig } from '../types/api';
+import { THINKING_EFFORTS, type ConfigValidationResult, type EditableConfig } from '../types/api';
 
 const FORBIDDEN_SECRET_TOKENS = [
   'password',
@@ -47,6 +47,8 @@ export function buildAiConfigPrompt(current: EditableConfig): string {
         port: 13389,
         redirect_clipboard: true,
         redirect_drives: false,
+        dynamic_resize: current.vm.rdp.dynamic_resize,
+        fixed_resolution: current.vm.rdp.fixed_resolution,
       },
     },
     network: {
@@ -55,7 +57,7 @@ export function buildAiConfigPrompt(current: EditableConfig): string {
       gateway_status_path: '<网关 status.json 本地路径，可选>',
       expected_exit_ip: '<预期落地公网 IPv4，如 203.0.113.10>',
       expected_country: 'US',
-      trace_url: 'https://www.cloudflare.com/cdn-cgi/trace',
+      trace_url: '',
       probe_ports: [
         { id: 'socks', label: '本地网关 SOCKS', host: '127.0.0.1', port: 1080 },
         { id: 'vm_relay', label: '虚拟机隔离转发', host: '172.16.0.1', port: 8080 },
@@ -67,6 +69,8 @@ export function buildAiConfigPrompt(current: EditableConfig): string {
       root_dir: '<bridge 根目录本地路径>',
       daemon_task_name: '<桥接守护计划任务名>',
       default_model: 'opus',
+      default_effort: current.bridge.default_effort,
+      config_path: current.bridge.config_path,
       plan: {
         label: 'Claude Pro',
         has_five_hour_limit: true,
@@ -220,6 +224,14 @@ export function validateAiConfigText(raw: string): ConfigValidationResult {
     errors.push('vm 必须是 JSON 对象。');
   } else if (typeof obj.vm?.vm_name === 'string' && obj.vm.vm_name.includes('<')) {
     errors.push('vm.vm_name 仍是尖括号占位符，请替换为真实虚拟机名称。');
+  }
+
+  if (obj.bridge?.default_effort !== undefined && !THINKING_EFFORTS.includes(obj.bridge.default_effort)) {
+    errors.push('bridge.default_effort 必须使用有效的思考强度。');
+  }
+  if (obj.vm?.rdp?.dynamic_resize === false && obj.vm.rdp.fixed_resolution !== undefined &&
+      !['1920x1080', '1600x900'].includes(obj.vm.rdp.fixed_resolution)) {
+    errors.push('固定 RDP 分辨率须使用 1920x1080 或 1600x900。');
   }
 
   let commandCount = 0;

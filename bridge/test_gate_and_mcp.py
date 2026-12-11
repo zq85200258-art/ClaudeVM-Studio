@@ -105,6 +105,38 @@ class TestConfigLoader(unittest.TestCase):
                 config_loader.load_config(env={"CLAUDE_VM_BRIDGE_ROOT": str(root)})["policy"]["budget_1h_max"], 7,
             )
 
+    def test_pr4_guest_roots_enrollment_route_and_policy_defaults(self):
+        normal = config_loader.config_from_overrides({"vm": {"guest_profile_dir": r"D:\Profiles\Fixture"}})
+        self.assertEqual(normal["vm"]["guest_workspace_root"], r"D:\Profiles\Fixture\Projects")
+        self.assertEqual(normal["policy"]["cooldown_min_sec"], 0)
+        legacy = config_loader.config_from_overrides({
+            "vm": {"guest_work_root": r"D:\Legacy"},
+            "gateway": {"expected_country": "gb", "expected_exit_ip": "2001:db8::5",
+                        "trace_url": "https://trace.example.net/route"},
+            "policy": {"cooldown_min_sec": 20},
+        })
+        self.assertEqual(legacy["vm"]["guest_control_root"], r"D:\Legacy")
+        self.assertEqual(legacy["vm"]["guest_workspace_root"], r"D:\Legacy\workspace")
+        self.assertNotIn("guest_work_root", legacy["vm"])
+        self.assertEqual(legacy["gateway"]["expected_country"], "GB")
+        self.assertEqual(legacy["policy"]["cooldown_min_sec"], 20)
+        self.assertEqual(config_loader.config_from_overrides({"gateway": {"expected_country": ""}})["gateway"]["expected_country"], "")
+        enroll = dict(zip(config_loader.DEFAULT_CONFIG["guest_installation"], [
+            f"{index:032x}{extension}" for index, extension in enumerate((".ps1", ".ps1", ".json", ".json", ""), 1)
+        ]))
+        self.assertEqual(config_loader.config_from_overrides({"guest_installation": enroll})["guest_installation"], enroll)
+        for patch in (
+            {"guest_installation": {**enroll, "runner_script": enroll["statusline_script"]}},
+            {"guest_installation": {**enroll, "runner_script": "Guest-RunClaude.ps1"}},
+            {"vm": {"guest_control_root": r"C:\unsafe%here"}},
+            {"gateway": {"expected_country": "GBR"}},
+            {"gateway": {"trace_url": "https://trace.example.net/a?b"}},
+            {"policy": {"default_effort": ""}},
+            {"policy": {"cooldown_min_sec": 36}},
+        ):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                config_loader.config_from_overrides(patch)
+
     def test_partial_retention_config_validates_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "settings.json"
@@ -443,6 +475,20 @@ class TestGateScanner(unittest.TestCase):
             [],
         )
 
+    def test_job_effort_and_mcp_discovery_file_validation(self):
+        self.assertTrue(gate.scan_payload("Review this.", "demo", {"src/.MCP.json": b"{}"}))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "job.json"
+            descriptor = {"project_slug": "demo", "prompt": "Review this."}
+            for effort in config_loader.EFFORT_LEVELS:
+                path.write_text(json.dumps({**descriptor, "effort": effort}), encoding="utf-8")
+                self.assertEqual(gate.check_job_file(path), [])
+            for invalid in ("", None, "HIGH", "-p", [], False):
+                path.write_text(json.dumps({**descriptor, "effort": invalid}), encoding="utf-8")
+                self.assertEqual(gate.check_job_file(path), ["job_file: invalid effort"])
+            path.write_text(json.dumps(descriptor), encoding="utf-8")
+            self.assertEqual(gate.check_job_file(path), [])
+
     def test_check_job_file_validates_resume_session_id_uuid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -709,6 +755,55 @@ class TestMCPServer(unittest.TestCase):
             self.assertEqual(captured[0]["model"], "sonnet")
             self.assertEqual(run.call_args.args[0], ["schtasks.exe", "/Run", "/TN", r"\Example-Bridge-Task"])
 
+    def test_both_tools_publish_effort_and_refresh_default_without_rebinding(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = root / "bridge.config.local.json"
+            config.write_text('{"policy":{"default_effort":"medium"}}', encoding="utf-8")
+            server = mcp_server.ClaudeVMBridgeServer(
+                root, cooldown_range=(0, 0), schtasks_enabled=False, poll_interval=0.02, config_path=config,
+            )
+            tools = mcp_server.handle_request(server, {"id": 1, "method": "tools/list"})["result"]["tools"]
+            for tool in tools:
+                if tool["name"] in ("claude_ask", "claude_code"):
+                    self.assertEqual(tool["inputSchema"]["properties"]["effort"]["enum"], list(config_loader.EFFORT_LEVELS))
+            with mock.patch.object(server, "_collect_files") as collect:
+                for invalid in ("", None, "MEDIUM", [], "high --verbose"):
+                    with self.assertRaises(mcp_server.ToolExecutionError) as caught:
+                        server.claude_code("Review a fixture.", effort=invalid)
+                    self.assertEqual(caught.exception.payload["error"], "invalid_argument")
+                collect.assert_not_called()
+            for index, effort in enumerate(config_loader.EFFORT_LEVELS):
+                captured = []
+                daemon = self._spawn_mock_daemon(root, captured_jobs=captured)
+                tool = server.claude_ask if index % 2 else server.claude_code
+                tool("Review a fixture.", effort=effort, timeout_sec=30)
+                daemon.join(timeout=5)
+                self.assertEqual(captured[0]["effort"], effort)
+            config.write_text('{"host":{"bridge_root":"elsewhere"},"policy":{"default_effort":"xhigh"}}', encoding="utf-8")
+            captured = []
+            daemon = self._spawn_mock_daemon(root, captured_jobs=captured)
+            server.claude_ask("Review a fixture.", timeout_sec=30)
+            daemon.join(timeout=5)
+            self.assertEqual(captured[0]["effort"], "xhigh")
+            self.assertEqual(server.root, root)
+
+    def test_unsupported_effort_is_sanitized_without_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            server = mcp_server.ClaudeVMBridgeServer(root, schtasks_enabled=False, poll_interval=0.02)
+            jobs = []
+            daemon = self._spawn_mock_daemon(
+                root, captured_jobs=jobs, result_state="error",
+                error="Invalid effort level for this model; internal diagnostic",
+            )
+            with self.assertRaises(mcp_server.ToolExecutionError) as caught:
+                server.claude_ask("Review a fixture.", effort="xhigh", timeout_sec=30)
+            daemon.join(timeout=5)
+            self.assertEqual(len(jobs), 1)
+            self.assertFalse(caught.exception.payload["retryable"])
+            self.assertNotIn("internal diagnostic", str(caught.exception.payload))
+
     def test_schtasks_uses_exact_case_preserving_folder_and_leaf(self):
         with tempfile.TemporaryDirectory() as td:
             config_path = Path(td) / "bridge.config.local.json"
@@ -848,7 +943,8 @@ class TestMCPServer(unittest.TestCase):
                 "staged_dir",
                 "staged_files",
             }
-            self.assertEqual(set(job.keys()), expected_keys)
+            self.assertEqual(set(job.keys()), expected_keys | {"effort"})
+            self.assertEqual(job["effort"], "auto")
             self.assertEqual(job["mode"], "code")
             self.assertEqual(job["model"], "opus")
             self.assertEqual(sorted(job["staged_files"]), ["app.py", "notes/todo.txt"])

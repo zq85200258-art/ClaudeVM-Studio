@@ -72,6 +72,15 @@ class NativeBuildTests(unittest.TestCase):
         self.assertLess(erase.index("catch (COMException)"), erase.index("base.WndProc"))
 
     @unittest.skipUnless(os.name == "nt", "Requires Windows .NET Framework 4.x")
+    def test_native_sizing_modes_keep_policy_and_guard_display_updates(self):
+        source = self.code
+        self.assertIn("private bool _dynamicResize = true;", source)
+        self.assertIn('fixedResolution != "1920x1080" && fixedResolution != "1600x900"', source)
+        self.assertIn("adv.SmartSizing = !_dynamicResize;", source)
+        self.assertIn("adv.AudioCaptureRedirectionMode = false;", source)
+        chunk = source.split("public bool ResizeSession", 1)[1]
+        self.assertLess(chunk.index("if (!_dynamicResize"), chunk.index("UpdateSessionDisplaySettings"))
+
     def test_native_build_compiles_with_zero_framework_warnings(self):
         framework = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Microsoft.NET" / "Framework64"
         compiler = next(framework.glob("v4.0*/csc.exe"), None)

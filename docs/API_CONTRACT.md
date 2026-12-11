@@ -129,6 +129,9 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "guest_claude_installed": true,
     "guest_claude_logged_in": true,
     "default_model": "opus",
+    "default_effort": "auto",
+    "effort_source": "studio",
+    "effort_revision": null,
     "guest_exit_ip": "203.0.113.10",
     "last_error": "",
     "queues": { "queued": 0, "running": 0, "completed": 6 },
@@ -221,6 +224,8 @@ Dry-run validator used by the frontend Network AI-Assisted Import panel before s
 ## 3. VM & Embedded RDP Endpoints
 
 ### 3.1 `vm_connect()`
+
+`vm.rdp.dynamic_resize` defaults to `true` for native 1:1 sizing. With `false`, `vm.rdp.fixed_resolution` is `1920x1080` or `1600x900` and the control scales the fixed session to fit. Drive, timezone and audio capture policies apply in both modes.
 Ensures VM is started + RDP relay port is reachable + queues credential consumption inside `NativeRdpHost` on the WinForms UI thread (credentials NEVER cross to JS).
 - Returns: `{ "status": "connecting | connected | disconnected", "message": "..." }`
 
@@ -280,7 +285,7 @@ Switches the desktop host window into or out of borderless monitor fullscreen wh
 ## 4. Network & Companion Service Endpoints
 
 ### 4.1 `network_verify()`
-Forces a fresh TCP probe and verifies the exit IP and country over HTTPS through the configured SOCKS listener. When a trace URL is configured and the SOCKS listener is absent, the network reports `degraded` and `exit_verified: false`. Gateway status samples require a valid timestamp no more than 600 seconds old or 300 seconds ahead of the host clock.
+Uses fresh, route-bound local gateway telemetry when available. Otherwise a configured HTTPS trace uses the selected SOCKS listener. With a configured trace and no SOCKS listener, the network reports `degraded` and `exit_verified: false`. A valid telemetry timestamp is at most 600 seconds old or 300 seconds ahead of the host clock. Shared telemetry identifies each route through `Route.ProbePorts`. TCP probes alone report listener reachability. Periodic tracing defaults to off.
 
 ### 4.2 `network_restart_gateway()`
 Restarts the configured gateway scheduled task / service, waits for readiness (bounded timeout), and returns updated `network` block.
@@ -304,7 +309,10 @@ Restarts the configured `daemon_task_name` (if set) and returns updated `bridge`
 
 ### 5.4 `bridge_update_plan_settings(payload)`
 - Input: `{ "plan_label": "Claude Max 5x", "has_five_hour_limit": false, "has_weekly_limit": true, "has_weekly_opus_limit": true }`
-- Updates `bridge.plan` in `config.local.json` so accounts **without a 5-hour rolling cap** (or with separate weekly Opus caps) display accurately. Returns updated `bridge` block.
+- The plan fields update `bridge.plan` in the Studio config. An effort-only request uses `{ "default_effort": "high" }` and leaves the plan settings intact.
+- `default_effort` accepts `auto`, `low`, `medium`, `high`, `xhigh` and `max`. `effort_source` is `studio` for the local fallback, `bridge` for a validated user-mode instance binding, or `unavailable` for an inaccessible or unsafe binding.
+- With `effort_source: "bridge"` include `effort_revision` from the snapshot. The backend validates the revision and atomically updates `policy.default_effort` alone in the bound file. A stale revision returns `CONFIG_CONFLICT`. A read-only or inaccessible file returns `CONFIG_WRITE_FAILED`. Protected daemon configuration requires the installer.
+- Successful requests return the updated `bridge` block.
 
 ### 5.5 `bridge_refresh_quota()`
 

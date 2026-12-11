@@ -171,6 +171,23 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(read_json(self.local), initial)
         self.assertEqual(list(self.root.glob("*.tmp")), [])
 
+    def test_thinking_effort_binding_and_rdp_sizing_validation(self):
+        store = ConfigStore(root=self.root, mock=True)
+        config, _, _ = store.current()
+        self.assertTrue(config["vm"]["rdp"]["dynamic_resize"])
+        self.assertEqual(config["bridge"]["default_effort"], "auto")
+        for preset in ("1920x1080", "1600x900"):
+            self.assertTrue(store.validate({"vm": {"rdp": {"dynamic_resize": False, "fixed_resolution": preset}}})["valid"])
+        for patch in (
+            {"vm": {"rdp": {"dynamic_resize": False, "fixed_resolution": ""}}},
+            {"vm": {"rdp": {"dynamic_resize": False, "fixed_resolution": "320x240"}}},
+            {"vm": {"rdp": {"dynamic_resize": False, "redirect_audio_capture": True}}},
+            {"bridge": {"default_effort": "HIGH"}},
+            {"bridge": {"config_path": "../config.local.json"}},
+        ):
+            self.assertFalse(store.validate(patch)["valid"], patch)
+        self.assertTrue(store.validate({"bridge": {"config_path": "bridge/bridge.config.local.json"}})["valid"])
+
     def test_invalid_shapes_dpi_and_locked_redirects(self):
         store = ConfigStore(root=self.root)
         for value in (

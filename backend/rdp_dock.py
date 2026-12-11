@@ -344,6 +344,7 @@ class RdpDock:
         self._host_type = None
         self._layout = None
         self._scale = 100
+        self._dynamic_resize = True
         self._last_resize = None
         self._last_bounds = None
         self._last_radius = None
@@ -686,7 +687,7 @@ class RdpDock:
                 or self._immediate_resize
                 or (now - self._bounds_changed_at >= RESIZE_SETTLE_SEC)
             )
-            if conn_state == 1 and self._last_resize != key and settled:
+            if self._dynamic_resize and conn_state == 1 and self._last_resize != key and settled:
                 if host.ResizeSession(width, height, self._uint_type(self._scale)):
                     self._last_resize = key
                     self._immediate_resize = False
@@ -701,7 +702,7 @@ class RdpDock:
                 if not was_visible or self._restore_pending:
                     host.RefreshSurface(True)
                     self._restore_pending = False
-                if conn_state != 1 or self._last_resize == key:
+                if not self._dynamic_resize or conn_state != 1 or self._last_resize == key:
                     self._signal_transition(content_ready=True)
 
     def update_layout(self, layout):
@@ -761,6 +762,12 @@ class RdpDock:
                 self._host = host
                 self._hook_form_resize(form)
             self._scale = rdp["dpi_scale_percent"]
+            self._dynamic_resize = rdp.get("dynamic_resize", True)
+            sizing = getattr(self._host, "SetSizingMode", None)
+            if callable(sizing):
+                sizing(self._dynamic_resize, rdp.get("fixed_resolution", "1920x1080"))
+            elif not self._dynamic_resize:
+                raise BackendError("NATIVE_RDP_FAILED", "Rebuild the native RDP control to use fixed resolution.")
             self._session_epoch += 1
             self._last_resize = None
             set_scale = getattr(self._host, "SetInitialScale", None)

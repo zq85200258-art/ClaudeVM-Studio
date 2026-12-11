@@ -97,6 +97,32 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
         self.assert_order(function("Invoke-QueuedJob", daemon), "finally {", "Clear-GuestRun",
                           "[IO.File]::Delete($runningPath)")
 
+    def test_pr4_legacy_deployment_snapshots_only_the_touched_artifacts(self):
+        installer = source(INSTALLER)
+        deploy = function("Invoke-GuestDeployment", installer)
+        self.assert_order(deploy, "'bin\\Guest-StatusLine.ps1'", "'state\\cli-rate-limits.json'",
+                          "IgnoreRemoteKeyboardLayout", "$request.Previous", "Read-GuestEntry $_",
+                          "$Mode -eq 'Capture'", "changed after recovery capture", "$request.Approved.Count",
+                          "New-ItemProperty", "[IO.File]::Delete($request.Paths[$index])")
+        self.assertIn("WindowsPowerShell\\v1.0\\powershell.exe", deploy)
+        self.assertIn("New-GuestEnrollment", installer)
+        self.assertIn("Build-GuestJobHelper $candidate", installer)
+        self.assertIn("Assert-InstanceAvailable $bridgeRoot", installer)
+
+    def test_pr4_uses_one_route_producer_and_no_guest_cli_overrides(self):
+        daemon = source(DAEMON)
+        guest = source(GUEST)
+        for removed in ("cloudflare.com", "CLAUDE_VM_VERIFIED_EXIT_IP", "--strict-mcp-config",
+                        "empty-mcp.json", "Test-AccountRestrictedText", "Test-PolicyBlockText"):
+            self.assertNotIn(removed, guest)
+        self.assertNotIn("Invoke-GuestRouteTrace", function("Probe-GuestHealth", daemon))
+        self.assert_order(function("Get-VerifiedRoute", daemon), "$Observation.Fresh", "$script:RouteTraceAttempted",
+                          "$script:RouteTraceAttempted = $true", "Invoke-GuestRouteTrace", "$script:RouteTraceProof")
+        self.assert_order(function("Get-VerifiedJob", daemon), "PSObject.Properties['effort']", "$DefaultEffort",
+                          "foreach ($relative", "--check-job")
+        self.assertIn("'.mcp.json'", function("Resolve-TransferPath", source(INSTALLER)))
+        self.assertIn("$argList.Add('--effort')", guest)
+
     def test_sampling_requires_running_vm_and_bounds_work_and_request_lifetime(self):
         daemon = source(DAEMON)
         self.assert_order(function("Probe-GuestHealth", daemon), "Get-BridgeVM", "-ne 'Running'",
@@ -244,7 +270,7 @@ class PrivilegedBridgePowerShellTests(unittest.TestCase):
 
     def test_scripts_parse_with_windows_powershell_51(self):
         self.run_ps(r"""
-foreach ($script in @('Install-Bridge.ps1','Host-VMBusDaemon.ps1','Guest-RunClaude.ps1')) {
+foreach ($script in @('Install-Bridge.ps1','Host-VMBusDaemon.ps1','Guest-RunClaude.ps1','Guest-StatusLine.ps1')) {
     $ast = Read-ScriptAst $script
     $reserved = $ast.FindAll({
         param($node)
@@ -252,6 +278,129 @@ foreach ($script in @('Install-Bridge.ps1','Host-VMBusDaemon.ps1','Guest-RunClau
     }, $true)
     Assert-Fixture ($reserved.Count -eq 0) 'Reserved automatic variable used as a parameter'
 }
+""")
+
+    def test_effort_argv_uses_two_fixed_arguments_and_omits_auto(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Guest-RunClaude.ps1' @('Quote-WinArg'))
+$runner = [IO.File]::ReadAllText((Join-Path $admin 'Guest-RunClaude.ps1'))
+$argvStart = $runner.IndexOf('$argList = New-Object')
+$argvEnd = $runner.IndexOf('# 4. Run', $argvStart)
+$build = [scriptblock]::Create($runner.Substring($argvStart, $argvEnd - $argvStart))
+$Model = 'opus'
+$MaxTurns = 10
+$Mode = 'ask'
+$ResumeSessionId = ''
+$AllowBash = $false
+foreach ($Effort in @('', 'auto', 'low', 'medium', 'high', 'xhigh', 'max')) {
+    . $build
+    $position = $argList.IndexOf('--effort')
+    if ($Effort -and $Effort -ne 'auto') {
+        Assert-Fixture ($position -ge 0 -and $argList[$position + 1] -ceq $Effort) 'Fixed effort argv was incorrect'
+        Assert-Fixture (($argString -split ' ' | Where-Object { $_ -ceq '--effort' }).Count -eq 1) 'Effort flag was duplicated'
+    } else {
+        Assert-Fixture ($position -eq -1) 'Automatic effort passed a flag'
+    }
+}
+""")
+
+    def test_route_proof_is_reused_until_a_new_readiness_or_generation_event(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Test-GatewayStatusFresh','Get-GatewayRouteStatus',
+    'New-VerifiedRoute','Read-RouteEvent','Get-VerifiedRoute'))
+$GatewayEnabled = $true
+$GatewayPaused = ''
+$GatewayProbePorts = @(@{ host = '127.0.0.1'; port = 1080 })
+$VmId = [guid]::NewGuid()
+$ExpectedExitIP = '2001:db8::2'
+$ExpectedCountry = 'GB'
+$TraceUrl = 'https://trace.example.net/route'
+$ports = @{ '127.0.0.1:1080' = $true }
+$script:calls = 0
+$script:answer = $null
+$script:status = $null
+function Get-GatewayStatusObject { $script:status }
+function Invoke-GuestRouteTrace { param($Session) $script:calls++; $script:answer }
+$observation = Read-RouteEvent $ports $true
+Assert-Fixture (-not (Get-VerifiedRoute $observation $null 'session')) 'Failed trace supplied proof'
+$null = Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session'
+Assert-Fixture ($script:calls -eq 1) 'Ready route retried a failed trace'
+$expectedRoute = [pscustomobject]@{ VmId = $VmId.ToString(); ProbePorts = $GatewayProbePorts }
+$script:status = [pscustomobject]@{ Route = $expectedRoute; State = 'Online'; Generation = 'new';
+    Time = [DateTimeOffset]::UtcNow.ToString('o'); ExitIP = '2001:0db8:0:0:0:0:0:2'; Country = 'gb' }
+$verified = Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session'
+Assert-Fixture ($verified.ip -eq $ExpectedExitIP -and $verified.country -ceq 'GB') 'Canonical non-US proof failed'
+Assert-Fixture ($script:calls -eq 1) 'Fresh bound telemetry triggered an external trace'
+$script:status.Country = 'CA'
+Assert-Fixture (-not (Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session')) 'Wrong country supplied proof'
+$ExpectedCountry = ''
+Assert-Fixture ((Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session').country -ceq 'CA') 'Any-country route was rejected'
+$script:status.Time = [DateTimeOffset]::UtcNow.AddMinutes(-20).ToString('o')
+Assert-Fixture (-not (Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session')) 'Stale proof supplied verification'
+Assert-Fixture ($script:calls -eq 1) 'Stale telemetry triggered a retry in the same generation'
+$script:status.Generation = 'replacement'
+$script:answer = @{ IP = $ExpectedExitIP; Country = 'CA' }
+Assert-Fixture ((Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session').ip -ceq $ExpectedExitIP) 'Replacement route did not trace'
+Assert-Fixture ($script:calls -eq 2) 'Replacement route traced more than once'
+""")
+
+    def test_legacy_guest_upgrade_restores_settings_keyboard_and_files(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('New-GuestEnrollment','Invoke-GuestDeployment'))
+$env:USERPROFILE = Join-Path $root 'profile'
+$legacy = Join-Path $root 'legacy'
+$vm = @{ guest_work_root = $legacy; guest_control_root = $legacy; guest_workspace_root = (Join-Path $legacy 'workspace');
+    guest_profile_dir = $env:USERPROFILE; guest_username = $env:USERNAME; guest_computer_name = $env:COMPUTERNAME }
+foreach ($dir in @('bin','state','workspace')) { $null = [IO.Directory]::CreateDirectory((Join-Path $legacy $dir)) }
+$null = [IO.Directory]::CreateDirectory((Join-Path $env:USERPROFILE '.claude'))
+$legacyScript = Join-Path $legacy 'bin\Guest-StatusLine.ps1'
+$legacyCache = Join-Path $legacy 'state\statusline-rate-limits.json'
+$workspace = Join-Path $legacy 'workspace\project.txt'
+$settings = Join-Path $env:USERPROFILE '.claude\settings.json'
+$legacyCommand = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -StatePath "{1}"' -f
+    $legacyScript.Replace('\', '/'), $legacyCache.Replace('\', '/')
+$old = @{ statusLine = @{ type = 'command'; command = $legacyCommand }; unrelated = 'keep' } | ConvertTo-Json
+[IO.File]::WriteAllText($settings, $old)
+[IO.File]::WriteAllText($legacyScript, 'old script')
+[IO.File]::WriteAllText($legacyCache, 'old cache')
+[IO.File]::WriteAllText($workspace, 'keep workspace')
+$files = @{
+    'Guest-StatusLine.ps1' = $utf8NoBom.GetBytes('__BRIDGE_STATUS_CACHE__ __BRIDGE_CACHE_MUTEX__')
+    'Guest-RunClaude.ps1' = $utf8NoBom.GetBytes('new runner')
+}
+$script:keyboard = 0
+function Invoke-DirectCommand {
+    param($Session, $TimeoutMs, $ArgumentList, $ScriptBlock)
+    & $ScriptBlock @ArgumentList
+}
+function Get-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [switch]$Force)
+    if ($LiteralPath -like 'HKLM:*') {
+        $item = [pscustomobject]@{}
+        $item | Add-Member ScriptMethod GetValue { $script:keyboard }
+        $item | Add-Member ScriptMethod GetValueKind { 'DWord' }
+        return $item
+    }
+    Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath -Force:$Force -ErrorAction Stop
+}
+function New-ItemProperty { param($LiteralPath, $Name, $Value, $PropertyType, [switch]$Force); $script:keyboard = $Value }
+function Get-Culture { [pscustomobject]@{ Name = 'en-US' } }
+function Get-WinSystemLocale { [pscustomobject]@{ Name = 'en-US' } }
+function Get-WinUILanguageOverride { 'en-US' }
+function Set-WinUILanguageOverride { param($Language) }
+$enrolled = New-GuestEnrollment
+$names = @($enrolled.PSObject.Properties.Value)
+Assert-Fixture ($names.Count -eq 5 -and @($names | Sort-Object -Unique).Count -eq 5) 'Enrollment names were not distinct'
+$before = Invoke-GuestDeployment -Mode Capture -GuestConfig $vm -Installation $enrolled -LegacyRoot $legacy | ConvertFrom-Json
+Invoke-GuestDeployment -Mode Apply -GuestConfig $vm -Installation $enrolled -LegacyRoot $legacy -Previous $before
+$after = [IO.File]::ReadAllText($settings) | ConvertFrom-Json
+Assert-Fixture ($after.unrelated -ceq 'keep' -and $after.statusLine.command.Contains($enrolled.statusline_script)) 'Settings adoption failed'
+Assert-Fixture ($script:keyboard -eq 1 -and -not [IO.File]::Exists($legacyScript)) 'Legacy cleanup or keyboard setup failed'
+Invoke-GuestDeployment -Mode Restore -GuestConfig $vm -Installation $enrolled -LegacyRoot $legacy -Previous $before
+Assert-Fixture ([IO.File]::ReadAllText($settings) -ceq $old) 'Original settings were not restored byte-for-byte'
+Assert-Fixture ([IO.File]::ReadAllText($legacyCache) -ceq 'old cache') 'Legacy cache was not restored'
+Assert-Fixture ($script:keyboard -eq 0 -and [IO.File]::ReadAllText($workspace) -ceq 'keep workspace') 'Rollback changed keyboard or workspace'
 """)
 
     def test_atomic_json_retries_real_sharing_and_rechecks_replace_or_move(self):

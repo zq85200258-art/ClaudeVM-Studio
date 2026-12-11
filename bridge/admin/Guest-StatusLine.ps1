@@ -1,24 +1,9 @@
 #Requires -Version 5.1
-[CmdletBinding()]
-param(
-    [string]$StatePath = '',
-    [string]$ExpectedExitIP = '',
-    [string]$GuestProfileDir = $env:USERPROFILE,
-    [string]$GuestWorkRoot = 'C:\CCWork'
-)
-
 $ErrorActionPreference = 'Stop'
-if (-not $StatePath) {
-    $StatePath = Join-Path $GuestWorkRoot 'state\statusline-rate-limits.json'
-} elseif (-not [System.IO.Path]::IsPathRooted($StatePath)) {
-    $StatePath = Join-Path $GuestProfileDir $StatePath
-}
-
-# A headless caller can require the runner's verified egress without polling the network.
-if ($ExpectedExitIP -and $env:CLAUDE_VM_VERIFIED_EXIT_IP -ne $ExpectedExitIP) {
-    [Console]::WriteLine('Claude | egress verification failed')
-    exit 1
-}
+$CacheName = '__BRIDGE_STATUS_CACHE__'
+$CacheMutex = '__BRIDGE_CACHE_MUTEX__'
+if ($CacheName -cnotmatch '\A[0-9a-f]{32}\.json\z' -or $CacheMutex -cnotmatch '\A[0-9a-f]{32}\z') { exit 1 }
+$StatePath = Join-Path (Split-Path -Parent $PSScriptRoot) ('state\' + $CacheName)
 
 function Get-QuotaField {
     param($Object, [string]$Name)
@@ -84,7 +69,7 @@ function Test-SameQuotaWindow {
 function Write-QuotaCache {
     param([string]$Path, [hashtable]$Windows, [DateTimeOffset]$Now)
 
-    $gate = New-Object System.Threading.Mutex($false, 'Local\ClaudeVMBridgeStatusLineQuota')
+    $gate = [Threading.Mutex]::new($false, ('Global\' + $CacheMutex))
     $held = $false
     $tmp = $null
     try {
@@ -93,6 +78,12 @@ function Write-QuotaCache {
         if (-not $held) { return }
 
         $path = [System.IO.Path]::GetFullPath($Path)
+        for ($current = $path; $current; $current = [IO.Path]::GetDirectoryName($current)) {
+            try {
+                $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+            } catch [System.Management.Automation.ItemNotFoundException] {}
+        }
         $previous = $null
         if ([System.IO.File]::Exists($path)) {
             try { $previous = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop } catch {}

@@ -66,7 +66,7 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(set(snapshot["bridge"]), {
             "enabled", "daemon_healthy", "daemon_stale", "heartbeat_age_sec", "heartbeat_at", "guest_claude_installed",
             "guest_claude_logged_in", "default_model", "guest_exit_ip", "last_error", "queues",
-            "quota", "circuit_breaker", "sessions",
+            "quota", "circuit_breaker", "sessions", "default_effort", "effort_source", "effort_revision",
         })
         self.assertEqual(set(snapshot["config_summary"]), {
             "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
@@ -216,6 +216,16 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(set(quota["local_guard"]), {
             "cooldown_min_sec", "cooldown_max_sec", "cooldown_remaining_sec", "cooldown_until",
         })
+
+    def test_effort_only_settings_preserve_quota_plan(self):
+        initial = self.success(self.api.get_snapshot())["bridge"]
+        for effort in ("auto", "low", "medium", "high", "xhigh", "max"):
+            updated = self.success(self.api.bridge_update_plan_settings({"default_effort": effort}))
+            self.assertEqual(updated["default_effort"], effort)
+            self.assertEqual(updated["effort_source"], "studio")
+            self.assertEqual(updated["quota"]["plan_label"], initial["quota"]["plan_label"])
+        result = self.api.bridge_update_plan_settings({"default_effort": ""})
+        self.assertEqual(result["error"]["code"], "INVALID_PAYLOAD")
 
     def test_bridge_refresh_quota_returns_independent_mock_bridge_block(self):
         self.assertIn("bridge_refresh_quota", ACTIONS)

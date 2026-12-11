@@ -412,6 +412,41 @@ class LiveBackendTests(unittest.TestCase):
         self.assertFalse(results[0]["exit_verified"])
         self.assertEqual(backend.snapshot()["network"]["gateway_state"], "offline")
 
+    def test_route_bound_telemetry_takes_precedence_over_configured_trace(self):
+        backend = self.backend_with_manual_sampling(trace=True)
+        adapter = EgressAdapter(backend._config["network"], self.base)
+        endpoints = [
+            {"host": port["host"], "port": port["port"]}
+            for port in adapter.config["probe_ports"] if port["id"] in ("socks", "vm_relay")
+        ]
+        proof = {
+            "State": "Online", "ExitIP": "203.0.113.42", "Country": "gb", "Time": iso_utc(),
+            "Generation": 1, "Route": {"ProbePorts": endpoints},
+        }
+        unrelated = {**proof, "ExitIP": "198.51.100.9", "Route": {"ProbePorts": [{"host": "127.0.0.1", "port": 9999}]}}
+        path = self.base / "gateway.json"
+        atomic_json(path, {"Routes": [unrelated, proof]})
+        with patch("backend.adapters.egress.tcp_open", return_value=True), patch(
+            "backend.adapters.egress.fetch_trace"
+        ) as fetch:
+            snapshot = backend._run_trace(automatic=True)
+            self.assertTrue(snapshot["exit_verified"])
+            self.assertEqual(snapshot["actual_country"], "GB")
+            self.assertEqual(snapshot["actual_exit_ip"], proof["ExitIP"])
+            self.sample_network(backend, adapter)
+            proof.update(Country="CA", Generation=2)
+            atomic_json(path, {"Routes": [unrelated, proof]})
+            self.sample_network(backend, adapter)
+            self.assertFalse(backend.snapshot()["network"]["exit_verified"])
+            self.assertFalse(backend._run_trace(automatic=True)["exit_verified"])
+            fetch.assert_not_called()
+            adapter.config["trace_url"] = ""
+            atomic_json(path, unrelated)
+            self.sample_network(backend, adapter)
+            sample = backend.snapshot()["network"]
+            self.assertFalse(sample["exit_verified"])
+            self.assertEqual(sample["actual_exit_ip"], "")
+
     def test_telemetry_cannot_revive_failed_or_expired_trace_proof(self):
         backend = self.backend_with_manual_sampling(trace=True)
         adapter = EgressAdapter(backend._config["network"], self.base)
@@ -464,6 +499,25 @@ class LiveBackendTests(unittest.TestCase):
                 concurrent.join(2)
         self.assertEqual(backend.snapshot()["bridge"], results[0])
         self.assertEqual(results[0]["quota"]["five_hour"]["used_percent"], 27)
+
+    def test_bound_effort_action_updates_bridge_without_saving_studio_config(self):
+        path = self.base / "bridge.config.local.json"
+        atomic_json(path, {"policy": {"default_effort": "medium", "budget_1h_max": 7}})
+        self.store.save({"bridge": {"enabled": True, "config_path": path.name, "default_effort": "low"}})
+        _, studio_path, _ = self.store.current()
+        before = studio_path.read_bytes()
+        backend = self.backend_with_manual_sampling()
+        cursor = backend._refresh_bridge(backend._config, self.base)
+        self.assertEqual(cursor["default_effort"], "medium")
+        api = BackendAPI(backend)
+        request = {"default_effort": "high", "effort_revision": cursor["effort_revision"]}
+        response = api.bridge_update_plan_settings(request)
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["data"]["default_effort"], "high")
+        self.assertEqual(studio_path.read_bytes(), before)
+        self.assertEqual(backend.snapshot()["bridge"]["default_effort"], "high")
+        response = api.bridge_update_plan_settings({**request, "default_effort": "max"})
+        self.assertEqual(response["error"]["code"], "CONFIG_CONFLICT")
 
     def test_plan_update_retains_previous_bridge_snapshot_until_recomputed(self):
         backend = LiveBackend(self.store, dock=Mock())

@@ -4,7 +4,7 @@ Run Claude Code in a Windows Hyper-V guest from a host MCP client. The client us
 
 ## 1. Prepare the Hyper-V guest
 
-1. Enable Hyper-V on the Windows 11 Pro host and install Python 3.12 or later for all users. Create a Windows 11 Pro guest with the en-US language and region, your target time zone, and a dedicated Windows account such as `WORKSTATION-01\ClaudeUser`. Sign in once to initialize its profile. Give that account write access to `C:\CCWork` or the work directory you configure. [PowerShell Direct requirements](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct)
+1. Enable Hyper-V on the Windows 11 Pro host and install Python 3.12 or later for all users. Create a Windows 11 Pro guest with the en-US language and region, your target time zone, and a dedicated Windows account. Sign in once to initialize its profile and run guest setup with a credential eligible for PowerShell Direct. [PowerShell Direct requirements](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct)
 2. In the guest, install Claude Code for that account using the native Windows installer. Open a fresh PowerShell window, run `claude`, and sign in once. The bridge expects the native binary at `%USERPROFILE%\.local\bin\claude.exe`. Install Git for Windows in the guest if you want to allow Bash on coding jobs. [Claude Code setup](https://code.claude.com/docs/en/setup)
 3. For Studio RDP, enable Remote Desktop in the guest and use a guest endpoint reachable from the host. Set these guest Group Policy values under `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services`. Apply the policy and reconnect any open RDP session. [Remote Desktop Services policies](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-terminalserver)
 
@@ -34,16 +34,22 @@ From the repository root in the elevated host window, create your local configur
 Copy-Item .\bridge\bridge.config.example.json .\bridge\bridge.config.local.json
 ```
 
-- Set `vm.name` to the Hyper-V VM name. A valid non-empty `vm.id` takes precedence. Fill in the guest computer name, username, profile directory, and work root to match the VM.
+- Set `vm.name` to the Hyper-V VM name. A valid non-empty `vm.id` takes precedence. Fill in the actual guest computer name, username and profile directory. A fresh enrollment defaults the workspace to `Projects` in that profile and the control root to `AppData\Local\ClaudeVMBridge`. Set `vm.guest_workspace_root` and `vm.guest_control_root` for custom local paths. An upgrade maps the old `guest_work_root\workspace` to the workspace root so existing projects and sessions keep their original paths.
 - Leave `host.bridge_root` blank to keep the queue, state, and logs under `bridge/`. For a separate runtime directory, give the host MCP user write access to it. Keep the runtime directory writable only by trusted bridge operators. Set `host.python_exe` if needed to select a trusted host Python executable for the SYSTEM task.
-- Keep `gateway.enabled` at `false` to use the guest's existing internet connection. To use a managed gateway, set it to `true` and configure its task, probe endpoints, pause marker, and status file. The status JSON supplies `State` (`Online`), `Time` (a timestamp within 180 seconds), and `ExitIP` when a fixed IP is configured. A non-empty `expected_exit_ip` requires the guest runner to verify that IP and US egress.
-- Add environment-specific names and IPs to `airlock.extra_forbidden_terms` and `airlock.extra_forbidden_ips`. For checks under both the host user and SYSTEM, list any host user identifiers you want protected in both contexts. Set your model, cooldown, and call budgets under `policy`.
+- Set `gateway.enabled` to `true` for a managed gateway and configure its task, probe endpoints, optional pause marker, and protected status file. Configure `expected_exit_ip` to pin an IPv4 or IPv6 address. `expected_country` defaults to `US`. Use `""` to accept any country.
+- Gateway telemetry uses `State`, `Time` (UTC), `ExitIP`, `Country`, `Generation`, and `Route.ProbePorts` (the route's exact host/port pairs). A shared file can contain a `Routes` array of these records. `Route.VmId` can also pin the daemon's VM. The gateway writer advances `Generation` on route replacement or restart. Bridge accepts Online proof up to 180 seconds old from a matching route in a file writable by Administrators/SYSTEM.
+- Leave `gateway.trace_url` empty when the gateway supplies proof. When an isolated guest needs a fallback, configure an operator HTTPS endpoint returning `ip=<address>` and `loc=<country>` on separate lines. At a readiness or route-generation event the daemon can request one bounded trace from the guest. Jobs that require proof wait for a fresh matching decision; routine health, usage sampling and job launches reuse that route decision.
+- Add environment-specific names and IPs to `airlock.extra_forbidden_terms` and `airlock.extra_forbidden_ips`. For checks under both the host user and SYSTEM, list any host user identifiers you want protected in both contexts. Set your model, thinking effort, cooldown and call budgets under `policy`. Cooldown is sampled per call between the configured bounds (0–35 seconds by default). Set `disable_nonessential_traffic` to opt in to Claude Code’s optional traffic setting.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\bridge\admin\Install-Bridge.ps1
 ```
 
-The installer locks the host binaries and DPAPI files to Administrators and SYSTEM, configures the guest status line, starts the startup task, and verifies that the daemon acknowledges a quota refresh request. It then prints the MCP configuration. Rerun this command after changing the config or updating the bridge. Use `-SkipGuestSetup` for a host-only update. Guest setup saves an existing Claude settings file once as `settings.before-bridge.json` before updating its status line.
+Run the installer from an administrator-verified release on a protected source path. The installer locks the staged binaries, config, DPAPI files and recovery snapshot to Administrators and SYSTEM. Guest setup enrolls per-instance wrapper, cache and mutex names, sets native en-US culture and `IgnoreRemoteKeyboardLayout=1`, and keeps the other Claude settings. Apply a pending Windows system locale change with a guest restart. Use `-AdoptStatusLine` to replace a third-party status line and `-SkipGuestSetup` for a host-only update.
+
+The dedicated guest user and the managed workspace need to be free of unapproved MCP registrations. The runner checks discovery inputs, including workspace ancestry and user settings, before starting Claude. The airlock blocks staged `.mcp.json` files.
+
+For a second independent bridge, pass `-ConfigPath <path to bridge.config.local.json>` and `-McpServerName <unique-client-key>`. Choose separate data roots, protected directories, scheduled task registrations and credential export paths. The installer prints the root and the named MCP entry after the new task acknowledges the quota refresh. Merge that entry into your client configuration. Rerun the installer for changes to the pinned daemon config or guest setup.
 
 ## 4. Connect an MCP client
 
@@ -65,19 +71,27 @@ In the repository's `config.local.json`, merge these settings into the existing 
 {
   "vm": {
     "vm_name": "Claude-Sandbox-VM",
-    "computer_name": "WORKSTATION-01",
+    "computer_name": "",
     "credential_ref": "C:\\ProgramData\\ClaudeVM-Bridge\\guest-cred.xml"
   },
   "bridge": {
     "enabled": true,
     "root_dir": "bridge",
     "daemon_task_name": "ClaudeVM-Bridge",
-    "default_model": "opus"
+    "default_model": "opus",
+    "default_effort": "auto",
+    "config_path": "bridge/bridge.config.local.json"
   }
 }
 ```
 
-Match `bridge.root_dir` to your bridge runtime directory if you changed it. Studio reads `state/status.json` and requests quota updates through `state/quota_refresh_request.json`. Quota sync uses local Claude Code and Claude Desktop telemetry. A window appears after Claude emits a usable sample.
+Leave `vm.computer_name` empty for the local Hyper-V host. Match `bridge.root_dir`, `bridge.daemon_task_name` and `bridge.config_path` to the installer output. Bind only the user-mode Bridge config. A bound config supplies the MCP default and Studio editor, and a read-only binding displays that default. With no binding, Studio displays and saves its own fallback. Studio’s `vm.rdp.dynamic_resize` defaults to native 1:1 sizing. Set it to `false` and choose `vm.rdp.fixed_resolution` of `1920x1080` or `1600x900` for a scaled fixed desktop. Both modes preserve the guest drive, timezone and microphone policies.
+
+Studio reads `state/status.json` and requests quota updates through `state/quota_refresh_request.json`. Quota sync uses local Claude Code and Claude Desktop telemetry. A window appears after Claude emits a usable sample.
+
+### Thinking effort
+
+Both `claude_ask` and `claude_code` accept `effort` as `auto`, `low`, `medium`, `high`, `xhigh` or `max`. An omitted value uses `policy.default_effort` in the user-mode Bridge configuration. An explicit `auto` leaves the choice to the guest CLI. Use a fixed value supported by the guest CLI and model.
 
 ### Bridge retention
 

@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { ConfirmPopover, GlassPopover } from '../components/GlassPopover';
-import type { CockpitSnapshot, PlanSettingsPayload } from '../types/api';
+import { THINKING_EFFORTS, type CockpitSnapshot, type PlanSettingsPayload, type ThinkingEffort } from '../types/api';
 import { formatQuotaSourceKind, formatResetCountdown, formatSampleAge, isSampleStale } from '../utils/configAi';
 import { SPRING_SURFACE } from '../utils/springs';
 
@@ -90,7 +90,9 @@ export function BridgeView({
   const sampleAgeText = quota.source === 'official_sync' ? formatSampleAge(quota.sampled_at) : '';
   const sampleStale = quota.source === 'official_sync' && isSampleStale(quota.sampled_at, 15);
 
-  const applyPlanPatch = (patch: Partial<PlanSettingsPayload>) => {
+  const effortLabel = bridge.effort_source === 'studio' ? '默认思考强度（仅 Studio）' : '默认思考强度';
+  const canEditEffort = bridge.effort_source === 'studio' || Boolean(bridge.effort_revision);
+  const applyPlanPatch = (patch: Partial<Extract<PlanSettingsPayload, { plan_label: string }>>) => {
     onUpdatePlanSettings({
       plan_label: patch.plan_label ?? quota.plan_label,
       has_five_hour_limit: patch.has_five_hour_limit ?? quota.five_hour.enabled,
@@ -199,6 +201,20 @@ export function BridgeView({
           <div className="divider-line" />
 
           <div className="kv-list">
+            <label className="kv-row">
+              <span className="kv-key">{effortLabel}{canEditEffort ? '' : '（只读）'}</span>
+              <select
+                className="btn btn-sm"
+                value={bridge.default_effort}
+                disabled={!canEditEffort || pendingAction === 'bridge_update_plan_settings'}
+                onChange={(event) => onUpdatePlanSettings({
+                  default_effort: event.target.value as ThinkingEffort,
+                  ...(bridge.effort_revision ? { effort_revision: bridge.effort_revision } : {}),
+                })}
+              >
+                {THINKING_EFFORTS.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+              </select>
+            </label>
             <div className="kv-row">
               <div>
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>启用 5 小时滚动限制显示</div>
@@ -399,7 +415,7 @@ export function BridgeView({
               <span className="kv-key">默认路由模型</span>
               <span className="badge accent">
                 <Sparkles size={12} />
-                {bridge.default_model.toUpperCase()}（仅用强模型）
+                {bridge.default_model.toUpperCase()} · {bridge.default_effort}
               </span>
             </div>
             <div className="kv-row">
