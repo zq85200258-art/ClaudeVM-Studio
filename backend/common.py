@@ -138,10 +138,10 @@ def _open_json_fd(path: Path) -> int:
 
     # The CRT maps sharing violations from os.open() to errno 13 and discards the WinError.
     share_read_write_delete = 0x7
-    open_reparse_point = 0x00200000
+    open_reparse_point_anonymous = 0x00300000
     handle = _winapi.CreateFile(
         str(path), _winapi.GENERIC_READ, share_read_write_delete, 0,
-        _winapi.OPEN_EXISTING, open_reparse_point, 0,
+        _winapi.OPEN_EXISTING, open_reparse_point_anonymous, 0,
     )
     try:
         return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)

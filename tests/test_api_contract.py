@@ -309,3 +309,48 @@ class MockApiTests(unittest.TestCase):
         for epoch in (True, False, 0, -1, 1.0, "1", None, 1 << 53):
             with self.subTest(epoch=epoch):
                 self.error(self.api.update_rdp_layout({"seq": 1, "epoch": epoch}), "INVALID_PAYLOAD")
+
+    def test_dock_calls_release_backend_lock_for_concurrent_sta_snapshots(self):
+        from threading import Thread
+
+        backend = self.api._backend
+        observed = []
+
+        def assert_sta_snapshot_unblocked(hook_name):
+            results = []
+            sta = Thread(target=lambda: results.append(self.api.get_snapshot()), daemon=True)
+            sta.start()
+            sta.join(1.0)
+            self.assertFalse(sta.is_alive(), f"STA snapshot deadlocked on MockBackend._lock during {hook_name}")
+            self.assertTrue(results[0]["ok"])
+            observed.append(hook_name)
+
+        original_update = backend.dock.update_layout
+        original_fullscreen = backend.dock.set_fullscreen
+        original_quiesce = backend.dock.quiesce
+
+        with (
+            patch.object(backend.dock, "update_layout", side_effect=lambda layout: (
+                assert_sta_snapshot_unblocked("update_layout"), original_update(layout),
+            )[1]),
+            patch.object(backend.dock, "set_fullscreen", side_effect=lambda *args, **kwargs: (
+                assert_sta_snapshot_unblocked("set_fullscreen"), original_fullscreen(*args, **kwargs),
+            )[1]),
+            patch.object(backend.dock, "quiesce", side_effect=lambda: (
+                assert_sta_snapshot_unblocked("quiesce"), original_quiesce(),
+            )[1]),
+        ):
+            hidden = self.success(self.api.update_rdp_layout({
+                "hidden": True, "visible": False, "require_hidden_ack": True,
+            }))
+            self.assertTrue(hidden["hidden_ack"])
+            self.assertEqual(self.success(self.api.window_fullscreen({"fullscreen": True})), {"fullscreen": True})
+            self.assertEqual(
+                self.success(self.api.profile_create({"migrate": True, "catalog_revision": 0}))["catalog_revision"], 1,
+            )
+            epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+            saved = self.success(self.api.save_config({
+                "vm": {"rdp": {"port": 13395}}, "expected_snapshot_epoch": epoch,
+            }))
+            self.assertEqual(saved["vm"]["rdp"]["port"], 13395)
+        self.assertEqual(observed, ["update_layout", "set_fullscreen", "quiesce", "quiesce"])

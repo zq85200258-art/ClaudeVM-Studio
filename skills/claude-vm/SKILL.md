@@ -58,7 +58,7 @@ Before calling `claude_ask` or `claude_code` on a **policy-compliant** task, rew
    - Pass `resume_session_id="new"` (or `"none"`, `"fresh"`, `"reset"`) to start a fresh session. Explicit IDs must be valid UUIDs; failed/errored jobs never overwrite saved sessions.
 3. **Avoid high-volume automated agentic loops**:
    - Single-flight lock (`state/client.lock` + active `queued`/`running` VM queue guard): never parallelize calls.
-   - MCP server enforces **20–35s randomized spacing** between jobs and rolling Pro call budgets (`state/call_history.json`: max **12 calls / 60 min** and **30 calls / 5 h**).
+   - MCP server enforces **configurable randomized spacing (0–35 seconds by default)** between jobs and rolling Pro call budgets (`state/call_history.json`: max **12 calls / 60 min** and **30 calls / 5 h**).
    - Keep `max_turns` reasonable (do not run unattended recursive edit/test loops on a consumer Pro account). Minimum `timeout_sec` is `30` (`+45s` grace).
    - **Consumer ToS boundary note**: For heavy automated CI/batch pipelines, Anthropic expects metered Console API keys rather than consumer Pro subscriptions.
 4. **Hard circuit breakers — NEVER auto-retry**:

@@ -34,7 +34,6 @@ const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
 ];
 
 const NEW_PROFILE = {
-  profile_name: '',
   account_label: '',
   vm: { vm_name: '', vm_id: '', credential_ref: '', rdp: { host: '192.168.0.20', port: 3389 } },
   identity: { vm_id: '', static_mac: '', guest_computer_name: '', guest_username: '', expected_timezone_id: '' },
@@ -46,9 +45,12 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
   SettingsViewProps, 'catalog' | 'pendingAction' | 'onCatalogAction'
 >) {
   const [draft, setDraft] = useState<{
-    id: string; text: string; revision: number; original?: ProfileDefinition;
+    id: string; text: string; original?: ProfileDefinition;
   } | null>(null);
   const [error, setError] = useState('');
+  const [confirmation, setConfirmation] = useState<{
+    anchor: HTMLElement; title: string; description?: string; apply: () => void;
+  } | null>(null);
   const readId = useRef(0);
   if (!catalog) return null;
   const legacy = catalog.schema_version === '1.1';
@@ -60,14 +62,14 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
     try {
       const detail = await bridgeClient.getProfileCatalog(id);
       if (request !== readId.current || !detail.profile) return;
-      setDraft({ id, revision: detail.catalog_revision, original: detail.profile,
+      setDraft({ id, original: detail.profile,
         text: JSON.stringify(detail.profile, null, 2) });
     } catch (err) {
       if (request === readId.current) setError(err instanceof Error ? err.message : '读取绑定失败');
     }
   };
 
-  const save = async () => {
+  const save = (anchor: HTMLElement) => {
     if (!draft) return;
     setError('');
     let profile: Partial<ProfileDefinition>;
@@ -89,10 +91,16 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
       || (profile.vm && (['provider', 'vm_id', 'vm_name', 'computer_name'] as const).some((key) =>
         profile.vm?.[key] !== undefined && profile.vm[key] !== original.vm[key]))
     ));
-    if (confirmBinding && !window.confirm('确认修改此工作区的虚拟机或身份绑定？')) return;
-    const saved = await onCatalogAction(original ? 'profile_update' : 'profile_create',
-      { profile_id: draft.id, profile, confirm_binding: confirmBinding }, draft.revision);
-    if (saved) setDraft(null);
+    const apply = () => {
+      void onCatalogAction(original ? 'profile_update' : 'profile_create',
+        { profile_id: draft.id, profile, confirm_binding: confirmBinding }, catalog.catalog_revision)
+        .then((saved) => { if (saved) setDraft(null); });
+    };
+    if (confirmBinding) {
+      setConfirmation({ anchor, title: '确认修改虚拟机或身份绑定？', apply });
+    } else {
+      apply();
+    }
   };
 
   return (
@@ -108,7 +116,7 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
           <button type="button" className="btn btn-sm" disabled={busy} onClick={() => {
             ++readId.current;
             setError('');
-            setDraft({ id: '', revision: catalog.catalog_revision, text: JSON.stringify(NEW_PROFILE, null, 2) });
+            setDraft({ id: '', text: JSON.stringify(NEW_PROFILE, null, 2) });
           }}>新建</button>
         )}
       </div>
@@ -122,10 +130,13 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
             </div>
             <button type="button" className="btn btn-sm" disabled={busy}
               onClick={() => void openEditor(profile.id)}>编辑</button>
-            <button type="button" className="btn btn-sm" disabled={busy || active} onClick={() => {
-              if (window.confirm('从目录移除工作区“' + profile.profile_name + '”？虚拟机和文件会保留。')) {
-                void onCatalogAction('profile_remove', { profile_id: profile.id }, catalog.catalog_revision);
-              }
+            <button type="button" className="btn btn-sm" disabled={busy || active} onClick={(event) => {
+              setConfirmation({
+                anchor: event.currentTarget,
+                title: '从目录移除“' + profile.profile_name + '”？',
+                description: '虚拟机和文件会保留。',
+                apply: () => { void onCatalogAction('profile_remove', { profile_id: profile.id }, catalog.catalog_revision); },
+              });
             }}>移除</button>
           </div>
         );
@@ -144,10 +155,19 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
           </label>
           <div className="profile-editor-actions">
             <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setDraft(null)}>取消</button>
-            <button type="button" className="btn btn-sm" disabled={busy || !draft.id} onClick={() => void save()}>保存</button>
+            <button type="button" className="btn btn-sm" disabled={busy || !draft.id} onClick={(event) => save(event.currentTarget)}>保存</button>
           </div>
         </div>
       )}
+      <ConfirmPopover
+        open={confirmation !== null}
+        anchorEl={confirmation?.anchor ?? null}
+        onClose={() => setConfirmation(null)}
+        onConfirm={() => confirmation?.apply()}
+        title={confirmation?.title ?? ''}
+        description={confirmation?.description}
+        disabled={busy}
+      />
       {error && <p role="alert" className="profile-hint">{error}</p>}
     </section>
   );
@@ -184,7 +204,7 @@ function AuditSettings({
       </div>
       <div className="profile-entry">
         <label>工作区{' '}
-          <select value={selected} disabled={auditPending} onChange={(event) => setSelection(event.target.value)}>
+          <select className="profile-selector" value={selected} disabled={auditPending} onChange={(event) => setSelection(event.target.value)}>
             {catalog.profiles.map(({ id, profile_name }) => <option key={id} value={id}>{profile_name}</option>)}
           </select>
         </label>
@@ -201,10 +221,13 @@ function AuditSettings({
         {auditResult && audited && <p className="profile-hint">{audited.profile_name} · 审计结果</p>}
       </div>
       {auditResult && audited && (
-        <ul aria-label="审计结果">
+        <ul className="audit-results" aria-label="审计结果">
           {auditResult.checks.map(({ check, status, summary }) => (
             <li className="profile-entry" key={check}>
-              <div><strong>{CHECK_LABELS[check]} · {AUDIT_STATUS[status]}</strong><small>{summary}</small></div>
+              <div><strong>{CHECK_LABELS[check]}</strong><small>{summary}</small></div>
+              <span className={'badge ' + ({ pass: 'ok', warn: 'warn', fail: 'danger', skip: 'idle' }[status])}>
+                {AUDIT_STATUS[status]}
+              </span>
             </li>
           ))}
         </ul>

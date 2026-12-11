@@ -137,6 +137,7 @@ class DesktopStaticServerTests(unittest.TestCase):
                 status, headers, body = self.request(app, path)
                 self.assertEqual((status, body), ("200 OK", expected))
                 self.assert_no_cache(headers)
+                self.assertNotIn("Access-Control-Allow-Origin", headers)
                 status, headers, body = self.request(app, path, HTTP_IF_NONE_MATCH=headers["Etag"])
                 self.assertEqual((status, body), ("304 Not Modified", b""))
                 self.assert_no_cache(headers)
@@ -145,7 +146,7 @@ class DesktopStaticServerTests(unittest.TestCase):
         status, headers, body = self.request(app, urlsplit(server.js_api_endpoint).path,
                                              payload={"uid": "window", "value": 42})
         self.assertEqual((status, json.loads(body)), ("200 OK", {"result": 42}))
-        self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
     def assert_no_cache(self, headers):
         self.assertEqual(headers["Cache-Control"], "no-cache, no-store, must-revalidate")

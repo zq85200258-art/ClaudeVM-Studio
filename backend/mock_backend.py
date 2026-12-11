@@ -1,11 +1,13 @@
 """Stateful in-memory backend with no external probes."""
 
+from copy import deepcopy
 from threading import RLock
 from time import time
 
 from .adapters.bridge import bridge_snapshot
 from .adapters.services import service_snapshot
 from .common import BackendError, iso_utc
+from .config_store import VM_IDENTITY
 from .isolation_audit import AuditBinding, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, with_rdp
@@ -15,6 +17,10 @@ class MockBackend:
     def __init__(self, store):
         self.store = store
         self._lock = RLock()
+        self._writes = RLock()
+        self._config, self._path, _ = store.current()
+        self._catalog_bound = store.is_catalog
+        self._switching = False
         self._rdp = disconnected_layout()
         self._rdp["resolution"] = "1440x900"
         self._started = time() - 120
@@ -42,8 +48,8 @@ class MockBackend:
             return self._state.read(cursor, now=now)
 
     def _values(self, now):
-        config, path, _ = self.store.current()
-        result = snapshot_for(config, path.name, "mock")
+        config = self._config
+        result = snapshot_for(config, self._path.name, "mock")
         vm = result["vm"]
         presets = config["vm"]["memory_presets_mb"]
         memory = self._memory or next((p for p in presets if p["id"] == "balanced"), None)
@@ -94,36 +100,51 @@ class MockBackend:
 
     def get_config(self):
         with self._lock:
-            return self.store.current(include_sampling=False)[0]
+            return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
 
     def _require_epoch(self, expected):
-        if self.store.is_catalog:
+        if self._switching:
+            raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
+        if self._catalog_bound:
             self.snapshot()
             self._state.require_epoch(expected)
 
     def catalog_action(self, operation, revision, **options):
-        with self._lock:
+        with self._writes:
             def before_commit(candidate, previous):
-                if (operation == "update" and self._rdp["connection_state"] in (1, 2)
-                        and (candidate["identity"] != previous["identity"]
-                             or any(candidate["vm"][field] != previous["vm"][field]
-                                    for field in ("provider", "vm_id", "vm_name", "computer_name")))):
-                    raise BackendError("CONFIG_INVALID", "Disconnect the desktop before changing its VM identity.")
-                self._reset_binding()
+                with self._lock:
+                    if (operation == "update" and self._rdp["connection_state"] in (1, 2)
+                            and (candidate["identity"] != previous["identity"]
+                                 or any(candidate["vm"][field] != previous["vm"][field] for field in VM_IDENTITY))):
+                        raise BackendError("CONFIG_INVALID", "Disconnect the desktop before changing its VM identity.")
+                self._quiesce_binding()
 
-            self.store.catalog_edit(operation, revision, before_commit=before_commit, **options)
+            try:
+                edited = self.store.catalog_edit(operation, revision, before_commit=before_commit, **options)
+                if edited:
+                    with self._lock:
+                        self._config, self._path, _ = self.store.current()
+                        self._catalog_bound = self.store.is_catalog
+                        if self._switching:
+                            self._reset_binding()
+            finally:
+                with self._lock:
+                    self._switching = False
             return self.snapshot() if operation == "switch" else self.store.profile_list()
 
     def studio_run_audit(self, profile_id, catalog_revision):
-        with self._lock:
-            AuditBinding.from_store(self.store).select(profile_id, catalog_revision)
-            return report()
+        AuditBinding.from_store(self.store).select(profile_id, catalog_revision)
+        return report()
 
     def studio_cancel_audit(self):
         return {"cancelled": False}
 
-    def _reset_binding(self):
+    def _quiesce_binding(self):
+        with self._lock:
+            self._switching = True
         self.dock.quiesce()
+
+    def _reset_binding(self):
         self._rdp = disconnected_layout()
         self._layout_epoch = None
         self._layout_seq = 0
@@ -136,24 +157,30 @@ class MockBackend:
         self._state = None
 
     def save_config(self, patch):
-        with self._lock:
+        with self._writes:
             patch = dict(patch)
-            self._require_epoch(patch.pop("expected_snapshot_epoch", None))
+            with self._lock:
+                self._require_epoch(patch.pop("expected_snapshot_epoch", None))
             return self._save_config(patch)
 
     def _save_config(self, patch):
-        with self._lock:
-            previous, _, _ = self.store.current()
-            config = self.store.save(patch, include_sampling=False,
-                                     before_commit=lambda *_: self._reset_binding())
-            previous_services = {s["id"]: s for s in previous["companion_services"]}
-            self._service_states = {
-                s["id"]: self._service_states[s["id"]]
-                for s in config["companion_services"]
-                if s["id"] in self._service_states and s == previous_services.get(s["id"])
-            }
-            self.snapshot()
+        try:
+            config = self.store.save(patch, include_sampling=False, before_commit=lambda *_: self._quiesce_binding())
+            with self._lock:
+                previous_services = {s["id"]: s for s in self._config["companion_services"]}
+                self._config, self._path, _ = self.store.current()
+                self._service_states = {
+                    s["id"]: self._service_states[s["id"]]
+                    for s in config["companion_services"]
+                    if s["id"] in self._service_states and s == previous_services.get(s["id"])
+                }
+                if self._switching:
+                    self._reset_binding()
+                self.snapshot()
             return config
+        finally:
+            with self._lock:
+                self._switching = False
 
     def vm_connect(self):
         with self._lock:
@@ -184,7 +211,7 @@ class MockBackend:
 
     def vm_apply_memory_preset(self, preset_id, allow_restart):
         with self._lock:
-            config, _, _ = self.store.current()
+            config = self._config
             preset = next((p for p in config["vm"]["memory_presets_mb"] if p["id"] == preset_id), None)
             if preset is None:
                 raise BackendError("NOT_FOUND", "The memory preset was not found.")
@@ -197,7 +224,7 @@ class MockBackend:
             return self.snapshot()["vm"]
 
     def vm_toggle_clipboard(self, enabled):
-        with self._lock:
+        with self._writes:
             self._save_config({"vm": {"rdp": {"redirect_clipboard": enabled}}})
             return self.snapshot()["vm"]["policies"]
 
@@ -221,12 +248,18 @@ class MockBackend:
                 self._rdp["resolution"] = f'{round(layout["width"])}x{round(layout["height"])}'
             self.snapshot()
             status = self._rdp.copy()
-            native = self.dock.update_layout(layout)
-            if layout.get("require_hidden_ack"):
-                if not native.get("hidden_ack"):
-                    raise BackendError("NATIVE_RDP_FAILED", "The native desktop did not acknowledge the hide.")
-                status["hidden_ack"] = True
-            return status
+            state = self._state
+            if isinstance(self.dock, RdpDock):
+                layout = {**layout, "_generation": self.dock.layout_generation}
+        native = self.dock.update_layout(layout)
+        with self._lock:
+            if self._switching or self._state is not state:
+                raise BackendError("PROFILE_CHANGED", "The active profile changed. Refresh and try again.")
+        if layout.get("require_hidden_ack"):
+            if not native.get("hidden_ack"):
+                raise BackendError("NATIVE_RDP_FAILED", "The native desktop did not acknowledge the hide.")
+            status["hidden_ack"] = True
+        return status
 
     def set_visible(self, _visible):
         pass
@@ -234,7 +267,7 @@ class MockBackend:
     def window_fullscreen(self, enabled, *, dark=False, animate=True, expected_snapshot_epoch=None):
         with self._lock:
             self._require_epoch(expected_snapshot_epoch)
-            return self.dock.set_fullscreen(enabled, dark=dark, animate=animate)
+        return self.dock.set_fullscreen(enabled, dark=dark, animate=animate)
 
     def network_verify(self):
         with self._lock:
@@ -245,7 +278,7 @@ class MockBackend:
 
     def service_action(self, service_id, action):
         with self._lock:
-            config, _, _ = self.store.current()
+            config = self._config
             service = next((s for s in config["companion_services"] if s["id"] == service_id), None)
             if service is None:
                 raise BackendError("NOT_FOUND", "The companion service was not found.")
@@ -277,7 +310,7 @@ class MockBackend:
         return self.snapshot()["bridge"]
 
     def bridge_update_plan_settings(self, plan, *, effort=None, effort_revision=None):
-        with self._lock:
+        with self._writes:
             patch = {"plan": plan} if plan else {}
             if effort is not None:
                 patch["default_effort"] = effort

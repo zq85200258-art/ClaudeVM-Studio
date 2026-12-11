@@ -937,6 +937,7 @@ namespace ClaudeVMNative
                     Math.Abs(_spec.SrcRadius - _spec.DstRadius) >= 2;
                 bool doZoom = hasCard && geometryMoves;
 
+                if (_cancelled) return;
                 scrim = new OverlayLayerForm(_spec.TintColor, monMemDc == IntPtr.Zero);
                 if (monMemDc != IntPtr.Zero)
                 {
@@ -944,6 +945,7 @@ namespace ClaudeVMNative
                 }
                 IntPtr hScrim = scrim.Handle;
                 scrim.SetAlpha(255);
+                if (_cancelled) return;
                 NativeWin32.SetWindowPos(
                     hScrim, NativeWin32.HWND_TOPMOST, mon.X, mon.Y, mon.Width, mon.Height,
                     NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_SHOWWINDOW | NativeWin32.SWP_NOREDRAW
@@ -952,9 +954,11 @@ namespace ClaudeVMNative
 
                 if (_spec.Entering && doZoom)
                 {
+                    if (_cancelled) return;
                     tint = new OverlayLayerForm(_spec.TintColor, true);
                     IntPtr hTint = tint.Handle;
                     tint.SetAlpha(0);
+                    if (_cancelled) return;
                     NativeWin32.SetWindowPos(
                         hTint, NativeWin32.HWND_TOPMOST, mon.X, mon.Y, mon.Width, mon.Height,
                         NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_SHOWWINDOW | NativeWin32.SWP_NOREDRAW
@@ -964,11 +968,13 @@ namespace ClaudeVMNative
 
                 if (doZoom)
                 {
+                    if (_cancelled) return;
                     card = new OverlayLayerForm(_spec.TintColor, false);
                     card.SetSourceDc(cardMemDc, _spec.CardSrcX, _spec.CardSrcY, _spec.CardBitmapWidth, _spec.CardBitmapHeight);
                     IntPtr hCard = card.Handle;
                     card.SetAlpha(255);
                     card.ApplyRoundRegion(src.Width, src.Height, _spec.SrcRadius);
+                    if (_cancelled) return;
                     NativeWin32.SetWindowPos(
                         hCard, NativeWin32.HWND_TOPMOST, src.X, src.Y, src.Width, src.Height,
                         NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_SHOWWINDOW | NativeWin32.SWP_NOREDRAW
@@ -1088,6 +1094,7 @@ namespace ClaudeVMNative
                 // Before cross-fading on ENTER, eliminate multi-layer alpha stacking (which would look milky):
                 // hide scrim completely and crop tint strictly to the top bar strip above the landed card,
                 // so card performs a pure 1:1 optical dissolve directly into the crisp live RDP viewport.
+                if (_cancelled) return;
                 bool tintBarOnly = false;
                 if (_spec.Entering && doZoom)
                 {
@@ -1101,10 +1108,12 @@ namespace ClaudeVMNative
                         int topStripH = Math.Max(0, dst.Y - mon.Y);
                         if (topStripH > 0)
                         {
+                            if (_cancelled) return;
                             NativeWin32.SetWindowPos(
                                 tint.Handle, NativeWin32.HWND_TOPMOST, mon.X, mon.Y, mon.Width, topStripH,
                                 NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_NOREDRAW | NativeWin32.SWP_NOCOPYBITS
                             );
+                            if (_cancelled) return;
                             tint.BlitDirect(mon.Width, topStripH, false);
                             tintBarOnly = true;
                         }
@@ -1150,6 +1159,7 @@ namespace ClaudeVMNative
             finally
             {
                 if (!_frame0Ready.IsSet) _frame0Ready.Set();
+                Stats.Cancelled = _cancelled;
                 Stats.ZoomFrames = zoomFrames;
                 Stats.FadeFrames = fadeFrames;
                 Stats.LayoutReadyMs = _layoutReadyMs;
@@ -2002,6 +2012,8 @@ namespace ClaudeVMNative
 
         private bool _disconnected;
         private bool _detaching;
+        private TaskCompletionSource<bool> _detachCompletion;
+        private System.Windows.Forms.Timer _detachTimer;
 
         internal void HandleDisconnected(int discReason)
         {
@@ -2010,6 +2022,13 @@ namespace ClaudeVMNative
             _sessionWidth = 0;
             _sessionHeight = 0;
             _displayGeneration++;
+            if (_detachCompletion != null)
+            {
+                StopDetachTimer();
+                // Let ActiveX finish raising OnDisconnected before destroying its window.
+                try { BeginInvoke(new MethodInvoker(delegate { FinishDetach(true); })); }
+                catch (InvalidOperationException) { FinishDetach(true); }
+            }
         }
 
         private void ScheduleReclip()
@@ -2206,53 +2225,95 @@ namespace ClaudeVMNative
             catch { }
         }
 
-        public async Task<bool> DetachAndDispose(int timeoutMs)
+        public Task<bool> DetachAndDispose(int timeoutMs)
         {
+            if (_detachCompletion != null) return _detachCompletion.Task;
+            if (IsDisposed || Disposing) return Task.FromResult(true);
+            if (InvokeRequired) throw new InvalidOperationException("Detach must run on the owning STA.");
+
+            var completion = new TaskCompletionSource<bool>();
+            _detachCompletion = completion;
             _detaching = true;
-            Stopwatch deadline = Stopwatch.StartNew();
-            timeoutMs = Math.Max(0, timeoutMs);
             try
             {
                 Hide();
+                if (IsDisposed || Disposing) return completion.Task;
                 ClearPassword();
-                _disconnected = _client == null || _client.Connected == 0;
-                if (!_disconnected)
+                if (_disconnected || _client == null || _client.Connected == 0)
                 {
-                    _client.Disconnect();
-                    while (!_disconnected && _client.Connected != 0 && deadline.ElapsedMilliseconds < timeoutMs)
-                    {
-                        // Resume on WinForms STA without blocking disconnect event delivery.
-                        await Task.Delay(15);
-                    }
+                    FinishDetach(true);
+                    return completion.Task;
                 }
-                return deadline.ElapsedMilliseconds <= timeoutMs &&
-                    (_disconnected || _client == null || _client.Connected == 0);
+
+                _detachTimer = new System.Windows.Forms.Timer();
+                _detachTimer.Interval = Math.Max(1, timeoutMs);
+                _detachTimer.Tick += delegate
+                {
+                    if (IsDisposed || Disposing) return;
+                    FinishDetach(_disconnected);
+                };
+                _detachTimer.Start();
+                _client.Disconnect();
             }
-            finally
+            catch (Exception error)
             {
-                ClearPassword();
-                _client = null;
-                try
-                {
-                    if (Parent != null) Parent.Controls.Remove(this);
-                }
-                finally
-                {
-                    try { if (_ax != null) _ax.Dispose(); }
-                    finally { Dispose(); }
-                }
+                _detachCompletion = null;
+                StopDetachTimer();
+                try { Dispose(); }
+                catch { }
+                completion.TrySetException(error);
             }
+            return completion.Task;
+        }
+
+        private void StopDetachTimer()
+        {
+            if (_detachTimer == null) return;
+            _detachTimer.Dispose();
+            _detachTimer = null;
+        }
+
+        private void FinishDetach(bool disconnected)
+        {
+            var completion = _detachCompletion;
+            if (completion == null) return;
+            _detachCompletion = null;
+            StopDetachTimer();
+            try
+            {
+                Dispose();
+                completion.TrySetResult(disconnected);
+            }
+            catch (Exception error) { completion.TrySetException(error); }
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && !_detaching && _client != null)
+            if (!disposing)
+            {
+                base.Dispose(false);
+                return;
+            }
+
+            var completion = _detachCompletion;
+            _detachCompletion = null;
+            StopDetachTimer();
+            if (!_detaching && _client != null)
             {
                 try { Disconnect(); } catch { }
                 ClearPassword();
-                _client = null;
             }
-            base.Dispose(disposing);
+            _client = null;
+            try
+            {
+                base.Dispose(true);
+                if (completion != null) completion.TrySetResult(true);
+            }
+            catch (Exception error)
+            {
+                if (completion != null) completion.TrySetException(error);
+                throw;
+            }
         }
 
         public int ConnectionState

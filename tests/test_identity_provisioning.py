@@ -45,7 +45,8 @@ class IdentityProvisioningTests(unittest.TestCase):
             self.assertNotIn("GetNetworkCredential", source)
             self.assertNotRegex(source, r"New-PSSession[^\n]*-Timeout\b")
         self.assertIn("WindowsPrincipal", self.code)
-        self.assertIn("System32\\WindowsPowerShell\\v1.0\\Modules", self.code)
+        self.assertIn("$system32 = [Environment]::SystemDirectory", self.code)
+        self.assertIn("Join-Path $system32 'WindowsPowerShell\\v1.0\\Modules'", self.code)
         self.assertIn("-StaticMacAddress $mac", self.code)
         self.assertLess(self.code.index("$current.State -ne $expectedState"),
                         self.code.index("Set-VMNetworkAdapter"))

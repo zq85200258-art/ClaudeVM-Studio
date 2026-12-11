@@ -144,23 +144,26 @@ export function App() {
 
   const acquireNativePopover = useCallback(() => {
     const binding = committedRef.current;
-    if (!binding || binding.transport !== 'pywebview' || binding.data.mode !== 'live') {
+    if (!binding || binding.transport !== 'pywebview' || binding.data.mode !== 'live'
+      || (activeTabRef.current !== 'desktop' && binding.data.vm.rdp_state === 'disconnected')) {
       return { ready: Promise.resolve(true), release: () => {} };
     }
     const token = Symbol();
+    let released = false;
     const epoch = binding.data.snapshot_epoch;
     nativeOverlayHolds.current.add(token);
     setNativeOverlayOpen(true);
     return {
       ready: hideNativeDesktop(epoch, true).then((result) => (
-        result.hidden_ack === true && committedRef.current?.data.snapshot_epoch === epoch
+        !released && result.hidden_ack === true && committedRef.current?.data.snapshot_epoch === epoch
       )).catch((error: unknown) => {
-        if (committedRef.current?.data.snapshot_epoch === epoch) {
+        if (!released && committedRef.current?.data.snapshot_epoch === epoch) {
           showNotice(error instanceof Error ? error.message : '远程桌面未确认隐藏', 'danger');
         }
         return false;
       }),
       release: () => {
+        released = true;
         if (nativeOverlayHolds.current.delete(token) && nativeOverlayHolds.current.size === 0) {
           setNativeOverlayOpen(false);
         }
@@ -274,11 +277,18 @@ export function App() {
     mountedRef.current = true;
     if (!committedRef.current && !refreshQueueRef.current.active) void refresh();
 
+    let transportGeneration = bridgeClient.getTransportGeneration();
     const onPywebviewReady = () => {
-      // A pending desktop startup already owns the first read.
-      if (committedRef.current) void refresh();
+      const generation = bridgeClient.getTransportGeneration();
+      if (generation !== (committedRef.current?.generation ?? transportGeneration)) void refresh();
+      transportGeneration = generation;
     };
-    const onNativeVisibility = ({ data }: MessageEvent) => {
+    const onNativeMessage = ({ data }: MessageEvent) => {
+      if (data?.type === 'studio-fullscreen' && data.fullscreen === false) {
+        setDesktopFullscreen(false);
+        if (fullscreenTransitioningRef.current) pendingFullscreenExitRef.current = true;
+        return;
+      }
       if (data?.type !== 'studio-visibility' || typeof data.visible !== 'boolean') return;
       nativeVisibleRef.current = data.visible;
       setNativeVisible(data.visible);
@@ -295,7 +305,7 @@ export function App() {
     };
     const webview = window.chrome?.webview;
     window.addEventListener('pywebviewready', onPywebviewReady);
-    webview?.addEventListener('message', onNativeVisibility as EventListener);
+    webview?.addEventListener('message', onNativeMessage as EventListener);
     document.addEventListener('visibilitychange', onDocumentVisibility);
 
     const poll = window.setInterval(() => {
@@ -310,7 +320,7 @@ export function App() {
     return () => {
       mountedRef.current = false;
       window.removeEventListener('pywebviewready', onPywebviewReady);
-      webview?.removeEventListener('message', onNativeVisibility as EventListener);
+      webview?.removeEventListener('message', onNativeMessage as EventListener);
       document.removeEventListener('visibilitychange', onDocumentVisibility);
       window.clearInterval(poll);
       window.clearInterval(tick);
@@ -335,11 +345,12 @@ export function App() {
           showNotice(okMessage, 'ok');
         }
         await refresh();
+        if (res.ok && methodName === 'vm_toggle_clipboard') await refreshConfig();
       } finally {
         if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
-    [refresh, showNotice]
+    [refresh, refreshConfig, showNotice]
   );
 
   const handleSaveConfig = useCallback(
@@ -353,6 +364,10 @@ export function App() {
           if (res.error?.code === 'PROFILE_CHANGED') await refresh();
           return false;
         }
+        if (catalog?.schema_version === '1.1') {
+          auditRequestRef.current = null;
+          setAudit(null);
+        }
         await refresh();
         await refreshConfig();
         await refreshCatalog();
@@ -362,7 +377,7 @@ export function App() {
         if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
-    [refresh, refreshCatalog, refreshConfig, showNotice]
+    [catalog?.schema_version, refresh, refreshCatalog, refreshConfig, showNotice]
   );
 
   const handleCatalogAction = useCallback(async (
@@ -378,11 +393,12 @@ export function App() {
         showNotice(result.error?.message || '更新工作区失败', 'danger');
         return false;
       }
+      await refreshConfig();
       return true;
     } finally {
       if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
     }
-  }, [refresh, refreshCatalog, showNotice]);
+  }, [refresh, refreshCatalog, refreshConfig, showNotice]);
 
   const handleRunAudit = async (profileId: string, revision: number) => {
     const binding = committedRef.current;
@@ -675,12 +691,14 @@ export function App() {
                       )
                     }
                     onSaveConfig={handleSaveConfig}
+                    onImportError={(message) => showNotice(message, 'danger')}
                     onCopyText={handleCopyText}
                   />
                 )}
 
                 {activeTab === 'bridge' && (
                   <BridgeView
+                    key={snapshot.snapshot_epoch}
                     snapshot={snapshot}
                     now={now}
                     pendingAction={pendingAction}
@@ -705,7 +723,7 @@ export function App() {
                     auditPending={audit?.pending ?? false}
                     auditProfileId={audit?.request.profileId}
                     auditResult={audit?.request.revision === catalog?.catalog_revision ? audit?.result : undefined}
-                    auditMessage={audit?.message}
+                    auditMessage={audit?.request.revision === catalog?.catalog_revision ? audit?.message : undefined}
                     onRunAudit={handleRunAudit}
                     onCancelAudit={handleCancelAudit}
                     key={snapshot.snapshot_epoch}

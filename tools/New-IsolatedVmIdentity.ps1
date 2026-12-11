@@ -25,6 +25,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$system32 = [Environment]::SystemDirectory
+$env:PSModulePath = Join-Path $system32 'WindowsPowerShell\v1.0\Modules'
+$env:PATH = $system32
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run the identity helper in an elevated Windows PowerShell session.'
@@ -64,12 +67,12 @@ $request = @{
 }
 
 $identityWorker = {
-    param($request)
+    param($request, [string]$system32)
     $ErrorActionPreference = 'Stop'
     $WarningPreference = 'SilentlyContinue'
     $ProgressPreference = 'SilentlyContinue'
     function Import-SystemHyperVModule {
-        $root = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+        $root = Join-Path $system32 'WindowsPowerShell\v1.0\Modules'
         $hyperV = Join-Path $root 'Hyper-V'
         $manifest = Join-Path $hyperV 'Hyper-V.psd1'
         if (![IO.File]::Exists($manifest)) {
@@ -135,13 +138,14 @@ $identityWorker = {
         return $selected[0]
     }
 
-    function Convert-Mac([string]$value) {
+    function Convert-Mac([string]$value, [bool]$allowHyperVOui) {
         if ($value -notmatch '^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|(?:[0-9a-f]{2}-){5}[0-9a-f]{2})$') {
             throw 'MAC_INVALID'
         }
         $mac = $value.ToUpperInvariant() -replace '[:-]', ''
         # Bit zero is multicast, bit one is local. Require local unicast.
-        if (([Convert]::ToByte($mac.Substring(0, 2), 16) -band 3) -ne 2) { throw 'MAC_INVALID' }
+        if (([Convert]::ToByte($mac.Substring(0, 2), 16) -band 3) -ne 2 -and
+            !($allowHyperVOui -and $mac.StartsWith('00155D', [StringComparison]::Ordinal))) { throw 'MAC_INVALID' }
         return $mac
     }
 
@@ -208,7 +212,7 @@ $identityWorker = {
             if ($sameVm) { $existingBindings++ }
             if ($existingBindings -gt 1) { throw 'CATALOG_INVALID' }
             $pin = $entryProfile.identity.static_mac
-            if ($pin -and (!$sameVm -or ($pin -replace '[:-]', '') -ne $adapter.MacAddress)) {
+            if ($pin -and !$sameVm) {
                 $null = $macs.Add(($pin -replace '[:-]', ''))
             }
             if ($entryProfile.identity.guest_computer_name -and !$sameVm) {
@@ -230,15 +234,13 @@ $identityWorker = {
         throw 'IDENTITY_COLLISION'
     }
 
-    function Invoke-GuestIdentity([guid]$targetId, [string]$file, [string]$mode, [string]$hostname) {
+    function Invoke-GuestIdentity([guid]$targetId, [PSCredential]$credential, [string]$mode, [string]$hostname) {
         $guest = [powershell]::Create()
         $guestWork = {
-            param($targetId, $file, $mode, $hostname)
+            param($targetId, [PSCredential]$credential, $mode, $hostname)
             $ErrorActionPreference = 'Stop'
             $session = $null
             try {
-                $credential = Import-Clixml -LiteralPath $file
-                if ($credential -isnot [PSCredential]) { throw 'GUEST_UNAVAILABLE' }
                 $session = New-PSSession -VMId $targetId -Credential $credential
                 Invoke-Command -Session $session -ArgumentList $mode,$hostname -ScriptBlock {
                     param($mode, $hostname)
@@ -261,37 +263,73 @@ $identityWorker = {
                 if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }
             }
         }
-        $null = $guest.AddScript($guestWork.ToString()).AddArgument($targetId).AddArgument($file).AddArgument($mode).AddArgument($hostname)
-        $timeoutMs = 8000
-        $pending = $guest.BeginInvoke()
-        if (!$pending.AsyncWaitHandle.WaitOne($timeoutMs)) {
-            $null = $guest.BeginStop($null, $null)
-            throw 'GUEST_TIMEOUT'
-        }
         try {
+            $null = $guest.AddScript($guestWork.ToString()).AddArgument($targetId).AddArgument($credential).AddArgument($mode).AddArgument($hostname)
+            $timeoutMs = 8000
+            $pending = $guest.BeginInvoke()
+            if (!$pending.AsyncWaitHandle.WaitOne($timeoutMs)) {
+                $null = $guest.BeginStop($null, $null)
+                throw 'GUEST_TIMEOUT'
+            }
             $result = @($guest.EndInvoke($pending))
             if ($guest.HadErrors -or $result.Count -ne 1) { throw 'GUEST_UNAVAILABLE' }
             return $result[0] -is [bool] -and $result[0]
         } finally { $guest.Dispose() }
     }
 
-    $mutex = $null
-    $locked = $false
-    try {
-        if ($request.Apply) {
-            $mutex = [Threading.Mutex]::new($false, 'Global\ClaudeVMStudio.VmIdentity.v1')
-            try { $locked = $mutex.WaitOne(2000) }
-            catch [Threading.AbandonedMutexException] { $locked = $true }
-            if (!$locked) { throw 'IDENTITY_BUSY' }
+    function Open-IdentityLock {
+        $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+        $directory = Join-Path $programFiles 'ClaudeVMStudio.Identity'
+        $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+        $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+        $security = [Security.AccessControl.DirectorySecurity]::new()
+        $security.SetOwner($admins)
+        $security.SetAccessRuleProtection($true, $false)
+        foreach ($sid in @($admins, $system)) {
+            $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
         }
+        if ((Get-Item -LiteralPath $programFiles -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'FILE_INVALID'
+        }
+        $null = [IO.Directory]::CreateDirectory($directory, $security)
+        $lockPath = Join-Path $directory 'identity.lock'
+        foreach ($path in @($directory, $lockPath)) {
+            try { $entry = Get-Item -LiteralPath $path -Force }
+            catch [System.Management.Automation.ItemNotFoundException] { continue }
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'FILE_INVALID' }
+            $acl = Get-Acl -LiteralPath $path
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -notin @($admins, $system)) { throw 'FILE_INVALID' }
+            foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                $bits = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rule.FileSystemRights.value__), 0)
+                if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference -notin @($admins, $system) -and
+                    ($bits -band [uint32]0x520d0156)) { throw 'FILE_INVALID' }
+            }
+        }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            try { return [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+            catch [IO.IOException] {
+                $failure = $_.Exception
+                if ($failure.InnerException -is [IO.IOException]) { $failure = $failure.InnerException }
+                if (($failure.HResult -band 0xffff) -notin @(32, 33)) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        } while ($timer.ElapsedMilliseconds -lt 2000)
+        throw 'IDENTITY_BUSY'
+    }
+
+    $guard = $null
+    try {
+        if ($request.Apply) { $guard = Open-IdentityLock }
         Import-SystemHyperVModule
         $vm = Get-TargetVm
         $adapter = Get-TargetAdapter $vm
         $collisions = Get-Collisions $vm $adapter
-        $requestedMac = if ($request.Mac) { Convert-Mac $request.Mac } else { '' }
+        $requestedMac = if ($request.Mac) { Convert-Mac $request.Mac $request.RenameGuest } else { '' }
         if ($request.RenameGuest) {
             if ($adapter.DynamicMacAddressEnabled -ne $false) { throw 'STATIC_MAC_REQUIRED' }
-            $existingMac = Convert-Mac $adapter.MacAddress
+            $existingMac = Convert-Mac $adapter.MacAddress $true
             if ($requestedMac -and $requestedMac -ne $existingMac) { throw 'STATIC_MAC_REQUIRED' }
             $requestedMac = $existingMac
         }
@@ -307,8 +345,12 @@ $identityWorker = {
         $expectedState = if ($request.RenameGuest) { 'Running' } else { 'Off' }
         $status = 'proposed'
         if ($request.Apply) {
-            $credentialPath = $null
-            if ($request.RenameGuest) { $credentialPath = Get-LocalInputFile $request.CredentialFile 65536 $false }
+            $credential = $null
+            if ($request.RenameGuest) {
+                $credentialPath = Get-LocalInputFile $request.CredentialFile 65536 $false
+                $credential = Import-Clixml -LiteralPath $credentialPath
+                if ($credential -isnot [PSCredential]) { throw 'GUEST_UNAVAILABLE' }
+            }
             $current = Get-TargetVm
             $currentAdapter = Get-TargetAdapter $current
             if ($current.Id -ne $vm.Id -or $currentAdapter.Id -ne $adapter.Id) { throw 'BINDING_CHANGED' }
@@ -322,14 +364,14 @@ $identityWorker = {
                 if ($currentAdapter.DynamicMacAddressEnabled -ne $false -or $currentAdapter.MacAddress -ne $mac) {
                     throw 'STATIC_MAC_REQUIRED'
                 }
-                if (!(Invoke-GuestIdentity $vm.Id $credentialPath 'rename' $hostname)) { throw 'HOSTNAME_READBACK_FAILED' }
+                if (!(Invoke-GuestIdentity $vm.Id $credential 'rename' $hostname)) { throw 'HOSTNAME_READBACK_FAILED' }
                 $status = 'pending_reboot'
                 if ($request.RebootGuest) {
-                    if (!(Invoke-GuestIdentity $vm.Id $credentialPath 'reboot' $hostname)) { throw 'GUEST_UNAVAILABLE' }
+                    if (!(Invoke-GuestIdentity $vm.Id $credential 'reboot' $hostname)) { throw 'GUEST_UNAVAILABLE' }
                     Start-Sleep -Seconds 6
                     $rebootDeadline = [Diagnostics.Stopwatch]::StartNew()
                     do {
-                        try { $verified = Invoke-GuestIdentity $vm.Id $credentialPath 'read' $hostname }
+                        try { $verified = Invoke-GuestIdentity $vm.Id $credential 'read' $hostname }
                         catch { $verified = $false }
                         if (!$verified) { Start-Sleep -Seconds 2 }
                     } while (!$verified -and $rebootDeadline.Elapsed.TotalSeconds -lt 55)
@@ -354,19 +396,11 @@ $identityWorker = {
             identity = [ordered]@{ vm_id = [string]$vm.Id; static_mac = $mac; guest_computer_name = $hostname }
         } | ConvertTo-Json -Depth 3 -Compress
     } finally {
-        if ($locked) { $mutex.ReleaseMutex() }
-        if ($mutex) { $mutex.Dispose() }
+        if ($guard) { $guard.Dispose() }
     }
 }
 
 $runner = [powershell]::Create()
-$null = $runner.AddScript($identityWorker.ToString()).AddArgument($request)
-$timeoutMs = if ($Apply -and $RebootGuest) { 120000 } else { 30000 }
-$pending = $runner.BeginInvoke()
-if (!$pending.AsyncWaitHandle.WaitOne($timeoutMs)) {
-    $null = $runner.BeginStop($null, $null)
-    throw 'Identity helper timed out. Inspect the VM before retrying an apply.'
-}
 $errors = @{
     HYPERV_UNAVAILABLE = 'The system Hyper-V module is unavailable.'
     FILE_INVALID = 'An input file is unavailable or unsafe.'
@@ -386,6 +420,13 @@ $errors = @{
     MAC_READBACK_FAILED = 'The VM or adapter readback did not match. Inspect the VM before retrying.'
 }
 try {
+    $null = $runner.AddScript($identityWorker.ToString()).AddArgument($request).AddArgument($system32)
+    $timeoutMs = if ($Apply -and $RebootGuest) { 120000 } else { 30000 }
+    $pending = $runner.BeginInvoke()
+    if (!$pending.AsyncWaitHandle.WaitOne($timeoutMs)) {
+        $null = $runner.BeginStop($null, $null)
+        throw 'Identity helper timed out. Inspect the VM before retrying an apply.'
+    }
     $output = $runner.EndInvoke($pending)
     if ($runner.HadErrors -or $output.Count -ne 1) { throw 'HELPER_FAILED' }
     $output
@@ -397,6 +438,7 @@ try {
     foreach ($record in $runner.Streams.Error) {
         if ($errors.ContainsKey($record.Exception.Message)) { $message = $errors[$record.Exception.Message]; break }
     }
+    if (!$message -and $_.Exception.Message -like 'Identity helper timed out.*') { throw }
     if (!$message) { $message = 'The identity operation did not complete. Check the VM, permissions and input references.' }
     throw $message
 } finally { $runner.Dispose() }

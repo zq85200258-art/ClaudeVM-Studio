@@ -497,3 +497,74 @@ class ConfigStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reject_reparse_chain(leaf, stop_at=stop)
             check.assert_called_once_with(stop)
+
+    def test_rejects_ipv6_scope_ids_and_detects_localhost_ipv6_listener_overlap(self):
+        from backend.config_store import canonical_ip
+
+        for scoped in ("fe80::1%12", "::1%lo0", "2001:db8::1%eth0"):
+            with self.subTest(scoped=scoped), self.assertRaises(ValueError):
+                canonical_ip(scoped)
+
+        store = ConfigStore(root=self.root, mock=True)
+        for patch_data in (
+            {"network": {"expected_exit_ip": "2001:db8::1%eth0"}},
+            {"vm": {"rdp": {"host": "::1%1"}}},
+            {"vm": {"rdp": {"host": "fe80::1%12"}}},
+            {"network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "::1%1", "port": 1080}]}},
+            {"network": {"probe_ports": [{"id": "vm_relay", "label": "Relay", "host": "fe80::1%eth0", "port": 8080}]}},
+        ):
+            with self.subTest(patch_data=patch_data):
+                self.assertFalse(store.validate(patch_data)["valid"])
+
+        store.save({
+            "vm": {"credential_ref": "first.xml", "rdp": {"host": "localhost", "port": 13389}},
+            "network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "localhost", "port": 1080}]},
+        })
+        store.catalog_edit("migrate", 0)
+        base_second = {
+            "account_label": "Second",
+            "vm": {"vm_name": "Second VM", "credential_ref": "second.xml", "rdp": {"host": "::1", "port": 13390}},
+            "network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "::1", "port": 1081}]},
+        }
+        for conflict, expected in (
+            ({"vm": {"rdp": {"host": "::1", "port": 13389}}}, "overlapping RDP listeners"),
+            ({"network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "::1", "port": 1080}]}},
+             "overlapping SOCKS listeners"),
+            ({"network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "[::1]", "port": 1080}]}},
+             "overlapping SOCKS listeners"),
+        ):
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(BackendError, expected):
+                store.catalog_edit("create", 1, key="second", patch=merge(base_second, conflict))
+        self.assertTrue(store.catalog_edit("create", 1, key="second", patch=base_second))
+        with self.assertRaisesRegex(BackendError, "overlapping RDP listeners"):
+            store.catalog_edit("create", 2, key="third", patch={
+                "account_label": "Third",
+                "vm": {"vm_name": "Third VM", "credential_ref": "third.xml", "rdp": {"host": "localhost.", "port": 13390}},
+                "network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "127.0.0.1", "port": 1082}]},
+            })
+
+    def test_partial_profile_update_mirrors_single_sided_vm_id_and_rejects_mismatch(self):
+        first_id = "00000000-0000-4000-8000-000000000001"
+        second_id = "00000000-0000-4000-8000-000000000002"
+        third_id = "00000000-0000-4000-8000-000000000003"
+        store = ConfigStore(root=self.root, mock=True)
+        store.save({"vm": {"vm_id": first_id}})
+        store.catalog_edit("migrate", 0)
+        self.assertEqual(store.profile_list("default")["profile"]["identity"]["vm_id"], first_id)
+
+        store.catalog_edit("update", 1, key="default", confirm_binding=True, patch={"vm": {"vm_id": second_id}})
+        updated = store.profile_list("default")["profile"]
+        self.assertEqual(updated["vm"]["vm_id"], second_id)
+        self.assertEqual(updated["identity"]["vm_id"], second_id)
+
+        store.catalog_edit("update", 2, key="default", confirm_binding=True, patch={"identity": {"vm_id": third_id}})
+        updated = store.profile_list("default")["profile"]
+        self.assertEqual(updated["vm"]["vm_id"], third_id)
+        self.assertEqual(updated["identity"]["vm_id"], third_id)
+
+        with self.assertRaises(BackendError) as raised:
+            store.catalog_edit("update", 3, key="default", confirm_binding=True, patch={
+                "vm": {"vm_id": first_id},
+                "identity": {"vm_id": second_id},
+            })
+        self.assertEqual(raised.exception.code, "CONFIG_INVALID")

@@ -219,7 +219,7 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
           resets_at: futureIso(92),
         },
         local_guard: {
-          cooldown_min_sec: 20,
+          cooldown_min_sec: 0,
           cooldown_max_sec: 35,
           cooldown_remaining_sec: 0,
           cooldown_until: null,
@@ -267,6 +267,137 @@ export interface SnapshotResponse<T> {
 function requireData<T>(envelope: ApiEnvelope<T>, message: string): T {
   if (envelope.ok && envelope.data !== null) return envelope.data;
   throw new Error(envelope.error?.message || message);
+}
+
+const VM_IDENTITY = ['provider', 'vm_id', 'vm_name', 'computer_name'] as const;
+const PROFILE_ID = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const DEVICE_ID = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
+const EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function mergeMock<T>(base: T, patch: unknown, template: unknown = base): T {
+  if (Array.isArray(template)) {
+    if (!Array.isArray(patch)) throw new Error('配置字段必须是数组');
+    const sample: unknown = template.length ? template[0] : '';
+    return patch.map((row) => mergeMock(sample, row)) as T;
+  }
+  if (object(template)) {
+    if (!object(patch) || Object.keys(patch).some((key) => !Object.hasOwn(template, key))) {
+      throw new Error('配置对象含无效字段');
+    }
+    const merged: Record<string, unknown> = { ...(object(base) ? base : template) };
+    for (const [key, value] of Object.entries(patch)) {
+      merged[key] = mergeMock(merged[key], value, template[key]);
+    }
+    return merged as T;
+  }
+  if (typeof patch !== typeof template || (typeof patch === 'number' && !Number.isFinite(patch))) {
+    throw new Error('配置字段类型无效');
+  }
+  return patch as T;
+}
+
+function canonicalMockHost(value: string): string {
+  const host = value.trim().replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (!host.includes(':')) return host;
+  try {
+    const canonical = new URL('http://[' + host + ']').hostname.slice(1, -1);
+    const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical);
+    if (!mapped) return canonical;
+    return mapped.slice(1).flatMap((word) => {
+      const number = parseInt(word, 16);
+      return [number >> 8, number & 255];
+    }).join('.');
+  } catch {
+    return host;
+  }
+}
+
+function canonicalMockPath(value: string): string {
+  const parts: string[] = [];
+  for (const part of value.replaceAll('\\', '/').toLowerCase().split('/')) {
+    if (part === '..' && parts.length && parts.at(-1) !== '..' && !parts.at(-1)?.endsWith(':')) parts.pop();
+    else if (part && part !== '.') parts.push(part);
+  }
+  return parts.join('/');
+}
+
+function mockCollision(profiles: Iterable<ProfileDefinition>): string | undefined {
+  const occupied = new Map<string, Set<string>>();
+  const listeners = new Map<string, { host: string; port: number }[]>();
+  const lockedDirs: string[] = [];
+  for (const { vm, identity, network, bridge, account_label } of profiles) {
+    const keys = [
+      ['虚拟机 ID', vm.vm_id || identity.vm_id],
+      ['虚拟机名称', vm.vm_name],
+      ['静态 MAC', identity.static_mac.replace(/[:-]/g, '')],
+      ['客机计算机名', identity.guest_computer_name],
+      ['客机用户', identity.guest_username],
+      ['账号标签', account_label],
+      ['凭据路径', canonicalMockPath(vm.credential_ref)],
+      ['出口 IP', canonicalMockHost(network.expected_exit_ip)],
+      ...(bridge.enabled ? [
+        ['桥接根目录', canonicalMockPath(bridge.root_dir)],
+        ['桥接任务', bridge.daemon_task_name.replace(/^\\+/, '')],
+      ] : []),
+    ];
+    for (const [field, value] of keys) {
+      if (!value) continue;
+      const aliases = occupied.get(field) ?? new Set<string>();
+      const canonical = value.toLowerCase();
+      if (aliases.has(canonical)) return '工作区使用了相同的' + field;
+      aliases.add(canonical);
+      occupied.set(field, aliases);
+    }
+    for (const [kind, endpoint] of [
+      ['RDP', vm.rdp], ['SOCKS', network.probe_ports.find(({ id }) => id === 'socks')],
+    ] as const) {
+      if (!endpoint) continue;
+      const host = canonicalMockHost(endpoint.host);
+      const entries = listeners.get(kind) ?? [];
+      if (entries.some(({ host: other, port }) => {
+        if (port !== endpoint.port) return false;
+        if (host === other || host === '::' || other === '::') return true;
+        if (host === 'localhost' || other === 'localhost') {
+          return [host, other].every((value) => ['localhost', '127.0.0.1', '::1', '0.0.0.0'].includes(value));
+        }
+        return (host === '0.0.0.0' || other === '0.0.0.0') && !host.includes(':') && !other.includes(':');
+      })) return kind + ' 监听地址与其他工作区重叠';
+      entries.push({ host, port: endpoint.port });
+      listeners.set(kind, entries);
+    }
+    const locked = canonicalMockPath(bridge.locked_dir);
+    if (bridge.enabled && locked) {
+      if (lockedDirs.some((other) => locked === other || locked.startsWith(other + '/') || other.startsWith(locked + '/'))) {
+        return '桥接受保护目录重叠';
+      }
+      lockedDirs.push(locked);
+    }
+  }
+}
+
+function mockProfileError(profile: ProfileDefinition): string | undefined {
+  const { vm, identity, network, bridge } = profile;
+  if (!profile.profile_name.trim()) return '请输入工作区名称';
+  if (vm.provider !== 'hyperv' || (vm.vm_id && identity.vm_id && vm.vm_id.toLowerCase() !== identity.vm_id.toLowerCase())) {
+    return '虚拟机绑定无效';
+  }
+  if (network.expected_country && !/^[a-z]{2}$/i.test(network.expected_country)) return '出口国家代码无效';
+  if (network.expected_exit_ip.includes('%')) return '出口 IP 不支持接口范围';
+  for (const { host, port } of [vm.rdp, ...network.probe_ports]) {
+    if (!host || host !== host.trim() || host.includes('%') || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return '监听地址或端口无效';
+    }
+  }
+  if (vm.rdp.redirect_drives || vm.rdp.redirect_timezone || vm.rdp.redirect_audio_capture || vm.rdp.allowed_drive_letter) {
+    return '远程桌面重定向设置无效';
+  }
+  if (!EFFORTS.includes(bridge.default_effort) || !['opus', 'sonnet'].includes(bridge.default_model)) {
+    return '桥接模型或思考强度无效';
+  }
 }
 
 class StudioBridgeClient {
@@ -639,6 +770,35 @@ class StudioBridgeClient {
     };
   }
 
+  private mockProfileTemplate(): ProfileDefinition {
+    const { profile_name, vm, network, bridge } = createInitialMockConfig();
+    return {
+      id: '', profile_name, vm, network, bridge: { ...bridge, locked_dir: '' }, account_label: '',
+      identity: { vm_id: '', guest_username: '', guest_computer_name: '', static_mac: '', expected_timezone_id: '' },
+    };
+  }
+
+  private prepareMockConfig(patch: Record<string, unknown>) {
+    if (hasPlaintextConfigFields(patch)) throw new Error('请使用凭据文件引用');
+    const config = mergeMock(this.mockConfig, patch, createInitialMockConfig());
+    if (config.schema_version !== '1.1') throw new Error('配置版本无效');
+    for (const service of config.companion_services) {
+      const current = this.mockConfig.companion_services.find(({ id }) => id === service.id);
+      for (const field of ['inspect_command', 'start_command', 'stop_command'] as const) {
+        if (service[field].length && JSON.stringify(service[field]) !== JSON.stringify(current?.[field])) {
+          throw new Error('请在本机配置文件中编辑可执行命令');
+        }
+      }
+    }
+    const previous = this.projectedMockProfile();
+    const profile = { ...previous, profile_name: config.profile_name, vm: config.vm, network: config.network,
+      bridge: { ...config.bridge, locked_dir: previous.bridge.locked_dir } };
+    const profiles = new Map(this.mockProfiles).set(profile.id, profile);
+    const error = mockProfileError(profile) || (this.mockCatalogRevision ? mockCollision(profiles.values()) : undefined);
+    if (error) throw new Error(error);
+    return { config, profile, previous };
+  }
+
   private selectMockProfile(profile: ProfileDefinition): void {
     const { profile_name, vm, network, bridge: { locked_dir: _, ...bridge } } = structuredClone(profile);
     this.mockConfig = { ...this.mockConfig, profile_name, vm, network, bridge };
@@ -727,67 +887,96 @@ class StudioBridgeClient {
       case 'profile_remove':
       case 'switch_profile': {
         if (payload.catalog_revision !== this.mockCatalogRevision) return fail('PROFILE_CHANGED', '工作区目录已变化');
-        const id = String(payload.profile_id ?? '');
+        const id = typeof payload.profile_id === 'string' ? payload.profile_id : '';
         const migrate = name === 'profile_create' && payload.migrate === true;
-        if (!migrate && (!/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(id)
-          || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(id))) return fail('INVALID_PAYLOAD', '工作区 ID 无效');
-        this.mockProfiles.set(this.mockActiveProfile, this.projectedMockProfile());
-        const previous = this.mockProfiles.get(id);
+        if (!migrate && (!PROFILE_ID.test(id) || DEVICE_ID.test(id))) return fail('INVALID_PAYLOAD', '工作区 ID 无效');
+        const active = this.projectedMockProfile();
+        const profiles = new Map(this.mockProfiles).set(active.id, active);
+        const previous = profiles.get(id);
+        const legacy = this.mockCatalogRevision === 0;
         if (name === 'switch_profile') {
           if (!previous) return fail('NOT_FOUND', '工作区不存在');
           if (id !== this.mockActiveProfile) {
+            this.mockProfiles = profiles;
             this.mockActiveProfile = id;
             this.selectMockProfile(previous);
           }
           return ok(this.fullMockSnapshot());
         }
         if (migrate) {
-          if (!this.mockCatalogRevision) {
+          if (payload.legacy_profile !== undefined) return fail('CONFIG_INVALID', '仅在创建工作区时登记旧工作区');
+          if (legacy) {
+            this.mockProfiles = profiles;
             this.mockCatalogRevision = 1;
-            this.selectMockProfile(this.projectedMockProfile());
+            this.selectMockProfile(active);
           }
           return ok(this.mockCatalog());
         }
+        if ((name === 'profile_update' || name === 'profile_remove') && !previous) {
+          return fail('NOT_FOUND', '工作区不存在');
+        }
         if (name === 'profile_remove') {
-          if (id === this.mockActiveProfile || !previous) return fail('CONFIG_INVALID', '请选择非当前工作区');
-          this.mockProfiles.delete(id);
+          if (legacy || id === this.mockActiveProfile || profiles.size === 1) {
+            return fail('CONFIG_INVALID', '请选择非当前工作区');
+          }
+          profiles.delete(id);
+          this.mockProfiles = profiles;
           this.mockCatalogRevision += 1;
           return ok(this.mockCatalog());
         }
-        if ((name === 'profile_create' && previous) || (name === 'profile_update' && !previous)) {
-          return fail('CONFIG_INVALID', '检查工作区 ID');
-        }
-        const patch = payload.profile as Partial<ProfileDefinition>;
-        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return fail('INVALID_PAYLOAD', '请输入配置对象');
+        if (name === 'profile_create' && previous) return fail('CONFIG_INVALID', '工作区 ID 已存在');
+        const patch = payload.profile;
+        if (!object(patch)) return fail('INVALID_PAYLOAD', '请输入配置对象');
         if (hasPlaintextConfigFields(patch)) return fail('CONFIG_INVALID', '请使用凭据文件引用');
-        if (name === 'profile_update' && !this.mockCatalogRevision) return fail('CONFIG_INVALID', '请先启用多工作区');
-        const initial = createInitialMockConfig();
-        const base = previous ?? { ...this.projectedMockProfile(), id, profile_name: id, account_label: '',
-          vm: { ...initial.vm, vm_name: '', vm_id: '', credential_ref: '' }, network: initial.network,
-          bridge: { ...initial.bridge, enabled: false, locked_dir: '' },
-          identity: { vm_id: '', guest_username: '', guest_computer_name: '', static_mac: '', expected_timezone_id: '' } };
-        const updated: ProfileDefinition = {
-          ...base, ...patch, id: base.id,
-          vm: { ...base.vm, ...patch.vm, rdp: { ...base.vm.rdp, ...patch.vm?.rdp } },
-          network: { ...base.network, ...patch.network },
-          bridge: { ...base.bridge, ...patch.bridge, plan: { ...base.bridge.plan, ...patch.bridge?.plan } },
-          identity: { ...base.identity, ...patch.identity },
-        };
-        if (typeof updated.profile_name !== 'string' || !updated.profile_name.trim()) {
-          return fail('CONFIG_INVALID', '请输入工作区名称');
+        if (name === 'profile_update' && legacy) return fail('CONFIG_INVALID', '请先启用多工作区');
+
+        const template = this.mockProfileTemplate();
+        const base = previous ?? { ...template, id, profile_name: id,
+          vm: { ...template.vm, vm_name: '' }, bridge: { ...template.bridge, enabled: false } };
+        let updated: ProfileDefinition;
+        try {
+          if (payload.legacy_profile !== undefined) {
+            const pins = payload.legacy_profile;
+            if (!legacy || name !== 'profile_create' || !object(pins) || hasPlaintextConfigFields(pins)
+              || Object.keys(pins).some((key) => !['account_label', 'identity', 'bridge'].includes(key))
+              || ('bridge' in pins && (!object(pins.bridge) || Object.keys(pins.bridge).some((key) => key !== 'locked_dir')))) {
+              return fail('CONFIG_INVALID', '旧工作区只接受账号、身份和受保护目录绑定');
+            }
+            const enrolled = mergeMock(active, pins, template);
+            if (!enrolled.vm.vm_id) enrolled.vm.vm_id = enrolled.identity.vm_id;
+            if (!enrolled.identity.vm_id) enrolled.identity.vm_id = enrolled.vm.vm_id;
+            const error = mockProfileError(enrolled);
+            if (error) return fail('CONFIG_INVALID', error);
+            profiles.set(enrolled.id, enrolled);
+          }
+          updated = mergeMock(base, patch, template);
+          if (updated.id !== id) return fail('CONFIG_INVALID', '工作区 ID 不能修改');
+          const vmIdPatched = object(patch.vm) && 'vm_id' in patch.vm;
+          const pinPatched = object(patch.identity) && 'vm_id' in patch.identity;
+          if (vmIdPatched && !pinPatched) updated.identity.vm_id = updated.vm.vm_id;
+          if (pinPatched && !vmIdPatched) updated.vm.vm_id = updated.identity.vm_id;
+        } catch (error) {
+          return fail('CONFIG_INVALID', error instanceof Error ? error.message : '配置无效');
         }
         const identityChanged = previous && (
           JSON.stringify(previous.identity) !== JSON.stringify(updated.identity)
-          || previous.vm.vm_id !== updated.vm.vm_id || previous.vm.vm_name !== updated.vm.vm_name
+          || VM_IDENTITY.some((key) => previous.vm[key] !== updated.vm[key])
         );
-        if (identityChanged && !payload.confirm_binding) return fail('CONFIRM_BINDING_REQUIRED', '请确认身份绑定变更');
-        if (identityChanged && id === this.mockActiveProfile && this.mockState.vm.rdp_state === 'connected') {
+        if (identityChanged && payload.confirm_binding !== true) {
+          return fail('CONFIRM_BINDING_REQUIRED', '请确认身份绑定变更');
+        }
+        if (identityChanged && id === this.mockActiveProfile && ['connected', 'connecting'].includes(this.mockState.vm.rdp_state)) {
           return fail('CONFIG_INVALID', '请先断开当前远程桌面');
         }
+        profiles.set(id, updated);
+        const error = mockProfileError(updated) || mockCollision(profiles.values());
+        if (error) return fail('CONFIG_INVALID', error);
         const bindingChanged = !previous || this.mockBinding(previous) !== this.mockBinding(updated);
         if (bindingChanged) this.mockCatalogRevision += 1;
-        this.mockProfiles.set(id, updated);
-        if (id === this.mockActiveProfile) {
+        this.mockProfiles = profiles;
+        if (legacy) {
+          this.selectMockProfile(profiles.get(active.id) ?? active);
+        } else if (id === this.mockActiveProfile) {
           if (bindingChanged) this.selectMockProfile(updated);
           else {
             const { locked_dir: _, ...bridge } = updated.bridge;
@@ -797,30 +986,53 @@ class StudioBridgeClient {
         }
         return ok(this.mockCatalog());
       }
-      case 'save_config': {
-        if (hasPlaintextConfigFields(payload)) return fail('CONFIG_INVALID', '请使用凭据文件引用');
-        const { expected_snapshot_epoch: _, ...patch } = payload;
-        const previous = this.projectedMockProfile();
-        this.applyConfigToMockSnapshot(patch as Partial<EditableConfig>);
-        if (this.mockCatalogRevision) {
-          const updated = this.projectedMockProfile();
-          this.mockProfiles.set(updated.id, updated);
-          if (this.mockBinding(previous) !== this.mockBinding(updated)) {
-            this.mockCatalogRevision += 1;
-            this.selectMockProfile(updated);
-          }
+      case 'validate_config': {
+        try {
+          this.prepareMockConfig(payload);
+          return ok({ valid: true, errors: [], warnings: [] });
+        } catch (error) {
+          return ok({ valid: false, errors: [error instanceof Error ? error.message : '配置无效'], warnings: [] });
         }
-        return ok(this.mockConfig);
+      }
+      case 'save_config': {
+        const { expected_snapshot_epoch: _, ...patch } = payload;
+        const vm = patch.vm;
+        const currentVm = this.mockConfig.vm;
+        if (this.mockCatalogRevision && object(vm)
+          && VM_IDENTITY.some((key) => key in vm && vm[key] !== currentVm[key])) {
+          return fail('CONFIRM_BINDING_REQUIRED', '请在工作区编辑器中确认身份变更');
+        }
+        try {
+          const { config, previous, profile } = this.prepareMockConfig(patch);
+          this.applyConfigToMockSnapshot(config);
+          if (this.mockCatalogRevision) {
+            this.mockProfiles.set(profile.id, profile);
+            if (this.mockBinding(previous) !== this.mockBinding(profile)) {
+              this.mockCatalogRevision += 1;
+              this.selectMockProfile(profile);
+            }
+          }
+          return ok(this.mockConfig);
+        } catch (error) {
+          return fail('CONFIG_INVALID', error instanceof Error ? error.message : '配置无效');
+        }
       }
 
       case 'bridge_update_plan_settings': {
         const plan = payload as unknown as PlanSettingsPayload;
         if ('default_effort' in plan) {
+          if (typeof plan.default_effort !== 'string' || !EFFORTS.includes(plan.default_effort)) {
+            return fail('INVALID_PAYLOAD', '思考强度无效');
+          }
           this.mockConfig.bridge.default_effort = plan.default_effort;
           this.mockState.bridge.default_effort = plan.default_effort;
           return ok(this.mockState.bridge);
         }
-        this.mockConfig.bridge.plan.label = plan.plan_label || this.mockConfig.bridge.plan.label;
+        if (typeof plan.plan_label !== 'string' || !plan.plan_label.trim()
+          || [plan.has_five_hour_limit, plan.has_weekly_limit, plan.has_weekly_opus_limit].some((value) => typeof value !== 'boolean')) {
+          return fail('INVALID_PAYLOAD', '套餐设置无效');
+        }
+        this.mockConfig.bridge.plan.label = plan.plan_label;
         this.mockConfig.bridge.plan.has_five_hour_limit = Boolean(plan.has_five_hour_limit);
         this.mockConfig.bridge.plan.has_weekly_limit = Boolean(plan.has_weekly_limit);
         this.mockConfig.bridge.plan.has_weekly_opus_limit = Boolean(plan.has_weekly_opus_limit);
@@ -848,7 +1060,8 @@ class StudioBridgeClient {
         return ok({ status: 'disconnected' });
 
       case 'vm_power': {
-        const action = String(payload.action || '');
+        const action = payload.action;
+        if (action !== 'start' && action !== 'stop' && action !== 'restart') return fail('INVALID_PAYLOAD', '电源操作无效');
         if (action === 'stop') {
           this.mockState.vm.state = 'Off';
           this.mockState.vm.rdp_state = 'disconnected';
@@ -881,6 +1094,7 @@ class StudioBridgeClient {
       }
 
       case 'vm_toggle_clipboard':
+        if (typeof payload.enabled !== 'boolean') return fail('INVALID_PAYLOAD', '剪贴板设置无效');
         this.mockConfig.vm.rdp.redirect_clipboard = Boolean(payload.enabled);
         this.mockState.vm.policies.clipboard_enabled = Boolean(payload.enabled);
         return ok(this.mockState.vm.policies);
@@ -897,6 +1111,8 @@ class StudioBridgeClient {
         return ok(this.mockState.network);
 
       case 'service_action': {
+        if (typeof payload.id !== 'string' || typeof payload.action !== 'string'
+          || !['inspect', 'start', 'stop'].includes(payload.action)) return fail('INVALID_PAYLOAD', '服务操作无效');
         const svc = this.mockState.companion_services.find((s) => s.id === payload.id);
         if (svc) {
           if (payload.action === 'stop') {
@@ -918,6 +1134,7 @@ class StudioBridgeClient {
         return ok(this.mockState.bridge);
 
       case 'bridge_reset_session':
+        if (typeof payload.slug !== 'string' || !payload.slug) return fail('INVALID_PAYLOAD', '会话名称无效');
         if (payload.slug === '*') {
           this.mockState.bridge.sessions = [];
         } else {

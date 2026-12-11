@@ -172,11 +172,17 @@ class LiveBackendTests(unittest.TestCase):
             worker = Thread(target=lambda: responses.append(api.studio_run_audit(request)), daemon=True)
             worker.start()
             self.assertTrue(started.wait(1))
+            unwinding = backend._audit_operation.worker
             self.assertEqual(api.studio_cancel_audit()["data"], {"cancelled": True})
             worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(responses[0]["error"]["code"], "AUDIT_CANCELLED")
+            self.assertEqual(api.studio_run_audit(request)["error"]["code"], "AUDIT_BUSY")
+            self.assertTrue(api.profile_list()["ok"])
+            self.assertTrue(api.vm_disconnect()["ok"])
             release.set()
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(responses[0]["error"]["code"], "AUDIT_CANCELLED")
+            unwinding.join(1)
+        self.assertFalse(unwinding.is_alive())
         with patch("backend.live_backend.inspect_isolation", side_effect=RuntimeError("private diagnostics")):
             error = api.studio_run_audit(request)["error"]
             self.assertEqual(error["code"], "AUDIT_UNAVAILABLE")
@@ -297,23 +303,28 @@ class LiveBackendTests(unittest.TestCase):
         backend.close()
         action_lock = Lock()
         config, _, _ = self.store.current()
+        entered = []
 
         @contextmanager
-        def bridge_lock():
-            self.assertFalse(action_lock.acquire(blocking=False))
+        def bridge_lock(expect_action_lock_free=True):
+            if expect_action_lock_free:
+                self.assertFalse(action_lock.locked())
+            entered.append(action_lock.locked())
             yield
 
-        operations = (
-            backend.bridge_reset_breaker,
-            lambda: backend.bridge_update_plan_settings(config["bridge"]["plan"]),
-        )
         with (
             patch.object(backend, "_action_lock", action_lock),
-            patch.object(backend, "_save_config", return_value=config),
+            patch.object(backend, "_save_config", side_effect=lambda *_a, **_kw: (
+                self.assertTrue(action_lock.locked()), config,
+            )[1]),
         ):
-            for operation in operations:
-                with patch.dict(backend._blocks, bridge=bridge_lock()):
-                    operation()
+            with action_lock, patch.dict(backend._blocks, bridge=bridge_lock(expect_action_lock_free=False)):
+                backend.bridge_reset_breaker()
+            with patch.dict(backend._blocks, bridge=bridge_lock()):
+                backend.bridge_reset_breaker()
+            with patch.dict(backend._blocks, bridge=bridge_lock()):
+                backend.bridge_update_plan_settings(config["bridge"]["plan"])
+        self.assertEqual(entered, [True, False, False])
 
     def test_no_live_probes_in_example_fallback(self):
         no_local = ConfigStore(self.base / "absent.json")
@@ -399,8 +410,8 @@ class LiveBackendTests(unittest.TestCase):
         results, disconnect_results = [], []
         original_publish = backend._publish
 
-        def publish(section, value, revision):
-            original_publish(section, value, revision)
+        def publish(section, value, revision, **kwargs):
+            original_publish(section, value, revision, **kwargs)
             if section == "vm":
                 published.set()
 
@@ -814,3 +825,94 @@ class LiveBackendTests(unittest.TestCase):
         fast_join.assert_called_once_with(timeout=2.0)
         medium_join.assert_called_once()
         self.assertLessEqual(medium_join.call_args.kwargs["timeout"], 2.0)
+
+    def test_profile_create_strictly_verifies_enabled_bridge_on_existing_profiles(self):
+        first_id = "00000000-0000-4000-8000-000000000001"
+        second_id = "00000000-0000-4000-8000-000000000002"
+        self.store.save({
+            "vm": {"vm_id": first_id, "vm_name": "First VM", "credential_ref": "first.xml"},
+            "bridge": {"enabled": True, "root_dir": "bridge", "daemon_task_name": "FirstDaemon"},
+        })
+        inventory = [
+            {"vm_id": first_id, "vm_name": "First VM", "static_macs": ["020000000001"]},
+            {"vm_id": second_id, "vm_name": "Second VM", "static_macs": ["020000000002"]},
+        ]
+        legacy_pins = {
+            "account_label": "First account",
+            "identity": {
+                "vm_id": first_id, "static_mac": "020000000001",
+                "guest_computer_name": "DESKTOP-AAAAAAA", "guest_username": "UserOne",
+            },
+        }
+        second_profile = {
+            "account_label": "Second account", "profile_name": "Second",
+            "vm": {"vm_id": second_id, "vm_name": "Second VM", "credential_ref": "second.xml", "rdp": {"port": 13390}},
+            "identity": {
+                "vm_id": second_id, "static_mac": "020000000002",
+                "guest_computer_name": "DESKTOP-BBBBBBB", "guest_username": "UserTwo",
+            },
+            "network": {"probe_ports": []},
+            "bridge": {"enabled": False},
+        }
+        valid_installed = {
+            "host": {
+                "locked_dir": str(self.base / "locked-first"),
+                "bridge_root": str(self.base / "bridge"),
+                "daemon_task_name": "\\firstdaemon",
+                "credential_xml": str(self.base / "first.xml"),
+                "operator_config_path": "",
+            },
+            "vm": {
+                "id": first_id, "name": "First VM",
+                "guest_computer_name": "DESKTOP-AAAAAAA", "guest_username": "UserOne",
+            },
+            "gateway": {"enabled": False},
+        }
+        self.enterContext(patch("backend.live_backend.HyperVAdapter.inventory", return_value=inventory))
+        backend = self.backend_with_manual_sampling()
+        api = BackendAPI(backend)
+
+        # Direct 1.1 -> 2-profile creation (enroll=True, enforce_pins=True) must reject unpinned enabled bridge.
+        unpinned = api.profile_create({
+            "profile_id": "second", "catalog_revision": 0,
+            "legacy_profile": legacy_pins, "profile": second_profile,
+        })
+        self.assertEqual(unpinned["error"]["code"], "CONFIG_INVALID")
+        self.assertIn("Bridge binding", unpinned["error"]["message"])
+        self.assertFalse(self.store.is_catalog)
+
+        # Even in an existing 1-profile v2.0 catalog, adding a 2nd profile verifies the non-target existing profile.
+        self.assertTrue(api.profile_create({"migrate": True, "catalog_revision": 0})["ok"])
+        self.assertTrue(api.profile_update({
+            "profile_id": "default", "catalog_revision": 1, "confirm_binding": True,
+            "profile": legacy_pins,
+        })["ok"])
+        rev = self.store.profile_list()["catalog_revision"]
+        still_unpinned = api.profile_create({
+            "profile_id": "second", "catalog_revision": rev, "profile": second_profile,
+        })
+        self.assertEqual(still_unpinned["error"]["code"], "CONFIG_INVALID")
+
+        with patch("backend.live_backend.installed_config", return_value=valid_installed):
+            self.assertTrue(api.profile_update({
+                "profile_id": "default", "catalog_revision": rev, "confirm_binding": True,
+                "profile": {"bridge": {"locked_dir": "locked-first"}},
+            })["ok"])
+        rev = self.store.profile_list()["catalog_revision"]
+        mismatched = {
+            **valid_installed,
+            "host": {**valid_installed["host"], "daemon_task_name": "\\otherdaemon"},
+        }
+        with patch("backend.live_backend.installed_config", return_value=mismatched):
+            rejected = api.profile_create({
+                "profile_id": "second", "catalog_revision": rev, "profile": second_profile,
+            })
+        self.assertEqual(rejected["error"]["code"], "CONFIG_INVALID")
+        self.assertEqual(len(self.store.profile_list()["profiles"]), 1)
+
+        with patch("backend.live_backend.installed_config", return_value=valid_installed):
+            created = api.profile_create({
+                "profile_id": "second", "catalog_revision": rev, "profile": second_profile,
+            })
+        self.assertTrue(created["ok"], created)
+        self.assertEqual([p["id"] for p in created["data"]["profiles"]], ["default", "second"])

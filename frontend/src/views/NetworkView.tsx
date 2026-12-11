@@ -24,7 +24,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { GlassPopover } from '../components/GlassPopover';
+import { ConfirmPopover, GlassPopover } from '../components/GlassPopover';
 import { GlassSegmented } from '../components/GlassSegmented';
 import type {
   CockpitSnapshot,
@@ -52,6 +52,7 @@ interface NetworkViewProps {
   onServiceAction: (id: string, action: 'inspect' | 'start' | 'stop') => void;
   onSaveConfig: (patch: Partial<EditableConfig>, message: string, epoch: string) => Promise<boolean>;
   onCopyText: (text: string, label: string) => void;
+  onImportError: (message: string) => void;
 }
 
 const EDITOR_MODE_OPTIONS: ReadonlyArray<{ value: ConfigEditorMode; label: React.ReactNode }> = [
@@ -71,6 +72,7 @@ export function NetworkView({
   onServiceAction,
   onSaveConfig: saveConfig,
   onCopyText,
+  onImportError,
 }: NetworkViewProps) {
   const { network, companion_services } = snapshot;
   const onSaveConfig = (patch: Partial<EditableConfig>, message: string) => saveConfig(patch, message, snapshotEpoch);
@@ -78,6 +80,7 @@ export function NetworkView({
   const lastChecked = Date.parse(network.last_checked_at);
 
   // Default to "AI-assisted fill" as requested
+  const [restartAnchor, setRestartAnchor] = useState<HTMLButtonElement | null>(null);
   const [editorMode, setEditorMode] = useState<ConfigEditorMode>('ai');
   const [aiRawText, setAiRawText] = useState('');
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -173,9 +176,7 @@ export function NetworkView({
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 1024 * 1024) {
-      setAiRawText('');
-      setEditorMode('ai');
-      setAiBubbleOpen(true);
+      onImportError('导入失败：JSON 文件超过 1 MiB。');
       e.target.value = '';
       return;
     }
@@ -285,8 +286,9 @@ export function NetworkView({
               <RefreshCw size={14} className={isVerifying ? 'spin' : undefined} />
               <span>{isVerifying ? '核验中…' : '立即核验出口'}</span>
             </button>
-            <button type="button" className="btn" onClick={() => {
-              if (!sharedGateway || window.confirm('重启共享网关会影响使用它的所有工作区。继续重启？')) onRestartGateway();
+            <button type="button" className="btn" onClick={(event) => {
+              if (sharedGateway) setRestartAnchor(event.currentTarget);
+              else onRestartGateway();
             }} disabled={isRestartingGw}>
               <RotateCcw size={14} className={isRestartingGw ? 'spin' : undefined} />
               <span>{isRestartingGw ? '重启中…' : '重启网关'}</span>
@@ -294,6 +296,16 @@ export function NetworkView({
           </div>
         </div>
 
+        <ConfirmPopover
+          open={restartAnchor !== null}
+          anchorEl={restartAnchor}
+          onClose={() => setRestartAnchor(null)}
+          onConfirm={onRestartGateway}
+          title="重启共享网关？"
+          description="重启会影响使用该网关的所有工作区。"
+          confirmLabel="确认重启"
+          disabled={isRestartingGw}
+        />
         <div className="topology-strip">
           <div className="hop-node">
             <span className="card-sub">1. 宿主机网关</span>

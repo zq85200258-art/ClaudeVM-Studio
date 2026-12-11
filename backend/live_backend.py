@@ -1,6 +1,5 @@
 """Live state, with slow probes isolated from snapshot and layout calls."""
 
-from contextlib import nullcontext
 from copy import deepcopy
 from random import uniform
 from threading import Event, Lock, RLock, Thread
@@ -16,14 +15,11 @@ from .adapters.services import ServiceAdapter
 from .adapters.windows import restart_task
 from .common import BackendError, as_dict, iso_utc, parse_time, read_json, read_telemetry
 from .config_store import (
-    _catalog_collisions, canonical_host, canonical_ip, canonical_mac, canonical_path, canonical_task,
+    VM_IDENTITY, _catalog_collisions, canonical_host, canonical_ip, canonical_mac, canonical_path, canonical_task,
 )
 from .isolation_audit import AuditBinding, AuditOperation, changed, inspect_isolation, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, with_rdp
-
-
-VM_IDENTITY = ("provider", "vm_id", "vm_name", "computer_name")
 
 
 class LiveBackend:
@@ -121,7 +117,7 @@ class LiveBackend:
     def _publish(self, section, value, section_generation, *, bridge_adapter=None, restarted=False, profile_gen=None):
         value = deepcopy(value)
         with self._state_lock:
-            if (section_generation != self._generations[section]
+            if (self._switching or section_generation != self._generations[section]
                     or profile_gen is not None and profile_gen != self._profile_gen):
                 return False
             if section == "vm":
@@ -143,21 +139,32 @@ class LiveBackend:
             self._state.commit(**{section: value})
             return True
 
-    def _publish_rdp(self, status, seq=None, *, profile_gen=None):
+    def _publish_rdp(self, status, seq=None, *, profile_gen=None, unchanged_since=None):
         status = dict(status)
         stamped = status.pop("_seq", None)
         if seq is None:
             seq = stamped
         with self._state_lock:
             if ((profile_gen is not None and profile_gen != self._profile_gen)
-                    or (seq is not None and seq <= self._rdp_seq)):
+                    or (seq is not None and seq <= self._rdp_seq)
+                    or (unchanged_since is not None and unchanged_since != self._rdp_seq)):
                 return (self._rdp or disconnected_layout()).copy()
             vm = with_rdp(self._snapshot["vm"], status)
             if seq is not None:
                 self._rdp_seq = seq
+            elif unchanged_since is not None:
+                self._rdp_seq += 1
             self._rdp = status
             self._state.commit(vm=vm)
             return status.copy()
+
+    def _publish_rdp_failure(self, message, generation, previous_seq):
+        tainted = isinstance(self.dock, RdpDock) and self.dock.tainted
+        seq = self.dock._next_status_seq() if isinstance(self.dock, RdpDock) else None
+        self._publish_rdp(
+            {**disconnected_layout(), "connection_state": -1, "status_text": message},
+            seq, profile_gen=generation, unchanged_since=None if tainted else previous_seq,
+        )
 
     def _work(self):
         while not self._stopped.is_set():
@@ -168,12 +175,13 @@ class LiveBackend:
                 route = self._route_generation
                 telemetry_scope = self._telemetry_scope
                 adapter = self._bridge_adapter
+                profile_gen = self._profile_gen
             if not demo:
                 if self._blocks["bridge"].acquire(blocking=False):
                     try:
                         result = adapter.snapshot()
                         if not self._stopped.is_set():
-                            self._publish("bridge", result, generations["bridge"], bridge_adapter=adapter)
+                            self._publish("bridge", result, generations["bridge"], bridge_adapter=adapter, profile_gen=profile_gen)
                     except Exception:
                         pass
                     finally:
@@ -191,6 +199,7 @@ class LiveBackend:
             with self._state_lock:
                 config, base, demo = self._config, self._path.parent, self._demo
                 generations = self._generations.copy()
+                profile_gen = self._profile_gen
                 auto = self._deep_pending or (self._trace_due is not None and monotonic() >= self._trace_due)
             if not demo:
                 if auto:
@@ -210,7 +219,7 @@ class LiveBackend:
                     try:
                         result = inspect(config, base)
                         if not self._stopped.is_set() and (section != "vm" or not block.locked()):
-                            self._publish(section, result, generations[section])
+                            self._publish(section, result, generations[section], profile_gen=profile_gen)
                     except Exception:
                         pass
                     finally:
@@ -289,7 +298,7 @@ class LiveBackend:
         if self._demo and not enforce_pins:
             return
         base = self.store.write_base
-        resolved = {}
+        resolved, credentials = {}, {}
         try:
             inventory = HyperVAdapter.inventory()
         except BackendError:
@@ -302,7 +311,7 @@ class LiveBackend:
             if not enforce_pins and not target:
                 continue
             installed = None
-            if target or enroll:
+            if target or enroll or enforce_pins:
                 try:
                     installed = self._read_selected_bridge(item, base, strict=enforce_pins, enroll=enroll)
                 except BackendError:
@@ -324,6 +333,8 @@ class LiveBackend:
                 raise BackendError("CONFIG_INVALID", "The static MAC pin must select exactly one VM adapter.")
             if installed is not None:
                 guest = installed["vm"]
+                if installed.get("host"):
+                    credentials[item["id"]] = canonical_path(installed["host"]["credential_xml"], base)
                 if (guest["id"] and str(UUID(guest["id"])) != guid
                         or guest["name"].casefold() != binding["vm_name"].casefold()):
                     raise BackendError("CONFIG_INVALID", "The Bridge VM does not match the selected VM.")
@@ -342,11 +353,18 @@ class LiveBackend:
                     or not vm["credential_ref"] or not item["account_label"]):
                 raise BackendError("CONFIG_INVALID", "Enroll the VM, guest, credential reference and account pins before adding live profiles.")
             resolved[item["id"]] = binding
+        for item in catalog["profiles"]:
+            locked = canonical_path(item["bridge"]["locked_dir"], base)
+            if item["bridge"]["enabled"] and locked and any(
+                key != item["id"] and (path == locked or path.startswith(locked + "/"))
+                for key, path in credentials.items()
+            ):
+                raise BackendError("CONFIG_INVALID", "A Bridge credential export is inside another locked directory.")
         _catalog_collisions(catalog["profiles"], base, resolved)
 
     def get_config(self):
-        with self._action_lock:
-            return self.store.current(include_sampling=False)[0]
+        with self._state_lock:
+            return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
 
     def save_config(self, patch):
         with self._action_lock:
@@ -365,7 +383,7 @@ class LiveBackend:
                 raise changed()
             if binding.demo:
                 return report()
-            if self._audit_operation is not None:
+            if self._audit_operation is not None and not self._audit_operation.retired:
                 raise BackendError("AUDIT_BUSY", "An isolation audit is already running.")
             operation = self._audit_operation = AuditOperation()
             generation = self._profile_gen
@@ -380,11 +398,13 @@ class LiveBackend:
                 return result
         finally:
             with self._state_lock:
-                self._audit_operation = None
+                operation.release()
+                if operation.retired:
+                    self._audit_operation = None
 
     def studio_cancel_audit(self):
         with self._state_lock:
-            if self._audit_operation is None or self._audit_operation.reason is not None:
+            if self._audit_operation is None or self._audit_operation.released or self._audit_operation.reason is not None:
                 return {"cancelled": False}
             self._audit_operation.cancel()
             return {"cancelled": True}
@@ -401,16 +421,18 @@ class LiveBackend:
         with self._state_lock:
             self._switching = True
             self._profile_gen += 1
+            self._restarting = False
             self._invalidate_route()
+            generation, previous_seq = self._profile_gen, self._rdp_seq
             if self._audit_operation is not None:
                 self._audit_operation.cancel("PROFILE_CHANGED")
         try:
             if self._desktop:
                 self.dock.quiesce()
         except Exception:
-            self._publish_rdp({**disconnected_layout(), "connection_state": -1, "status_text": "RDP detach failed"})
+            self._publish_rdp_failure("RDP detach failed", generation, previous_seq)
             raise BackendError("NATIVE_RDP_FAILED", "The previous desktop did not acknowledge detachment.") from None
-        self._publish_rdp(disconnected_layout())
+        self._publish_rdp(self.dock._disconnected() if isinstance(self.dock, RdpDock) else disconnected_layout())
 
     def _resume_profile(self):
         config, path, demo = self.store.current()
@@ -432,13 +454,24 @@ class LiveBackend:
             self._snapshot = self._state.values
             self._bridge_adapter = adapter
             self._bridge_sample = self._rdp = None
+            self._rdp_seq = 0
             self._route_ports = self._telemetry_generation = None
             self._invalidate_route()
             self._switching = False
             if not demo and config["network"]["trace_url"]:
+                self._deep_pending = True
                 self._schedule_trace()
         self._wake.set()
         self._medium_wake.set()
+
+    def _clear_pending_binding(self):
+        self._candidate_bridge = None
+        with self._state_lock:
+            if self._switching:
+                self._switching = False
+                self._deep_pending = not self._demo and bool(self._config["network"]["trace_url"])
+                self._wake.set()
+                self._medium_wake.set()
 
     def catalog_action(self, operation, revision, **options):
         with self._action_lock:
@@ -458,39 +491,28 @@ class LiveBackend:
                 self._quiesce_profile(candidate, previous)
 
             try:
-                with self._blocks["bridge"]:
-                    edited = self.store.catalog_edit(operation, revision, verify=verify,
-                                                     before_commit=before_commit, **options)
-                    if edited and (self._switching or not was_catalog):
-                        self._resume_profile()
-                    elif edited:
-                        self._apply_saved_config(self.store.current()[0])
+                edited = self.store.catalog_edit(operation, revision, verify=verify,
+                                                 before_commit=before_commit, **options)
+                if edited and (self._switching or not was_catalog):
+                    self._resume_profile()
+                elif edited:
+                    self._apply_saved_config(self.store.current()[0])
             finally:
-                self._candidate_bridge = None
-                with self._state_lock:
-                    self._switching = False
+                self._clear_pending_binding()
             return self.snapshot() if operation == "switch" else self.store.profile_list()
 
-    def _save_config(self, patch, *, preserve_bridge=False, bridge_fenced=False):
-        def before_commit(candidate, previous):
-            if any(candidate["vm"][field] != previous["vm"][field] for field in VM_IDENTITY):
-                raise BackendError("CONFIRM_BINDING_REQUIRED", "Edit VM identity from the profile editor.")
-            self._quiesce_profile(candidate, previous)
-
+    def _save_config(self, patch, *, preserve_bridge=False):
         try:
-            with self._blocks["bridge"] if self._catalog_bound and not bridge_fenced else nullcontext():
-                config = self.store.save(
-                    patch, verify=self._verify_catalog,
-                    before_commit=before_commit if self._catalog_bound else None,
-                )
-                if self._switching:
-                    self._resume_profile()
-                    return self.store.current(include_sampling=False)[0]
-                return self._apply_saved_config(config, preserve_bridge=preserve_bridge)
+            config = self.store.save(
+                patch, verify=self._verify_catalog,
+                before_commit=self._quiesce_profile if self._catalog_bound else None,
+            )
+            if self._switching:
+                self._resume_profile()
+                return self.get_config()
+            return self._apply_saved_config(config, preserve_bridge=preserve_bridge)
         finally:
-            self._candidate_bridge = None
-            with self._state_lock:
-                self._switching = False
+            self._clear_pending_binding()
 
     def _apply_saved_config(self, config, *, preserve_bridge=False):
         _, path, demo = self.store.current()
@@ -499,10 +521,12 @@ class LiveBackend:
         rdp_config_changed = any(config["vm"][field] != self._config["vm"][field] for field in ("credential_ref", "rdp"))
         if self._desktop and (vm_target_changed or rdp_config_changed):
             with self._blocks["vm"]:
+                with self._state_lock:
+                    generation, previous_seq = self._profile_gen, self._rdp_seq
                 try:
-                    self._publish_rdp(self.dock.disconnect())
+                    self._publish_rdp(self.dock.disconnect(), profile_gen=generation)
                 except BackendError:
-                    self._publish_rdp({"connection_state": -1, "status_text": "RDP disconnect failed", "resolution": ""})
+                    self._publish_rdp_failure("RDP disconnect failed", generation, previous_seq)
         fresh = snapshot_for(config, path.name, "live")
         audit_binding = AuditBinding.from_store(self.store)
         with self._state_lock:
@@ -534,6 +558,7 @@ class LiveBackend:
             schedule_changed = config["sampling"] != self._config["sampling"]
             self._config, self._path, self._demo = config, path, demo
             if route_changed:
+                self._restarting = False
                 fresh["network"] = network_snapshot(config["network"])
                 self._invalidate_route()
                 self._route_ports = None
@@ -552,17 +577,24 @@ class LiveBackend:
             config, base, _, _ = self._current(require_local=True)
             vm_config = config["vm"]
             adapter = HyperVAdapter(vm_config)
-            adapter.power("start")
+            self._begin_vm_action()
+            try:
+                adapter.power("start")
+            finally:
+                self._wake.set()
+                self._medium_wake.set()
             rdp = vm_config["rdp"]
             deadline = monotonic() + 8
             while not tcp_open(rdp["host"], rdp["port"]):
                 if monotonic() >= deadline:
                     self._wake.set()
+                    self._medium_wake.set()
                     raise BackendError("VM_OFFLINE", "The VM's RDP relay did not become reachable.")
                 sleep(0.25)
             status = self._connect_dock(vm_config, base)
             status = self._publish_rdp(status)
             self._wake.set()
+            self._medium_wake.set()
             if status["connection_state"] == 0:
                 return {"status": "disconnected", "message": "The desktop RDP session is unavailable."}
             return connect_result(status)
@@ -575,7 +607,11 @@ class LiveBackend:
 
     def vm_disconnect(self):
         with self._action_lock, self._blocks["vm"]:
-            self._publish_rdp(self.dock.disconnect())
+            with self._state_lock:
+                if self._switching:
+                    raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
+                generation = self._profile_gen
+            self._publish_rdp(self.dock.disconnect(), profile_gen=generation)
             return {"status": "disconnected"}
 
     def _begin_vm_action(self):
@@ -626,15 +662,14 @@ class LiveBackend:
                 self._state.require_epoch(layout.get("expected_snapshot_epoch"))
             if self._switching:
                 raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
-            generation = self._profile_gen
+            generation, previous_seq = self._profile_gen, self._rdp_seq
             if isinstance(self.dock, RdpDock):
                 layout = {**layout, "_generation": self.dock.layout_generation}
         try:
             status = self.dock.update_layout(layout)
         except BackendError as exc:
             if exc.code == "NATIVE_RDP_FAILED":
-                self._publish_rdp({**disconnected_layout(), "connection_state": -1,
-                                   "status_text": "RDP layout failed"}, profile_gen=generation)
+                self._publish_rdp_failure("RDP layout failed", generation, previous_seq)
             raise
         with self._state_lock:
             if generation != self._profile_gen:
@@ -653,6 +688,8 @@ class LiveBackend:
             with self._state_lock:
                 if self._catalog_bound:
                     self._state.require_epoch(expected_snapshot_epoch)
+                if self._switching:
+                    raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
             return self.dock.set_fullscreen(enabled, dark=dark, animate=animate)
 
     def _invalidate_route(self):
@@ -736,7 +773,7 @@ class LiveBackend:
         reachable = all(port["open"] for port in sample["ports"] if port["id"] in ("socks", "vm_relay"))
         expected_ip, expected_country = sample["expected_exit_ip"], sample["expected_country"]
         sample["exit_verified"] = bool(
-            reachable and sample["actual_exit_ip"]
+            reachable and sample["actual_exit_ip"] and (expected_ip or expected_country)
             and (not expected_ip or adapter._same_ip(sample["actual_exit_ip"], expected_ip))
             and (not expected_country or sample["actual_country"] == expected_country)
         )
@@ -783,9 +820,8 @@ class LiveBackend:
                 self._invalidate_route()
             opened = changed and any(state and not before.get(key) for key, state in ports.items())
             if adapter.config["trace_url"] and (opened or generation_changed):
-                if self._trace is None or self._trace():
-                    self._deep_pending = True
-                    self._medium_wake.set()
+                self._deep_pending = True
+                self._medium_wake.set()
             if telemetry is not None:
                 sample = self._apply_gateway_telemetry(adapter, sample, telemetry)
                 if self._trace_result is not None:
@@ -815,7 +851,7 @@ class LiveBackend:
                 sample = {**sample, "last_checked_at": current["last_checked_at"], "latency_ms": current["latency_ms"]}
             self._state.commit(network=sample)
 
-    def _run_trace(self, *, automatic=False, after_restart=False, profile_gen=None):
+    def _run_trace(self, *, automatic=False, after_restart=False, profile_gen=None, section_generation=None):
         acquired = self._trace_slot.acquire(False) if automatic else self._trace_slot.acquire(timeout=6)
         if not acquired:
             if automatic:
@@ -823,7 +859,8 @@ class LiveBackend:
             raise BackendError("GATEWAY_TIMEOUT", "The previous gateway check is still stopping.")
         try:
             with self._state_lock:
-                if profile_gen is not None and (profile_gen != self._profile_gen or self._switching):
+                if (profile_gen is not None and (profile_gen != self._profile_gen or self._switching)
+                        or section_generation is not None and section_generation != self._generations["network"]):
                     raise BackendError("PROFILE_CHANGED", "The active profile changed. Refresh and try again.")
                 if self._switching:
                     return None
@@ -849,7 +886,8 @@ class LiveBackend:
             else:
                 result = prober.probe(cancelled=token)
             with self._state_lock:
-                if profile_gen is not None and (profile_gen != self._profile_gen or self._switching):
+                if (profile_gen is not None and (profile_gen != self._profile_gen or self._switching)
+                        or section_generation is not None and section_generation != self._generations["network"]):
                     raise BackendError("PROFILE_CHANGED", "The active profile changed. Refresh and try again.")
                 if token() or generation != self._route_generation:
                     return deepcopy(self._snapshot["network"])
@@ -878,42 +916,57 @@ class LiveBackend:
             profile_gen = self._profile_gen
         return self._run_trace(profile_gen=profile_gen)
 
+    def _section_binding(self, section):
+        # Caller holds the state lock and this section's action lock.
+        if self._switching:
+            raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
+        if self._demo:
+            raise BackendError("CONFIG_INVALID", "Save a local profile before using live adapters.")
+        return self._config[section], self._path.parent, self._generations[section], self._profile_gen
+
     def network_restart_gateway(self):
-        with self._action_lock, self._blocks["network"]:
-            config, base, _, _ = self._current("network", require_local=True)
-            adapter = EgressAdapter(config["network"], base)
+        with self._blocks["network"]:
             with self._state_lock:
+                config, base, section_generation, profile_gen = self._section_binding("network")
+                adapter = EgressAdapter(config, base)
                 self._restarting = True
                 self._invalidate_route()
                 self._route_ports = None
                 self._state.commit(network=network_snapshot(adapter.config))
             try:
                 adapter.restart()
-                return self._run_trace(after_restart=True)
+                return self._run_trace(after_restart=True, profile_gen=profile_gen, section_generation=section_generation)
             finally:
                 with self._state_lock:
-                    self._restarting = False
-                    self._route_generation += 1
+                    if profile_gen == self._profile_gen and section_generation == self._generations["network"]:
+                        self._restarting = False
+                        self._route_generation += 1
                 self._wake.set()
+                self._medium_wake.set()
 
     def service_action(self, service_id, action):
-        with self._action_lock, self._blocks["companion_services"]:
-            config, base, section_generation, _ = self._current("companion_services", require_local=True)
-            service = next((s for s in config["companion_services"] if s["id"] == service_id), None)
+        with self._blocks["companion_services"]:
+            with self._state_lock:
+                config, base, section_generation, profile_gen = self._section_binding("companion_services")
+                services = self._snapshot["companion_services"]
+            service = next((s for s in config if s["id"] == service_id), None)
             if service is None:
                 raise BackendError("NOT_FOUND", "The companion service was not found.")
             result = ServiceAdapter(service, base).action(action)
-            services = self.snapshot()["companion_services"]
-            self._publish("companion_services", [result if s["id"] == service_id else s for s in services], section_generation)
+            if not self._publish("companion_services", [result if s["id"] == service_id else s for s in services],
+                                 section_generation, profile_gen=profile_gen):
+                raise BackendError("PROFILE_CHANGED", "The companion service binding changed during the action.")
             return result
 
     def _bridge_action(self, operation):
-        with self._action_lock, self._blocks["bridge"]:
-            config, base, section_generation, _ = self._current("bridge", require_local=True)
-            adapter = self._bridge_adapter
+        with self._blocks["bridge"]:
+            with self._state_lock:
+                _, _, section_generation, profile_gen = self._section_binding("bridge")
+                adapter = self._bridge_adapter
             operation(adapter)
             result = adapter.snapshot()
-            self._publish("bridge", result, section_generation, bridge_adapter=adapter)
+            if not self._publish("bridge", result, section_generation, bridge_adapter=adapter, profile_gen=profile_gen):
+                raise BackendError("PROFILE_CHANGED", "The Bridge binding changed during the action.")
             return result
 
     def bridge_reset_breaker(self):
@@ -928,10 +981,8 @@ class LiveBackend:
     def bridge_refresh_quota(self):
         with self._blocks["bridge"]:
             with self._state_lock:
-                if self._demo:
-                    raise BackendError("CONFIG_INVALID", "Save a local profile before using live adapters.")
-                adapter, section_generation = self._bridge_adapter, self._generations["bridge"]
-                profile_gen = self._profile_gen
+                _, _, section_generation, profile_gen = self._section_binding("bridge")
+                adapter = self._bridge_adapter
             status_path = adapter._state_path("status_file")
             request_path = status_path.parent / "quota_refresh_request.json"
             adapter._writable(request_path)
@@ -945,13 +996,17 @@ class LiveBackend:
             with self._state_lock:
                 if profile_gen != self._profile_gen or section_generation != self._generations["bridge"]:
                     raise BackendError("PROFILE_CHANGED", "The Bridge binding changed during refresh.")
-        result = adapter.snapshot()
-        if not self._publish("bridge", result, section_generation, bridge_adapter=adapter, profile_gen=profile_gen):
-            raise BackendError("PROFILE_CHANGED", "The Bridge binding changed during refresh.")
-        return result
+        with self._blocks["bridge"]:
+            with self._state_lock:
+                if profile_gen != self._profile_gen or section_generation != self._generations["bridge"]:
+                    raise BackendError("PROFILE_CHANGED", "The Bridge binding changed during refresh.")
+            result = adapter.snapshot()
+            if not self._publish("bridge", result, section_generation, bridge_adapter=adapter, profile_gen=profile_gen):
+                raise BackendError("PROFILE_CHANGED", "The Bridge binding changed during refresh.")
+            return result
 
     def bridge_update_plan_settings(self, plan, *, effort=None, effort_revision=None):
-        with self._action_lock, self._blocks["bridge"]:
+        with self._blocks["bridge"], self._action_lock:
             patch = {"plan": plan} if plan else {}
             if effort is not None:
                 if self._bridge_adapter.effort_bound:
@@ -961,7 +1016,7 @@ class LiveBackend:
                 else:
                     patch["default_effort"] = effort
             if patch:
-                config = self._save_config({"bridge": patch}, preserve_bridge=True, bridge_fenced=True)
+                config = self._save_config({"bridge": patch}, preserve_bridge=True)
             else:
                 config, _, _, _ = self._current("bridge")
             _, base, section_generation, _ = self._current("bridge")

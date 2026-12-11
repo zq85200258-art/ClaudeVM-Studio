@@ -31,8 +31,8 @@
 In `pywebview` on Windows (WinForms + WebView2), `NativeRdpHost` is a native WinForms child control positioned **above** the WebView2 rendering surface.
 
 - **Rule 1**: HTML elements (modals, dropdowns, popovers, toasts) **cannot** float over the native RDP HWND while `visible = true`.
-- **Rule 2**: Whenever the user switches away from the `Desktop` tab, opens any modal/drawer/sheet, or minimizes the window, the frontend MUST call `update_rdp_layout({ visible: false, hidden: true, ... })` immediately so the native RDP HWND hides cleanly before the Liquid Glass overlay animates in.
-- **Rule 3**: On the `Desktop` view, the floating glass sidebar and top status capsule live strictly outside the RDP stage container rect; the RDP container's CSS border-radius (`20px`) is passed to `NativeRdpHost.RoundCorners(radius)` (scaled by DPI).
+- **Rule 2**: Whenever the user switches away from the `Desktop` tab, opens any modal/drawer/sheet, or minimizes the window, the frontend MUST call `update_rdp_layout({ visible: false, hidden: true, ... })` immediately. For popovers, set `require_hidden_ack: true` and wait for `hidden_ack: true` before showing the overlay. For a 2.0 catalog, include the current `expected_snapshot_epoch` on layout and fullscreen requests.
+- **Rule 3**: On the `Desktop` view, the floating glass sidebar and top status capsule live strictly outside the RDP stage container rect; the RDP container's CSS border-radius (`21px`) is passed to `NativeRdpHost.RoundCorners(radius)` (scaled by DPI).
 
 ## 3. Open-Source Security & Privacy Boundaries
 

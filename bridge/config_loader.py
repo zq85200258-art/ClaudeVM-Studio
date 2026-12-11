@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import ntpath
 from copy import deepcopy
 import ipaddress
 import json
@@ -135,17 +136,20 @@ def trace_url(value):
     try:
         url = urlsplit(value)
         host = url.hostname.removesuffix(".")
-        if url.port == 0 or host == "localhost" or host.endswith(".local"):
+        if url.port == 0 or host == "localhost" or host.endswith((".local", ".localhost")):
             return False
         try:
             address = ipaddress.ip_address(url.hostname)
         except ValueError:
-            return len(host) <= 253 and all(
+            return "." in host and len(host) <= 253 and all(
                 re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split(".")
             ) and not re.fullmatch(r"(?:(?:0x[0-9a-f]+|[0-9]+)\.)*(?:0x[0-9a-f]+|[0-9]+)", host)
-        if address.version == 6 and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        return address.is_global and not address.is_multicast
+        if address.version == 6:
+            if address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
+            elif address.is_reserved or address in ipaddress.IPv6Network("2001:db8::/32"):
+                return False
+        return address.is_global and not address.is_multicast and not address.is_reserved
     except ValueError:
         return False
 
@@ -187,7 +191,7 @@ def _validate_types(config, schema, location=""):
             raise ValueError(f"Invalid Bridge string at {name}")
 
 
-def validate_config(config, *, installed=False):
+def validate_config(config, *, installed=False, other_locked_dirs=()):
     _validate_types(config, DEFAULT_CONFIG)
     vm, host, gateway = (config[key] for key in ("vm", "host", "gateway"))
     task_parts(host["daemon_task_name"])
@@ -199,6 +203,9 @@ def validate_config(config, *, installed=False):
         raise ValueError("Expected a VM ID or exact name")
     if vm["id"] and not UUID(vm["id"]).int:
         raise ValueError("Expected a nonzero VM ID")
+    if installed and (vm["name"].casefold() in {"claude-sandbox-vm", "example vm"}
+                      or vm["guest_username"].casefold() == "claudeuser"):
+        raise ValueError("Replace the example VM name and guest username")
     for key in ("guest_computer_name", "guest_username"):
         if installed and key == "guest_computer_name" and vm[key].casefold() == "workstation-01":
             raise ValueError("Replace the example guest computer name")
@@ -217,6 +224,15 @@ def validate_config(config, *, installed=False):
     for key in ("bridge_root", "locked_dir", "credential_xml", "python_exe"):
         if not safe_path(host[key], absolute=(installed or key == "locked_dir")):
             raise ValueError(f"Invalid host path {key}")
+    credential = PureWindowsPath(host["credential_xml"])
+    if credential.suffix.casefold() != ".xml" or credential.name.casefold() in {
+        "vm-cred.dpapi", "entropy.bin", "install-recovery.json", "recovery.dpapi", "recovery.salt",
+    }:
+        raise ValueError("host.credential_xml must name a guest credential XML export")
+    credential = PureWindowsPath(ntpath.normpath(credential))
+    for directory in other_locked_dirs:
+        if credential.is_relative_to(PureWindowsPath(ntpath.normpath(directory))):
+            raise ValueError("The credential export belongs to another Bridge locked directory")
     if not safe_path(host["operator_config_path"], absolute=bool(host["operator_config_path"])):
         raise ValueError("Invalid operator configuration path")
     for key in ("status_file", "paused_file"):
@@ -224,6 +240,10 @@ def validate_config(config, *, installed=False):
             raise ValueError(f"Invalid gateway path {key}")
     if gateway["expected_exit_ip"]:
         address = ipaddress.ip_address(gateway["expected_exit_ip"])
+        if "%" in gateway["expected_exit_ip"]:
+            raise ValueError("Scoped exit IPs are forbidden")
+        if installed and address.version == 6 and address in ipaddress.IPv6Network("2001:db8::/32"):
+            raise ValueError("Replace the example exit IP")
         if installed and address.version == 4 and any(
             address in ipaddress.ip_network(block) for block in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
         ):
@@ -342,7 +362,7 @@ def load_config(
     return config
 
 
-def installed_config(path: Path) -> dict[str, Any]:
+def installed_config(path: Path, *, other_locked_dirs=()) -> dict[str, Any]:
     defaults_path = path.with_name("bridge.config.example.json")
     for candidate in (path, defaults_path):
         reject_reparse_chain(candidate)
@@ -351,7 +371,7 @@ def installed_config(path: Path) -> dict[str, Any]:
     if defaults != DEFAULT_CONFIG:
         raise ValueError("Staged defaults differ from the validator")
     config = config_from_overrides(_read_object(path))
-    validate_config(config, installed=True)
+    validate_config(config, installed=True, other_locked_dirs=other_locked_dirs)
     for key in ("bridge_root", "locked_dir", "python_exe"):
         candidate = Path(config["host"][key])
         reject_reparse_chain(candidate)

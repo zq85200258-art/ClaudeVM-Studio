@@ -10,13 +10,11 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from tempfile import NamedTemporaryFile
 from threading import RLock
 from time import monotonic, sleep
-from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from bridge.config_loader import EFFORT_LEVELS
+from bridge.config_loader import EFFORT_LEVELS, trace_url
 
 from .common import (
     MAX_JSON_BYTES, ROOT, BackendError, atomic_json, is_device_name, is_unsafe_path_str, read_json_bytes,
@@ -28,6 +26,7 @@ SECRET_KEYS = (
     "password", "passwd", "secret", "token", "apikey", "privatekey", "passphrase",
     "bearer", "cookie", "authorization",
 )
+VM_IDENTITY = ("provider", "vm_id", "vm_name", "computer_name")
 COMMAND_FIELDS = ("inspect_command", "start_command", "stop_command")
 BRIDGE_FILES = ("status_file", "call_history_file", "circuit_breaker_file", "sessions_file")
 PRIVATE_RDP_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -129,7 +128,7 @@ def choice(*values):
 
 def ip_address(value):
     try:
-        return value == "" or (string(value) and bool(ipaddress.ip_address(value)))
+        return value == "" or (string(value) and "%" not in value and bool(ipaddress.ip_address(value)))
     except ValueError:
         return False
 
@@ -181,37 +180,6 @@ def rdp_host(value):
     return address.is_loopback or any(address in net for net in PRIVATE_RDP_NETWORKS)
 
 
-def trace_url(value):
-    if value == "":
-        return True
-    if not isinstance(value, str) or not re.fullmatch(
-        r"https://(?:\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::[0-9]+)?(?:/[A-Za-z0-9/._~-]*)?",
-        value,
-        re.ASCII | re.IGNORECASE,
-    ):
-        return False
-    try:
-        url = urlsplit(value)
-        if url.port == 0:
-            return False
-        host = url.hostname
-        bare_host = host.removesuffix(".")
-        if bare_host == "localhost" or bare_host.endswith(".local"):
-            return False
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            return (
-                len(bare_host) <= 253 and all(DNS_LABEL.fullmatch(label) for label in bare_host.split("."))
-                and re.fullmatch(r"(?:(?:0x[0-9a-f]+|[0-9]+)\.)*(?:0x[0-9a-f]+|[0-9]+)", bare_host) is None
-            )
-        if address.version == 6 and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        return address.is_global and not address.is_multicast
-    except ValueError:
-        return False
-
-
 def command(value):
     if not isinstance(value, list) or not all(string(arg) for arg in value):
         return False
@@ -225,7 +193,11 @@ def command(value):
 
 PORT = integer(1, 65535)
 MEMORY = integer(1, 1_048_576)
-PORT_CONFIG = {"id": identifier, "label": nonempty, "host": nonempty, "port": PORT}
+def listener_host(value):
+    return nonempty(value) and value == value.strip() and "%" not in value
+
+
+PORT_CONFIG = {"id": identifier, "label": nonempty, "host": listener_host, "port": PORT}
 PRESET = {"id": identifier, "label": nonempty, "min_mb": MEMORY, "startup_mb": MEMORY, "max_mb": MEMORY}
 SERVICE = {
     "id": identifier, "name": nonempty, "description": string, "enabled": boolean,
@@ -459,12 +431,14 @@ MAX_REVISION = (1 << 53) - 1
 def canonical_ip(value):
     if not value:
         return ""
+    if "%" in value:
+        raise ValueError("Scoped addresses are forbidden.")
     address = ipaddress.ip_address(value)
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 def canonical_host(value):
-    host = value.removesuffix(".").casefold()
+    host = value.strip().removeprefix("[").removesuffix("]").removesuffix(".").casefold()
     if host == "localhost":
         return "127.0.0.1"
     try:
@@ -586,6 +560,10 @@ def _listeners_overlap(first, second):
     a, b = first[0], second[0]
     if a == b or "::" in (a, b):
         return True
+    if "localhost" in (a, b):
+        return a in {"localhost", "127.0.0.1", "::1", "0.0.0.0"} and b in {
+            "localhost", "127.0.0.1", "::1", "0.0.0.0",
+        }
     return "0.0.0.0" in (a, b) and not any(":" in value for value in (a, b))
 
 
@@ -625,7 +603,9 @@ def _catalog_collisions(profiles, base, resolved=None):
             ("SOCKS", next((port for port in network["probe_ports"] if port["id"] == "socks"), None)),
         ):
             if listener:
-                endpoint = (canonical_host(listener["host"]), listener["port"])
+                host = listener["host"]
+                endpoint = ("localhost" if host.casefold().removesuffix(".") == "localhost" else canonical_host(host),
+                            listener["port"])
                 endpoints = listeners.setdefault(kind, [])
                 if any(_listeners_overlap(endpoint, other) for other in endpoints):
                     _catalog_error(f"Profiles have overlapping {kind} listeners.")
@@ -682,7 +662,7 @@ def _disk_lock(destination):
         import msvcrt
 
         handle = _winapi.CreateFile(str(lock), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
-                                    0x3, 0, 4, 0x00200000, 0)
+                                    0x3, 0, 4, 0x00300000, 0)
         try:
             fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
         except OSError:
@@ -726,9 +706,7 @@ def _disk_lock(destination):
         os.close(fd)
 
 
-def _restrict_backup(path):
-    if os.name != "nt":
-        return
+def _restrict_backup(handle):
     import ctypes
     from ctypes import wintypes
 
@@ -748,10 +726,10 @@ def _restrict_backup(path):
         present, defaulted = wintypes.BOOL(), wintypes.BOOL()
         if not get_dacl(descriptor, ctypes.byref(present), ctypes.byref(acl), ctypes.byref(defaulted)):
             raise ctypes.WinError(ctypes.get_last_error())
-        set_security = advapi.SetNamedSecurityInfoW
-        set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, *([ctypes.c_void_p] * 4)]
+        set_security = advapi.SetSecurityInfo
+        set_security.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, *([ctypes.c_void_p] * 4)]
         set_security.restype = wintypes.DWORD
-        error = set_security(str(path), 1, 0x80000004, None, None, acl, None)
+        error = set_security(handle, 1, 0x80000004, None, None, acl, None)
         if error:
             raise ctypes.WinError(error)
     finally:
@@ -759,12 +737,27 @@ def _restrict_backup(path):
 
 
 def _backup_legacy(path, raw):
-    temp = None
+    temp = path.with_name(f".studio-backup-{uuid4().hex}.tmp")
+    created = False
     try:
-        with NamedTemporaryFile(dir=path.parent, prefix=".studio-backup-", suffix=".tmp", delete=False) as stream:
-            temp = Path(stream.name)
-        _restrict_backup(temp)
-        with temp.open("wb") as stream:
+        if os.name == "nt":
+            import _winapi
+            import msvcrt
+
+            handle = _winapi.CreateFile(
+                str(temp), _winapi.GENERIC_WRITE | 0x00040000, 0, 0, 1, 0x00300000, 0,
+            )
+            created = True
+            try:
+                _restrict_backup(handle)
+                fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+            except BaseException:
+                _winapi.CloseHandle(handle)
+                raise
+        else:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            created = True
+        with os.fdopen(fd, "wb") as stream:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
@@ -780,7 +773,7 @@ def _backup_legacy(path, raw):
             except FileExistsError:
                 sleep(0.001)
     finally:
-        if temp is not None:
+        if created:
             temp.unlink(missing_ok=True)
 
 
@@ -922,16 +915,13 @@ class ConfigStore:
         profile["bridge"]["locked_dir"] = locked
         return document
 
-    @contextmanager
-    def _writer(self, *, memory=False):
+    def _observe_disk(self, *, memory=False):
         if self._mock or memory:
-            yield self._disk_bytes
-            return
+            return self._disk_bytes
         try:
-            with _disk_lock(self._destination):
-                yield _read_optional(self._destination)
+            return _read_optional(self._destination)
         except (ImportError, OSError, ValueError, RecursionError):
-            raise BackendError("CONFIG_WRITE_FAILED", "The configuration could not be saved.") from None
+            raise BackendError("CONFIG_WRITE_FAILED", "The configuration could not be read.") from None
 
     @staticmethod
     def _conflict():
@@ -949,20 +939,30 @@ class ConfigStore:
             raw = serialized.replace("\n", os.linesep).encode("utf-8")
             if len(raw) > MAX_JSON_BYTES:
                 _catalog_error("The configuration exceeds the file size limit.")
-            # Comparing exact bytes also detects a missing file becoming present.
-            check()
-            if (observed is not None and candidate["schema_version"] == "2.0"
-                    and json.loads(observed.decode("utf-8-sig")).get("schema_version", "1.1") == "1.1"):
-                _backup_legacy(path, observed)
-            atomic_json(path, candidate, before_replace=check)
+            try:
+                with _disk_lock(path):
+                    # Comparing exact bytes also detects a missing file becoming present.
+                    check()
+                    if (observed is not None and candidate["schema_version"] == "2.0"
+                            and json.loads(observed.decode("utf-8-sig")).get("schema_version", "1.1") == "1.1"):
+                        _backup_legacy(path, observed)
+                    atomic_json(path, candidate, before_replace=check)
+            except (ImportError, OSError, ValueError, RecursionError):
+                raise BackendError("CONFIG_WRITE_FAILED", "The configuration could not be saved.") from None
             self._disk_bytes = raw
             self._source = path
         self._document = candidate
 
     def save(self, patch, *, include_sampling=True, verify=None, before_commit=None):
-        with self._lock, self._writer() as observed:
+        with self._lock:
+            observed = self._observe_disk()
             if observed != self._disk_bytes:
                 self._conflict()
+            proposed_vm = patch.get("vm")
+            if self.is_catalog and isinstance(proposed_vm, dict):
+                current_vm = _active(self._document)["vm"]
+                if any(key in proposed_vm and proposed_vm[key] != current_vm[key] for key in VM_IDENTITY):
+                    raise BackendError("CONFIRM_BINDING_REQUIRED", "Edit VM identity from the profile editor.")
             result = self.validate(patch)
             if not result["valid"]:
                 _catalog_error(result["errors"][0])
@@ -970,15 +970,16 @@ class ConfigStore:
             if self.is_catalog:
                 next_catalog = _normalize_catalog(self._patched_catalog(candidate), self._destination.parent)
                 previous, profile = _active(self._document), _active(next_catalog)
-                if _topology(previous) != _topology(profile) or self._source == self._example:
-                    if verify is not None:
-                        verify(next_catalog, profile, enforce_pins=len(next_catalog["profiles"]) > 1)
-                    if _topology(previous) != _topology(profile):
-                        if next_catalog["topology_revision"] >= MAX_REVISION:
-                            _catalog_error("The catalog revision is exhausted.")
-                        next_catalog["topology_revision"] += 1
-                        if before_commit is not None:
-                            before_commit(profile, previous)
+                topology_changed = _topology(previous) != _topology(profile)
+                enforce_pins = len(next_catalog["profiles"]) > 1
+                if verify is not None and (enforce_pins or topology_changed or self._source == self._example):
+                    verify(next_catalog, profile, enforce_pins=enforce_pins)
+                if topology_changed:
+                    if next_catalog["topology_revision"] >= MAX_REVISION:
+                        _catalog_error("The catalog revision is exhausted.")
+                    next_catalog["topology_revision"] += 1
+                    if before_commit is not None:
+                        before_commit(profile, previous)
                 candidate = next_catalog
             self._persist(candidate, observed)
             return self.current(include_sampling=include_sampling)[0]
@@ -987,94 +988,102 @@ class ConfigStore:
                      verify=None, before_commit=None, legacy_patch=None):
         with self._lock:
             memory = self._source == self._example
-            with self._writer(memory=memory) as observed:
-                disk = self._document
-                if observed != self._disk_bytes:
-                    if observed is None:
-                        self._conflict()
-                    try:
-                        disk = self._decode(observed)
-                    except (BackendError, ValueError, RecursionError):
-                        self._conflict()
-                    if not self.is_catalog or disk["schema_version"] != "2.0":
-                        self._conflict()
-                    if disk["topology_revision"] != self._document["topology_revision"]:
-                        raise BackendError("PROFILE_CHANGED", "The disk catalog changed. Reopen Studio.")
-                    if (disk["active_profile_id"] != self._document["active_profile_id"]
-                            or [(p["id"], _topology(p)) for p in disk["profiles"]] !=
-                               [(p["id"], _topology(p)) for p in self._document["profiles"]]):
-                        self._conflict()
-                legacy = disk["schema_version"] == "1.1"
-                actual_revision = 0 if legacy else disk["topology_revision"]
-                if type(revision) is not int or revision != actual_revision:
-                    raise BackendError("PROFILE_CHANGED", "The profile catalog changed. Refresh and try again.")
-                catalog = _promote(disk) if legacy else deepcopy(disk)
-                if legacy_patch is not None:
-                    if (not legacy or operation != "create" or not isinstance(legacy_patch, dict)
-                            or legacy_patch.keys() - {"account_label", "identity", "bridge"}
-                            or not isinstance(legacy_patch.get("bridge", {}), dict)
-                            or legacy_patch.get("bridge", {}).keys() - {"locked_dir"}
-                            or contains_secrets(legacy_patch)):
-                        _catalog_error("Legacy enrollment accepts account, identity and protected directory pins.")
-                    catalog["profiles"][0] = merge(_active(catalog), legacy_patch)
-                previous = deepcopy(_active(catalog))
-                profile = None
-                changed = True
-                if operation == "migrate":
-                    if not legacy:
+            observed = self._observe_disk(memory=memory)
+            disk = self._document
+            if observed != self._disk_bytes:
+                if observed is None:
+                    self._conflict()
+                try:
+                    disk = self._decode(observed)
+                except (BackendError, ValueError, RecursionError):
+                    self._conflict()
+                if not self.is_catalog or disk["schema_version"] != "2.0":
+                    self._conflict()
+                if disk["topology_revision"] != self._document["topology_revision"]:
+                    raise BackendError("PROFILE_CHANGED", "The disk catalog changed. Reopen Studio.")
+                if (disk["active_profile_id"] != self._document["active_profile_id"]
+                        or [(p["id"], _topology(p)) for p in disk["profiles"]] !=
+                           [(p["id"], _topology(p)) for p in self._document["profiles"]]):
+                    self._conflict()
+            legacy = disk["schema_version"] == "1.1"
+            actual_revision = 0 if legacy else disk["topology_revision"]
+            if type(revision) is not int or revision != actual_revision:
+                raise BackendError("PROFILE_CHANGED", "The profile catalog changed. Refresh and try again.")
+            catalog = _promote(disk) if legacy else deepcopy(disk)
+            if legacy_patch is not None:
+                if (not legacy or operation != "create" or not isinstance(legacy_patch, dict)
+                        or legacy_patch.keys() - {"account_label", "identity", "bridge"}
+                        or not isinstance(legacy_patch.get("bridge", {}), dict)
+                        or legacy_patch.get("bridge", {}).keys() - {"locked_dir"}
+                        or contains_secrets(legacy_patch)):
+                    _catalog_error("Legacy enrollment accepts account, identity and protected directory pins.")
+                catalog["profiles"][0] = merge(_active(catalog), legacy_patch)
+            previous = deepcopy(_active(catalog))
+            profile = None
+            changed = True
+            if operation == "migrate":
+                if not legacy:
+                    return False
+                profile = _active(catalog)
+            elif operation == "create":
+                if not profile_id(key) or not isinstance(patch, dict) or contains_secrets(patch):
+                    _catalog_error("The new profile is invalid.")
+                if any(p["id"] == key for p in catalog["profiles"]):
+                    _catalog_error("The profile ID already exists.")
+                profile = merge(_new_profile(key), patch)
+                if profile["id"] != key:
+                    _catalog_error("A profile ID cannot be changed.")
+                catalog["profiles"].append(profile)
+            else:
+                profile = self._find(catalog, key)
+                if operation == "switch":
+                    if key == catalog["active_profile_id"]:
                         return False
-                    profile = _active(catalog)
-                elif operation == "create":
-                    if not profile_id(key) or not isinstance(patch, dict) or contains_secrets(patch):
-                        _catalog_error("The new profile is invalid.")
-                    if any(p["id"] == key for p in catalog["profiles"]):
-                        _catalog_error("The profile ID already exists.")
-                    profile = merge(_new_profile(key), patch)
-                    if profile["id"] != key:
+                    catalog["active_profile_id"] = key
+                    changed = False
+                elif operation == "remove":
+                    if legacy or len(catalog["profiles"]) == 1 or key == catalog["active_profile_id"]:
+                        _catalog_error("The active or last profile cannot be removed.")
+                    catalog["profiles"].remove(profile)
+                    profile = None
+                elif operation == "update":
+                    if legacy or not isinstance(patch, dict) or contains_secrets(patch):
+                        _catalog_error("Migrate to a catalog before editing profile bindings.")
+                    original = profile
+                    profile = merge(original, patch)
+                    id_fields = [section for section in ("identity", "vm")
+                                 if isinstance(patch.get(section), dict) and "vm_id" in patch[section]]
+                    if len(id_fields) == 1:
+                        section = id_fields[0]
+                        other = "identity" if section == "vm" else "vm"
+                        if isinstance(profile[other], dict):
+                            profile[other]["vm_id"] = profile[section]["vm_id"]
+                    if key != profile["id"]:
                         _catalog_error("A profile ID cannot be changed.")
-                    catalog["profiles"].append(profile)
+                    if any(profile[field] != original[field] for field in ("identity", "vm")):
+                        proposed_vm = profile["vm"]
+                        if (profile["identity"] != original["identity"] or not isinstance(proposed_vm, dict)
+                                or any(proposed_vm.get(f) != original["vm"][f]
+                                       for f in ("provider", "vm_id", "vm_name", "computer_name"))):
+                            if not confirm_binding:
+                                raise BackendError("CONFIRM_BINDING_REQUIRED", "Confirm the VM identity edit.")
+                    catalog["profiles"][catalog["profiles"].index(original)] = profile
+                    changed = False
                 else:
-                    profile = self._find(catalog, key)
-                    if operation == "switch":
-                        if key == catalog["active_profile_id"]:
-                            return False
-                        catalog["active_profile_id"] = key
-                        changed = False
-                    elif operation == "remove":
-                        if legacy or len(catalog["profiles"]) == 1 or key == catalog["active_profile_id"]:
-                            _catalog_error("The active or last profile cannot be removed.")
-                        catalog["profiles"].remove(profile)
-                        profile = None
-                    elif operation == "update":
-                        if legacy or not isinstance(patch, dict) or contains_secrets(patch):
-                            _catalog_error("Migrate to a catalog before editing profile bindings.")
-                        original = profile
-                        profile = merge(original, patch)
-                        if key != profile["id"]:
-                            _catalog_error("A profile ID cannot be changed.")
-                        if any(profile[field] != original[field] for field in ("identity", "vm")):
-                            proposed_vm = profile["vm"]
-                            if (profile["identity"] != original["identity"] or not isinstance(proposed_vm, dict)
-                                    or any(proposed_vm.get(f) != original["vm"][f]
-                                           for f in ("provider", "vm_id", "vm_name", "computer_name"))):
-                                if not confirm_binding:
-                                    raise BackendError("CONFIRM_BINDING_REQUIRED", "Confirm the VM identity edit.")
-                        catalog["profiles"][catalog["profiles"].index(original)] = profile
-                        changed = False
-                    else:
-                        raise ValueError("Unknown catalog operation")
-                base = self._destination.parent
-                catalog = _normalize_catalog(catalog, base)
-                if profile is not None:
-                    profile = self._find(catalog, profile["id"])
-                    if verify is not None:
-                        verify(catalog, profile, enforce_pins=len(catalog["profiles"]) > 1)
-                if operation == "update":
-                    changed = _topology(original) != _topology(profile)
-                catalog["topology_revision"] = actual_revision + int(changed)
-                catalog = _normalize_catalog(catalog, base)
-                if before_commit is not None and (legacy or operation == "switch" or
-                        (operation == "update" and changed and key == catalog["active_profile_id"])):
-                    before_commit(_active(catalog), previous)
-                self._persist(catalog, observed, memory=memory)
-                return True
+                    raise ValueError("Unknown catalog operation")
+            base = self._destination.parent
+            catalog = _normalize_catalog(catalog, base)
+            if profile is not None:
+                profile = self._find(catalog, profile["id"])
+            enforce_pins = len(catalog["profiles"]) > 1
+            if verify is not None and (profile is not None or enforce_pins):
+                verify(catalog, profile or _active(catalog), enforce_pins=enforce_pins)
+            if operation == "update":
+                changed = _topology(original) != _topology(profile)
+            catalog["topology_revision"] = actual_revision + int(changed)
+            catalog = _normalize_catalog(catalog, base)
+            if before_commit is not None and (legacy or operation == "switch" or
+                    (operation == "update" and changed and key == catalog["active_profile_id"])):
+                before_commit(_active(catalog), previous)
+            self._persist(catalog, observed, memory=memory)
+            return True

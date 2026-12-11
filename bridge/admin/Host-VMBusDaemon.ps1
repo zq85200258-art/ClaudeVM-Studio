@@ -40,12 +40,16 @@ function Assert-NoReparsePath {
 }
 
 function Assert-TrustedPath {
-    param([string]$Path, [switch]$AncestorOnly, [switch]$AllowIngress)
+    param([string]$Path, [switch]$AncestorOnly, [switch]$AllowIngress, [string]$IngressParent)
     Assert-NoReparsePath $Path
     $rights = [Security.AccessControl.FileSystemRights]
-    $replacement = $rights::Delete -bor $rights::DeleteSubdirectoriesAndFiles -bor
-        $rights::ChangePermissions -bor $rights::TakeOwnership -bor $rights::WriteAttributes -bor $rights::WriteExtendedAttributes
-    $current = $Path
+    $genericWrite = [uint32]0x10000000 -bor [uint32]0x40000000 -bor [uint32]0x02000000
+    $replacement = [uint32]($rights::Delete -bor $rights::DeleteSubdirectoriesAndFiles -bor
+        $rights::ChangePermissions -bor $rights::TakeOwnership) -bor $genericWrite
+    $attributes = [uint32]($rights::WriteAttributes -bor $rights::WriteExtendedAttributes)
+    $dataWrite = [uint32]($rights::WriteData -bor $rights::AppendData)
+    $commonData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
+    $current = [IO.Path]::GetFullPath($Path)
     $leaf = -not $AncestorOnly
     while ($current) {
         $acl = Get-Acl -LiteralPath $current
@@ -55,11 +59,36 @@ function Assert-TrustedPath {
             throw "Untrusted path owner: $current"
         }
         $mask = $replacement
-        if ($leaf -and -not $AllowIngress) { $mask = $mask -bor $rights::WriteData -bor $rights::AppendData }
-        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq 'Allow' -and
-                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-                $rule.IdentityReference.Value -notin $trusted -and ($rule.FileSystemRights -band $mask)) {
+        if ($leaf -or $current.TrimEnd('\') -ine $commonData) { $mask = $mask -bor $attributes }
+        if ($leaf -and -not $AllowIngress) { $mask = $mask -bor $dataWrite }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        $ingress = ''
+        if (($leaf -and $AllowIngress) -or ($IngressParent -and $current -ieq $IngressParent)) {
+            # Recognize only the installer's explicit child delegation paired with directory access.
+            $delegates = @($rules | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and
+                $_.InheritanceFlags -eq 'None' -and $_.PropagationFlags -eq 'None' -and
+                $_.IdentityReference.Value -match '\AS-1-(?:5-21(?:-[0-9]+){4}|12-1(?:-[0-9]+){4})\z' -and
+                $_.FileSystemRights -in @(
+                    [Security.AccessControl.FileSystemRights]'ReadAndExecute, CreateFiles, Synchronize',
+                    [Security.AccessControl.FileSystemRights]'ReadAndExecute, CreateFiles, CreateDirectories, Synchronize')
+            })
+            if ($delegates.Count -eq 1) { $ingress = $delegates[0].IdentityReference.Value }
+        }
+        foreach ($rule in $rules) {
+            $sid = $rule.IdentityReference.Value
+            if ($rule.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
+            $inheritOnly = $rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly
+            if ($inheritOnly -and -not $leaf -and $sid -eq 'S-1-3-0') { continue }
+            $bits = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rule.FileSystemRights.value__), 0)
+            if ($inheritOnly) {
+                if ($sid -eq $ingress -and -not $rule.IsInherited -and $rule.PropagationFlags -eq 'InheritOnly' -and
+                    $rule.InheritanceFlags -in @('ObjectInherit', 'ContainerInherit, ObjectInherit') -and
+                    $bits -eq [uint32]($rights::Modify -bor $rights::Synchronize)) { continue }
+                if ($bits -band ($replacement -bor $attributes -bor $dataWrite)) {
+                    throw "Untrusted inheritable path write rights: $current"
+                }
+            } elseif ($bits -band $mask) {
                 throw "Untrusted path write or replacement rights: $current"
             }
         }
@@ -104,10 +133,11 @@ if ($BridgeRoot -ine (Get-CanonicalLocalPath $BridgeRoot)) { throw 'The data roo
 Assert-BridgeLayout $CredDir $null $BridgeRoot
 $layout = Get-DataLayout $BridgeRoot
 # Validate the protected roots without rejecting abandoned entries that maintenance must leave alone.
-foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp', 'Status')) {
+foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp')) {
     Assert-TrustedPath $layout[$name]
 }
 foreach ($name in @('State', 'Queued', 'Staged')) { Assert-TrustedPath $layout[$name] -AllowIngress }
+Assert-TrustedPath $layout.Status -IngressParent $layout.State
 Assert-ProtectedTree $layout.Logs
 foreach ($name in @('Queued', 'Running', 'State')) { Assert-PlainTree $layout[$name] }
 
@@ -150,8 +180,6 @@ $EffortLevels = @('auto', 'low', 'medium', 'high', 'xhigh', 'max')
 $GuestHelperBytes = [Convert]::ToBase64String([BridgeFileBoundary]::Read($GuestHelperSrc, 1048576).Bytes)
 $DefaultModel = $config.policy.default_model
 $taskKey = Split-ExactTask $config.host.daemon_task_name
-$mutexKey = ($taskKey.TaskPath + $taskKey.TaskName).ToUpperInvariant().Replace('\', '/')
-$MutexName = "Global\ClaudeVMBridgeDaemon-$mutexKey"
 $PollIntervalMs = 1500
 $HeartbeatIntervalSec = 15
 $GuestProbeIntervalSec = [int]$config.guest_sampling.health_interval_sec
@@ -263,6 +291,13 @@ function Clear-StaleAtomicTemps {
                 [IO.File]::Delete($entry.FullName)
                 $removed++
             } catch {}
+        }
+        foreach ($entry in Get-ChildItem -LiteralPath $StatusTempDir -Force -Directory -Filter 'job-*') {
+            if ($entry.Name -cnotmatch $ProducedJobIdPattern -or
+                ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $entry.LastWriteTimeUtc -gt $Now.AddHours(-1)) { continue }
+            try { Remove-ProtectedCapture $entry.FullName }
+            catch { Write-DaemonLog -Message 'Stale capture cleanup was unavailable.' -Level 'WARN' }
         }
         if ($removed) { Write-DaemonLog -Message "Removed $removed stale daemon JSON temporary file(s)." }
     } catch {
@@ -456,18 +491,34 @@ function Test-GatewayStatusFresh {
     return ($ageSec -le $MaxAgeSec -and $ageSec -ge -300)
 }
 
+function Get-GatewayProbeKey {
+    param($Probe)
+    $hostName = ([string]$Probe.host).Trim().Trim([char[]]'[]')
+    $address = $null
+    if ($hostName -ieq 'localhost') { $hostName = '127.0.0.1' }
+    if ([Net.IPAddress]::TryParse($hostName, [ref]$address)) { $hostName = $address.ToString() }
+    return ('{0}|{1}' -f $hostName.ToLowerInvariant(), $Probe.port)
+}
+
 function Get-GatewayRouteStatus {
     param($StatusObject)
     if (-not $StatusObject) { return }
+    if (-not $StatusObject.PSObject.Properties['Routes'] -and -not $StatusObject.PSObject.Properties['Route']) {
+        if ($StatusObject.State -eq 'Online' -and (Test-GatewayStatusFresh $StatusObject) -and
+            (New-VerifiedRoute ([string]$StatusObject.ExitIP) ([string]$StatusObject.Country) ([string]$StatusObject.Time))) {
+            return $StatusObject
+        }
+        return
+    }
     $records = if ($StatusObject.PSObject.Properties['Routes']) { @($StatusObject.Routes) } else { @($StatusObject) }
-    $expected = @($GatewayProbePorts | ForEach-Object { ('{0}|{1}' -f $_.host, $_.port).ToLowerInvariant() } | Sort-Object)
+    $expected = @($GatewayProbePorts | ForEach-Object { Get-GatewayProbeKey $_ } | Sort-Object)
     if ($expected.Count -eq 0) { return }
     $matched = @(
         foreach ($record in $records) {
             if (-not $record.Route) { continue }
             $binding = $record.Route
             if ($binding.VmId -and $binding.VmId -ine $VmId.ToString()) { continue }
-            $observed = @($binding.ProbePorts | ForEach-Object { ('{0}|{1}' -f $_.host, $_.port).ToLowerInvariant() } | Sort-Object)
+            $observed = @($binding.ProbePorts | ForEach-Object { Get-GatewayProbeKey $_ } | Sort-Object)
             if (($observed -join ';') -ceq ($expected -join ';')) { $record }
         }
     )
@@ -526,6 +577,7 @@ function Invoke-GuestRouteTrace {
     param($Session)
     return Invoke-DirectCommand -Session $Session -TimeoutMs 8000 -ArgumentList @($TraceUrl) -ScriptBlock {
         param([string]$Url)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
         $request = [Net.HttpWebRequest]::Create($Url)
         $request.Proxy = $null
         $request.AllowAutoRedirect = $false
@@ -580,8 +632,8 @@ function Get-VerifiedRoute {
             if (-not $ExistingSession -and $session) { Close-DirectSession $session }
         }
     }
-    if ($script:RouteTraceProof -and (Test-GatewayStatusFresh ([pscustomobject]$script:RouteTraceProof))) {
-        return $script:RouteTraceProof
+    if ($script:RouteReady -and $script:RouteTraceProof) {
+        return New-VerifiedRoute $script:RouteTraceProof.ip $script:RouteTraceProof.country ([DateTimeOffset]::UtcNow.ToString('o'))
     }
 }
 
@@ -673,7 +725,7 @@ function Get-VerifiedJob {
         if ($relative -isnot [string]) { throw 'Expected a relative staged file name.' }
         $source = Resolve-TransferPath $stagedRoot $relative
         $destination = Resolve-TransferPath $capturedFiles $relative
-        $sample = [BridgeFileBoundary]::Read($source, $remaining)
+        $sample = [BridgeFileBoundary]::ReadStaged($StagedDirRoot, $source, $remaining)
         $remaining -= $sample.Bytes.Length
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
         $stream = [IO.File]::Open($destination, 'CreateNew', 'Write', 'None')
@@ -732,7 +784,7 @@ function Stop-GuestClaudeOrphans {
         $session = Open-DirectSession -VmId $vm.Id -Credential $Credential
         Invoke-DirectCommand -Session $session -ScriptBlock {
             Get-CimInstance -ClassName Win32_Process -Filter "Name = 'claude.exe'" |
-                ForEach-Object { & taskkill.exe /F /PID $_.ProcessId /T 2>$null | Out-Null }
+                ForEach-Object { & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /F /PID $_.ProcessId /T 2>$null | Out-Null }
         } | Out-Null
     } catch {
         Write-DaemonLog -Message 'Guest process cleanup was unavailable.' -Level 'WARN'
@@ -1597,7 +1649,8 @@ function Invoke-QueuedJob {
             catch { Write-DaemonLog -Message 'Protected capture cleanup was unavailable.' -Level 'WARN' }
         }
         # The descriptor is a single validated protocol file in the protected running directory.
-        [IO.File]::Delete($runningPath)
+        try { [IO.File]::Delete($runningPath) }
+        catch { Write-DaemonLog -Message "Could not remove the running descriptor for $jobId." -Level 'WARN' }
     }
 }
 
@@ -1641,12 +1694,14 @@ function Invoke-RequestedUsageProbe {
     return $true
 }
 
-# Single-instance mutex
-$createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, $MutexName, [ref]$createdNew)
-if (-not $createdNew) {
-    $mutex.Dispose()
-    exit 0
+$daemonLockPath = Join-Path $CredDir 'daemon.lock'
+Assert-NoReparsePath $daemonLockPath
+if ([IO.File]::Exists($daemonLockPath)) { Assert-TrustedPath $daemonLockPath }
+try {
+    $daemonGuard = [IO.File]::Open($daemonLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch [IO.IOException] {
+    if (($_.Exception.HResult -band 0xffff) -in @(32, 33)) { exit 0 }
+    throw
 }
 
 try {
@@ -1696,8 +1751,11 @@ try {
         $queued = @(Get-ChildItem -LiteralPath $QueuedDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
         if ($queued.Count -gt 0 -and $cred) {
             foreach ($qf in $queued) {
-                $jobErr = Invoke-QueuedJob -QueuedFile $qf -Credential $cred
-                $lastError = $jobErr
+                try { $lastError = Invoke-QueuedJob -QueuedFile $qf -Credential $cred }
+                catch {
+                    $lastError = 'Queued job processing failed.'
+                    Write-DaemonLog -Message $lastError -Level 'ERROR'
+                }
                 Update-Heartbeat -DaemonState 'running' -LastError $lastError -Credential $cred -AfterJob:$script:PostJobNeedsUsage
                 $lastHeartbeat = [DateTime]::UtcNow
             }
@@ -1716,6 +1774,5 @@ try {
         Update-Heartbeat -DaemonState 'stopped' -LastError $lastError -Credential $null
     } catch {}
     Write-DaemonLog -Message 'Host-VMBusDaemon exiting.'
-    try { $mutex.ReleaseMutex() } catch {}
-    $mutex.Dispose()
+    $daemonGuard.Dispose()
 }

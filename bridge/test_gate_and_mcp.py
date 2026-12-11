@@ -160,6 +160,44 @@ class TestConfigLoader(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         config_loader.load_config(path, env={})
 
+    def test_credential_xml_rejects_non_xml_and_reserved_basenames(self) -> None:
+        for valid in (
+            r"C:\ProgramData\ClaudeVM-Bridge\guest-cred.xml",
+            r"C:\ProgramData\ClaudeVM-Bridge\GUEST-CRED.XML",
+            "guest-cred.xml",
+        ):
+            with self.subTest(valid=valid):
+                cfg = config_loader.config_from_overrides({"host": {"credential_xml": valid}})
+                self.assertEqual(cfg["host"]["credential_xml"], valid)
+
+        for invalid in (
+            "guest-cred.json",
+            "guest-cred.dpapi",
+            "guest-cred.txt",
+            "guest-cred",
+            "vm-cred.dpapi",
+            "entropy.bin",
+            "install-recovery.json",
+            "recovery.dpapi",
+            "recovery.salt",
+            r"C:\ProgramData\ClaudeVM-Bridge\vm-cred.dpapi",
+            r"C:\ProgramData\ClaudeVM-Bridge\entropy.bin",
+            r"C:\ProgramData\ClaudeVM-Bridge\install-recovery.json",
+            r"C:\ProgramData\ClaudeVM-Bridge\guest-cred.json",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                ValueError, "host.credential_xml must name a guest credential XML export"
+            ):
+                config_loader.config_from_overrides({"host": {"credential_xml": invalid}})
+
+        shared_cfg = config_loader.config_from_overrides(
+            {"host": {"credential_xml": r"C:\ProgramData\Other-Bridge\guest-cred.xml"}}
+        )
+        with self.assertRaisesRegex(ValueError, "belongs to another Bridge locked directory"):
+            config_loader.validate_config(
+                shared_cfg, other_locked_dirs=(r"C:\ProgramData\Other-Bridge",)
+            )
+
 
 class TestGateScanner(unittest.TestCase):
     def test_reparse_check_rejects_unreadable_paths_and_junction_attributes(self):
@@ -753,7 +791,12 @@ class TestMCPServer(unittest.TestCase):
                 server.claude_ask("Review the sample scheduler.", timeout_sec=30)
             daemon.join(timeout=5)
             self.assertEqual(captured[0]["model"], "sonnet")
-            self.assertEqual(run.call_args.args[0], ["schtasks.exe", "/Run", "/TN", r"\Example-Bridge-Task"])
+            expected_schtasks = (
+                str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "schtasks.exe")
+                if os.name == "nt"
+                else "schtasks.exe"
+            )
+            self.assertEqual(run.call_args.args[0], [expected_schtasks, "/Run", "/TN", r"\Example-Bridge-Task"])
 
     def test_both_tools_publish_effort_and_refresh_default_without_rebinding(self):
         with tempfile.TemporaryDirectory() as td:
@@ -811,7 +854,12 @@ class TestMCPServer(unittest.TestCase):
             server = mcp_server.ClaudeVMBridgeServer(config_path=config_path)
             with mock.patch.object(mcp_server.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
                 self.assertTrue(server._kick_daemon()[0])
-            self.assertEqual(run.call_args.args[0], ["schtasks.exe", "/Run", "/TN", r"\BridgeTests\Mixed-Case"])
+            expected_schtasks = (
+                str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "schtasks.exe")
+                if os.name == "nt"
+                else "schtasks.exe"
+            )
+            self.assertEqual(run.call_args.args[0], [expected_schtasks, "/Run", "/TN", r"\BridgeTests\Mixed-Case"])
 
     def test_install_pause_refuses_submission_before_staging_or_task_kick(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1620,6 +1668,33 @@ class TestMCPServer(unittest.TestCase):
                 srv.claude_ask(prompt="Retry", timeout_sec=30)
             self.assertEqual(ctx.exception.payload["error"], "circuit_breaker_open")
             self.assertEqual(ctx.exception.payload["reason"], "account_restricted")
+
+    def test_lock_transition_allows_missing_file_and_rejects_reparse_or_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+            lock_file = state_dir / "client.transition.lock"
+            self.assertFalse(lock_file.exists())
+
+            with mcp_server._lock_transition(state_dir):
+                self.assertTrue(lock_file.is_file())
+
+            with mock.patch.object(gate, "has_reparse_in_hierarchy", return_value=True):
+                with self.assertRaisesRegex(ValueError, "Unsafe Bridge transition lock"):
+                    with mcp_server._lock_transition(state_dir):
+                        pass
+
+            for bad_stat in (
+                PermissionError("access denied"),
+                mock.Mock(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0),
+                mock.Mock(st_mode=stat.S_IFREG | 0o600, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                mock.Mock(st_mode=stat.S_IFDIR | 0o700, st_file_attributes=0),
+            ):
+                effect = {"side_effect": bad_stat} if isinstance(bad_stat, Exception) else {"return_value": bad_stat}
+                with self.subTest(bad_stat=bad_stat), mock.patch.object(Path, "lstat", **effect):
+                    with self.assertRaisesRegex(ValueError, "Unsafe Bridge transition lock"):
+                        with mcp_server._lock_transition(state_dir):
+                            pass
 
 
 if __name__ == "__main__":

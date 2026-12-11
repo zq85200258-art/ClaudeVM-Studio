@@ -2,6 +2,8 @@
 
 import os
 from contextlib import suppress
+
+from .rdp_dock import post_fullscreen_reset
 from pathlib import Path
 from threading import Lock, Thread
 from time import time
@@ -242,6 +244,7 @@ class StudioTray:
         with suppress(Exception):
             if dock is not None:
                 dock.set_fullscreen(False, animate=False)
+        post_fullscreen_reset(form)
         self._was_maximized = form.WindowState == self._window_state.Maximized
         form.Hide()
         self._set_visible(False)

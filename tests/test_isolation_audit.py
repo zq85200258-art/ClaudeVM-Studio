@@ -188,6 +188,160 @@ class AuditTests(unittest.TestCase):
         finally:
             kernel.CloseHandle(handle)
 
+    def test_guest_probe_script_zero_browsers_empty_country_and_firewall_egress_boundaries(self):
+        from backend.isolation_audit import GUEST_EVIDENCE
+
+        exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / r"System32\WindowsPowerShell\v1.0\powershell.exe"
+        self.assertTrue(exe.is_file(), "Windows PowerShell 5.1 is required")
+
+        start = GUEST_EVIDENCE.index("$guestScript = {")
+        end = GUEST_EVIDENCE.index("\n$worker = [powershell]::Create()", start)
+        guest_script_def = GUEST_EVIDENCE[start:end]
+
+        harness = guest_script_def + r"""
+function New-FakeRegistryKey([hashtable]$Values) {
+    $obj = New-Object PSObject
+    $obj | Add-Member -MemberType NoteProperty -Name _Values -Value $Values
+    $obj | Add-Member -MemberType ScriptMethod -Name GetValue -Value {
+        param($Name)
+        if ($this._Values.ContainsKey($Name)) { return $this._Values[$Name] }
+        return $null
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name GetValueKind -Value {
+        param($Name)
+        return 'DWord'
+    }
+    return $obj
+}
+
+function Invoke-GuestScenario([string]$Country, [string]$OutboundDefault, [string[]]$AllowRemotes) {
+    $env:USERNAME = 'UserOne'
+    $env:COMPUTERNAME = 'DESKTOP-AAAAAAA'
+    function Get-Item {
+        param($LiteralPath, $ErrorAction)
+        switch ($LiteralPath) {
+            'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' {
+                return New-FakeRegistryKey @{
+                    fDisableCdm = 1; fEnableTimeZoneRedirection = 0; fDisableAudioCapture = 1
+                    fDisableCam = 1; fDisablePNPRedir = 1
+                }
+            }
+            'HKLM:\SYSTEM\CurrentControlSet\Control\Keyboard Layout' {
+                return New-FakeRegistryKey @{ IgnoreRemoteKeyboardLayout = 1 }
+            }
+            'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' {
+                return New-FakeRegistryKey @{ RealTimeIsUniversal = 1 }
+            }
+            default {
+                throw [System.Management.Automation.ItemNotFoundException]::new('Policy key absent')
+            }
+        }
+    }
+    function Get-TimeZone { [pscustomobject]@{ Id = 'UTC' } }
+    function Get-Service($Name) { [pscustomobject]@{ Name = $Name; Status = 'Running' } }
+    function Get-WinUILanguageOverride { $null }
+    function Get-WinUserLanguageList { ,([pscustomobject]@{ LanguageTag = 'en-US'; InputMethodTips = @('0409:00000409') }) }
+    function Get-WinSystemLocale { [pscustomobject]@{ Name = 'en-US' } }
+    function Get-UICulture { [pscustomobject]@{ Name = 'en-US' } }
+    function Get-Culture { [pscustomobject]@{ Name = 'en-US' } }
+    function Get-WinHomeLocation {
+        if (!$Country) { throw 'GeoId must not be checked when expected_country is empty' }
+        [pscustomobject]@{ GeoId = ([Globalization.RegionInfo]::new($Country)).GeoId }
+    }
+    function Get-CimInstance($ClassName, $Filter) {}
+    function Get-ChildItem($LiteralPath, [switch]$Force) {}
+    function Get-NetIPInterface($PolicyStore) { ,([pscustomobject]@{ InterfaceIndex = 12; ConnectionState = 'Connected' }) }
+    function Get-NetConnectionProfile { ,([pscustomobject]@{ InterfaceIndex = 12; NetworkCategory = 'Private' }) }
+    function Get-NetFirewallProfile($PolicyStore) {
+        ,([pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = $OutboundDefault })
+    }
+    function Get-NetFirewallRule($PolicyStore, $Enabled, $Direction, $Action) {
+        if ($AllowRemotes -and $AllowRemotes.Count) {
+            ,([pscustomobject]@{ Name = 'OutboundAllow'; Profile = 'Any' })
+        }
+    }
+    function Get-NetFirewallAddressFilter {
+        [CmdletBinding()]
+        param([Parameter(ValueFromPipeline)]$InputObject)
+        process { [pscustomobject]@{ RemoteAddress = $AllowRemotes } }
+    }
+    function Get-NetRoute($PolicyStore) {
+        ,([pscustomobject]@{ InterfaceIndex = 12; DestinationPrefix = '0.0.0.0/0'; NextHop = '172.16.0.1'; AddressFamily = 'IPv4' })
+    }
+    function Get-DnsClientServerAddress { ,([pscustomobject]@{ InterfaceIndex = 12; ServerAddresses = @('172.16.0.1') }) }
+    function Get-NetAdapterBinding($ComponentID) {}
+    function Get-NetAdapter { ,([pscustomobject]@{ Name = 'Ethernet'; Status = 'Up'; ifIndex = 12 }) }
+
+    $settings = [pscustomobject]@{
+        username = 'UserOne'; host_name = 'DESKTOP-AAAAAAA'; timezone = 'UTC'
+        country = $Country; gateway = '172.16.0.1'
+    }
+    return (& $guestScript $settings)
+}
+
+[ordered]@{
+    empty_country_zero_browsers = Invoke-GuestScenario -Country '' -OutboundDefault 'Block' -AllowRemotes @('172.16.0.1')
+    not_configured_outbound     = Invoke-GuestScenario -Country 'US' -OutboundDefault 'NotConfigured' -AllowRemotes @()
+    allow_remote_any            = Invoke-GuestScenario -Country 'US' -OutboundDefault 'Block' -AllowRemotes @('Any')
+} | ConvertTo-Json -Depth 5 -Compress
+"""
+        script_path = self.base / "guest-harness.ps1"
+        script_path.write_bytes(harness.encode("utf-8-sig"))
+        completed = subprocess.run(
+            [str(exe), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            capture_output=True, text=True, errors="replace", timeout=20, shell=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        scenarios = json.loads(completed.stdout)
+        host = {"id_matches": True, "mac_matches": True, "switches": "isolated", "integration_sync": True}
+
+        zero_browsers = scenarios["empty_country_zero_browsers"]
+        self.assertIs(zero_browsers["locale"], True)
+        self.assertIs(zero_browsers["browsers"], True)
+        self.assertEqual(zero_browsers["boundary"], "isolated")
+        no_country_profile = merge(self.profile, {
+            "vm": {"credential_ref": "guest.xml"},
+            "network": {"expected_country": ""},
+        })
+        (self.base / "guest.xml").write_text("<Objs/>", encoding="ascii")
+        verdicts = dict(_verdicts(no_country_profile, True, host, zero_browsers, "GUEST_UNAVAILABLE"))
+        self.assertEqual(verdicts["guest_locale"], "LOCALE_OK")
+        self.assertEqual(verdicts["egress_boundary"], "EGRESS_OK")
+
+        # Also verify inspect_isolation forwards country="" instead of coalescing to "US".
+        guest_inputs = []
+
+        def fake_audit_inspect(script, **kwargs):
+            payload = json.loads(kwargs["STUDIO_AUDIT_INPUT"])
+            if "STUDIO_CREDENTIAL_FILE" in kwargs:
+                guest_inputs.append(payload)
+                return json.dumps({**zero_browsers, "principal": True, "keyboard": "ok"})
+            return json.dumps({"running": True, **host})
+
+        op = AuditOperation()
+        no_country_binding = AuditBinding({**self.binding.catalog, "profiles": [no_country_profile]}, self.base, False, 1)
+        with (
+            patch("backend.isolation_audit._native_policy", return_value=True),
+            patch("backend.isolation_audit.HyperVAdapter.inventory", return_value=[
+                {"vm_id": VM_ID, "vm_name": "Fixture", "static_macs": ["020000000001"]},
+            ]),
+            patch("backend.isolation_audit.HyperVAdapter.audit_inspect", side_effect=fake_audit_inspect),
+        ):
+            full_report = op.run(lambda: inspect_isolation(no_country_binding, no_country_profile, op, Mock()))
+        self.assertEqual(len(guest_inputs), 1)
+        self.assertEqual(guest_inputs[0]["country"], "")
+        by_check = {row["check"]: row["code"] for row in full_report["checks"]}
+        self.assertEqual(by_check["guest_locale"], "LOCALE_OK")
+        self.assertEqual(by_check["egress_boundary"], "EGRESS_OK")
+
+        for name in ("not_configured_outbound", "allow_remote_any"):
+            with self.subTest(scenario=name):
+                sample = scenarios[name]
+                self.assertEqual(sample["boundary"], "unsafe")
+                verdicts = dict(_verdicts(self.profile, True, host, sample, "GUEST_UNAVAILABLE"))
+                self.assertEqual(verdicts["guest_locale"], "LOCALE_OK")
+                self.assertEqual(verdicts["egress_boundary"], "EGRESS_UNSAFE_GUEST")
+
 
 if __name__ == "__main__":
     unittest.main()

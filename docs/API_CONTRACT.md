@@ -1,4 +1,4 @@
-# ClaudeVM Studio — Backend-Frontend API Contract (`v1.1`)
+# ClaudeVM Studio — Backend-Frontend API Contract (`v2.0`)
 
 This document is the single source of truth between the **React + TypeScript + Vite Frontend (`frontend/`)** and the **Python 3.12 Backend (`backend/`)**.
 
@@ -93,7 +93,7 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "memory_max_mb": 12288,
     "host_ram_free_mb": 16384,
     "host_ram_total_mb": 32768,
-    "rdp_state": "disconnected | connecting | connected | disconnected | error",
+    "rdp_state": "disconnected | connecting | connected | error",
     "rdp_resolution": "1440x900",
     "rdp_status_text": "Connected · Auto-fit",
     "policies": {
@@ -155,7 +155,7 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
         "resets_at": "2026-12-12T00:00:00Z"
       },
       "local_guard": {
-        "cooldown_min_sec": 20,
+        "cooldown_min_sec": 0,
         "cooldown_max_sec": 35,
         "cooldown_remaining_sec": 0,
         "cooldown_until": null
@@ -207,10 +207,10 @@ A compatible cursor receives `{ full: false, snapshot_epoch, snapshot_rev, revis
 Full reads and changed sections always include `uptime_sec`, `heartbeat_age_sec`, and `cooldown_remaining_sec`. Use the UTC anchors to advance those displays locally and use the numeric fields when an anchor is `null`. Elapsed-time ticks keep the same revision. Transitions such as a stale heartbeat, an expired cooldown, and a health change advance the affected section. `network.last_checked_at` is the time of the most recent verification or authoritative telemetry sample and is empty while neither is available.
 
 ### 2.2 `get_config()` (`GET /api/v1/config`)
-Returns the active workspace as a redacted, editable schema `1.1` projection matching `config.example.json`, including when the file on disk is a `2.0` catalog. Secret fields like plaintext passwords/tokens/private keys are NEVER included; only path references (e.g. `credential_ref`). The optional `ui` appearance keys (`color_style`: `apple | cool | warm | neutral`, `glass_opacity`: `18–94`, `blur_px`: `0–48`, `glow_intensity`: `0–100`, `rim_intensity`: `0–100`) are additive and may be passed through verbatim when saving `config.local.json`.
+Returns the active workspace as a redacted, editable schema `1.1` projection matching `config.example.json`, including when the file on disk is a `2.0` catalog. The projection omits shared `sampling` settings from the editor response. Secret fields like plaintext passwords/tokens/private keys are NEVER included; only path references (e.g. `credential_ref`). The optional `ui` appearance keys (`color_style`: `apple | cool | warm | neutral`, `glass_opacity`: `18–94`, `blur_px`: `0–48`, `glow_intensity`: `0–100`, `rim_intensity`: `0–100`) are additive and may be passed through verbatim when saving `config.local.json`.
 
 ### 2.3 `save_config(payload)` (`POST /api/v1/actions/save_config`)
-Validates schema `1.1`, rejects any payload containing suspicious plaintext secret keys (`password`, `secret`, `token`, `private_key`, `api_key`), and atomically writes `config.local.json` (never overwrites `config.example.json`). Accepts a partial patch or full 1.1-shaped config. For a 2.0 catalog, include `expected_snapshot_epoch` from the snapshot used to open the editor. A missing or mismatched epoch returns `PROFILE_CHANGED`. Plain 1.1 profiles retain the legacy request shape.
+Validates schema `1.1`, rejects any payload containing suspicious plaintext secret keys (`password`, `secret`, `token`, `private_key`, `api_key`), and atomically writes `config.local.json` (never overwrites `config.example.json`). Accepts a partial patch or full 1.1-shaped config. For a 2.0 catalog, include `expected_snapshot_epoch` from the snapshot used to open the editor. A missing or mismatched epoch returns `PROFILE_CHANGED`. Plain 1.1 profiles retain the legacy request shape. A VM identity edit in a 2.0 catalog returns `CONFIRM_BINDING_REQUIRED` and must be submitted through the profile editor.
 
 Add or change non-empty `companion_services[*].inspect_command`, `start_command`, or `stop_command` by editing `config.local.json` manually and restarting the backend. The API accepts identical command arrays for the same service ID, clears commands with `[]`, and allows edits to service metadata. Commands use local executables and argument arrays.
 
@@ -248,11 +248,11 @@ Switching requires an acknowledged native detach before writing the active ID. A
 | `studio_run_audit` | `{ profile_id, catalog_revision }` | `{ checks: [{ check, status, code, summary }] }` |
 | `studio_cancel_audit` | `{}` | `{ cancelled: boolean }` |
 
-Use the desktop API or `POST /api/v1/actions/<method>`. Run only on explicit operator request. A profile can be inactive or have its RDP session disconnected. One audit can run at a time. Cancel concurrently through the separate action. `cancelled: true` acknowledges cancellation, and the pending run returns `AUDIT_CANCELLED`. A second run returns `AUDIT_BUSY`. A stale revision or a binding change returns `PROFILE_CHANGED`. Theme, plan and clipboard edits preserve the audit.
+Use the desktop API or `POST /api/v1/actions/<method>`. Run only on explicit operator request. A profile can be inactive or have its RDP session disconnected. One audit can run at a time. Cancel concurrently through the separate action. `cancelled: true` acknowledges cancellation, and the pending run returns `AUDIT_CANCELLED`. A second run returns `AUDIT_BUSY` until the preceding worker exits. An unexpected audit failure returns `AUDIT_UNAVAILABLE`. A stale revision or a binding change returns `PROFILE_CHANGED`. Theme, plan and clipboard edits preserve the audit.
 
 Each response has nine entries in this order: `rdp_locks`, `profile_uniqueness`, `placeholders`, `guest_locale`, `guest_timezone`, `guest_clock`, `egress_boundary`, `proxied_egress` and `identity_drift`. Status is `pass`, `warn`, `fail` or `skip`. Codes are stable and summaries are fixed redacted text. An uncompleted check at the 30-second wall deadline returns `skip` with `DEADLINE`. Demo returns `skip` with `DEMO` for every check. Results are advisory and kept in memory.
 
-The compiled RDP query runs without opening an ActiveX session. Guest evidence requires a running VM and an accessible PSCredential CLIXML in the current Windows context. The locale check compares the configured route country with the guest home region, using US when the country is empty. The boundary check uses the `vm_relay` literal as the approved gateway and resolver, with unverified routes or firewall policy reported as unknown. A configured HTTPS trace uses the selected SOCKS listener once. The trace observes that host route, while the boundary check measures guest evidence separately.
+The compiled RDP query runs without opening an ActiveX session. Guest evidence requires a running VM and an accessible PSCredential CLIXML in the current Windows context. The locale check compares the configured route country with the guest home region, and omits the region comparison when no country is configured. The boundary check uses the `vm_relay` literal as the approved gateway and resolver, with unverified routes or firewall policy reported as unknown. A configured HTTPS trace uses the selected SOCKS listener once. The trace observes that host route, while the boundary check measures guest evidence separately.
 
 ### Optional identity helper
 

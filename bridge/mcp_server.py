@@ -8,7 +8,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 import datetime as dt
-import hashlib
 import json
 import locale
 import math
@@ -39,8 +38,8 @@ SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 VALID_MODELS = ("opus", "sonnet")
 _EFFORT_OMITTED = object()
 EFFORT_UNSUPPORTED_RE = re.compile(
-    r"(?:unknown|unsupported|invalid|unrecognized|unexpected|not supported)[^\r\n]{0,120}(?:--effort|effort level)"
-    r"|(?:--effort|effort level)[^\r\n]{0,120}(?:unsupported|invalid|not supported|not available|not recognized)", re.I,
+    r"(?:unknown|unsupported|invalid|unrecognized|unexpected|not supported)[^\r\n]{0,120}(?:--effort|(?:thinking\s+)?effort(?:\s+level)?)\b"
+    r"|(?:--effort|(?:thinking\s+)?effort(?:\s+level)?)\b[^\r\n]{0,120}(?:unsupported|invalid|not supported|not available|not recognized)", re.I,
 )
 NON_RETRYABLE_STATES = frozenset({
     "rate_limited",
@@ -262,42 +261,61 @@ def _lock_owner_liveness(record: Any) -> bool | None:
 @contextmanager
 def _lock_transition(state_dir: Path):
     """Serialize client lock creation and compare-before-delete across MCP processes."""
-    if os.name != "nt":
+    path = state_dir / "client.transition.lock"
+    if gate.has_reparse_in_hierarchy(state_dir):
+        raise ValueError("Unsafe Bridge transition lock.")
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        raise ValueError("Unsafe Bridge transition lock.") from exc
+    if existing is not None and (
+        stat.S_ISLNK(existing.st_mode)
+        or not stat.S_ISREG(existing.st_mode)
+        or getattr(existing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("Unsafe Bridge transition lock.")
+    if os.name == "nt":
+        import _winapi
+        import msvcrt
+
+        handle = _winapi.CreateFile(
+            str(path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 3, 0, 4, 0x00300000, 0,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+
+        def acquire():
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
         import fcntl
 
-        fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
-        return
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 
-    import ctypes
-    from ctypes import wintypes
+        def acquire():
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
-    kernel.CreateMutexW.restype = wintypes.HANDLE
-    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    kernel.WaitForSingleObject.restype = wintypes.DWORD
-    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel.ReleaseMutex.restype = kernel.CloseHandle.restype = wintypes.BOOL
-    # Hash the canonical path string to keep the mutex name valid for every local root.
-    root_key = hashlib.sha256(os.fsencode(os.path.normcase(state_dir.resolve()))).hexdigest()
-    mutex = kernel.CreateMutexW(None, False, f"Global\\ClaudeVMBridgeClient-{root_key}")
-    if not mutex:
-        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        wait = kernel.WaitForSingleObject(mutex, 2000)
-        if wait not in (0, 128):  # WAIT_OBJECT_0 or WAIT_ABANDONED
-            raise OSError("Could not serialize the Bridge client lock.")
-        try:
-            yield
-        finally:
-            kernel.ReleaseMutex(mutex)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("Unsafe Bridge transition lock.")
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                acquire()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise OSError("Could not serialize the Bridge client lock.") from None
+                time.sleep(0.025)
+        yield
     finally:
-        kernel.CloseHandle(mutex)
+        os.close(fd)
 
 
 def _plain_stat(path: Path) -> os.stat_result:
@@ -724,6 +742,7 @@ class ClaudeVMBridgeServer:
                     lower == ".env"
                     or lower.startswith(".env.")
                     or lower in gate.BLOCKED_BASENAMES
+                    or lower in gate.BLOCKED_EXTENSIONS
                     or lower in gate.BLOCKED_DIR_NAMES
                 ):
                     raise ToolExecutionError(
@@ -1215,8 +1234,12 @@ class ClaudeVMBridgeServer:
 
         creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
         try:
+            scheduler = "schtasks.exe"
+            if os.name == "nt":
+                system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                scheduler = str(system_root / "System32" / scheduler)
             proc = subprocess.run(
-                ["schtasks.exe", "/Run", "/TN", self._task_path],
+                [scheduler, "/Run", "/TN", self._task_path],
                 capture_output=True,
                 timeout=10,
                 creationflags=creationflags,
@@ -1247,7 +1270,7 @@ class ClaudeVMBridgeServer:
         try:
             config_loader.reject_reparse_chain(self._config_path)
             try:
-                overrides = config_loader._read_object(self._config_path)
+                overrides = _retry_sharing(config_loader._read_object, self._config_path)
             except FileNotFoundError:
                 if self._has_operator_config:
                     raise

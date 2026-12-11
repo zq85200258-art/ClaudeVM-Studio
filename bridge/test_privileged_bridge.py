@@ -306,8 +306,8 @@ foreach ($Effort in @('', 'auto', 'low', 'medium', 'high', 'xhigh', 'max')) {
 
     def test_route_proof_is_reused_until_a_new_readiness_or_generation_event(self):
         self.run_ps(r"""
-. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Test-GatewayStatusFresh','Get-GatewayRouteStatus',
-    'New-VerifiedRoute','Read-RouteEvent','Get-VerifiedRoute'))
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Test-GatewayStatusFresh','Get-GatewayProbeKey',
+    'Get-GatewayRouteStatus','New-VerifiedRoute','Read-RouteEvent','Get-VerifiedRoute'))
 $GatewayEnabled = $true
 $GatewayPaused = ''
 $GatewayProbePorts = @(@{ host = '127.0.0.1'; port = 1080 })
@@ -753,4 +753,275 @@ Assert-Fixture ($script:removed -eq 2) 'Expired request was not removed'
 Assert-Throws { Invoke-BoundedPowerShell -TimeoutMs 50 -Script { Start-Sleep -Seconds 15 } } '*exceeded its deadline*'
 $result = Invoke-BoundedPowerShell -TimeoutMs 2000 -Script { 'ready' }
 Assert-Fixture ($result -eq 'ready') 'A subsequent bounded runspace could not run'
+""")
+
+    def test_assert_trusted_path_accepts_stock_programdata_and_rejects_generic_or_inherit_only_writes(self):
+        self.run_ps(r"""
+foreach ($scriptName in @('Install-Bridge.ps1', 'Host-VMBusDaemon.ps1')) {
+    . (Import-FixtureFunctions $scriptName @('Assert-LocalPath', 'Assert-NoReparsePath', 'Assert-TrustedPath'))
+    $commonData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
+    $driveRoot = [IO.Path]::GetPathRoot($commonData)
+    $lockedChild = Join-Path $commonData 'FixtureBridge'
+    $lockedLeaf = Join-Path $lockedChild 'bin\daemon.ps1'
+    $otherAncestor = Join-Path $driveRoot 'CustomRoot'
+    $otherLeaf = Join-Path $otherAncestor 'FixtureBridge\daemon.ps1'
+
+    $sddlDrive = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)'
+    $sddlStockProgramData = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)(A;CI;0x100116;;;BU)'
+    $sddlLocked = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+
+    $script:aclMap = @{}
+    function New-SddlAcl {
+        param([string]$Sddl)
+        $sec = [Security.AccessControl.DirectorySecurity]::new()
+        $sec.SetSecurityDescriptorSddlForm($Sddl)
+        return $sec
+    }
+    function Get-Item {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [switch]$Force)
+        [pscustomobject]@{ Attributes = [IO.FileAttributes]::Directory }
+    }
+    function Get-Acl {
+        param([string]$LiteralPath)
+        $norm = [IO.Path]::GetFullPath($LiteralPath).TrimEnd('\')
+        if (-not $norm) { $norm = $driveRoot.TrimEnd('\') }
+        if ($script:aclMap.ContainsKey($norm)) { return $script:aclMap[$norm] }
+        return (New-SddlAcl $sddlLocked)
+    }
+
+    # 1. Stock Windows 11 C:\ProgramData ancestor (BUILTIN\Users:(CI)(WD,AD,WEA,WA) + CREATOR OWNER S-1-3-0) passes
+    $script:aclMap = @{
+        ($driveRoot.TrimEnd('\')) = (New-SddlAcl $sddlDrive)
+        $commonData               = (New-SddlAcl $sddlStockProgramData)
+    }
+    Assert-TrustedPath $lockedLeaf
+    Assert-TrustedPath $commonData -AncestorOnly
+
+    # Same BUILTIN\Users:(CI)(WD,AD,WEA,WA) on a non-ProgramData ancestor or ProgramData checked as leaf is rejected
+    $script:aclMap[$otherAncestor.TrimEnd('\')] = (New-SddlAcl $sddlStockProgramData)
+    Assert-Throws { Assert-TrustedPath $otherLeaf } '*Untrusted path write or replacement rights*'
+    Assert-Throws { Assert-TrustedPath $commonData } '*Untrusted inheritable path write rights*'
+    $script:aclMap[$commonData] = (New-SddlAcl 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x100116;;;BU)')
+    Assert-Throws { Assert-TrustedPath $commonData } '*Untrusted path write or replacement rights*'
+    $script:aclMap[$commonData] = (New-SddlAcl $sddlStockProgramData)
+
+    # 2. Win32 generic rights (0x10000000 = GA, 0x40000000 = GW) are rejected (direct and InheritOnly)
+    foreach ($genericMask in @('0x10000000', '0x40000000')) {
+        $script:aclMap[$lockedChild] = (New-SddlAcl ("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;{0};;;BU)" -f $genericMask))
+        Assert-Throws { Assert-TrustedPath $lockedLeaf } '*Untrusted path write or replacement rights*'
+        $script:aclMap[$lockedChild] = (New-SddlAcl ("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;{0};;;BU)" -f $genericMask))
+        Assert-Throws { Assert-TrustedPath $lockedLeaf } '*Untrusted inheritable path write rights*'
+    }
+
+    # 3. Untrusted InheritOnly write ACEs rejected while CREATOR OWNER (S-1-3-0) tolerated on ancestors only
+    foreach ($inheritWrite in @('(A;OICIIO;WD;;;BU)', '(A;CIIO;SD;;;BU)', '(A;OICIIO;0x1301bf;;;BU)')) {
+        $script:aclMap[$lockedChild] = (New-SddlAcl ('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' + $inheritWrite))
+        Assert-Throws { Assert-TrustedPath $lockedLeaf } '*Untrusted inheritable path write rights*'
+    }
+    $script:aclMap[$lockedChild] = (New-SddlAcl 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)')
+    Assert-TrustedPath $lockedLeaf
+    Assert-Throws { Assert-TrustedPath $lockedChild } '*Untrusted inheritable path write rights*'
+}
+""")
+
+    def test_guest_claude_mcp_discovery_strict_mode_managed_paths_and_rejected_keys(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+foreach ($scriptName in @('Install-Bridge.ps1', 'Host-VMBusDaemon.ps1', 'Guest-RunClaude.ps1', 'Guest-StatusLine.ps1')) {
+    $ast = Read-ScriptAst $scriptName
+    $badCalls = $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'Invoke-NativeSafe'
+    }, $true)
+    Assert-Fixture ($badCalls.Count -eq 0) "Undefined Invoke-NativeSafe call found in $scriptName"
+}
+$runnerText = [IO.File]::ReadAllText((Join-Path $admin 'Guest-RunClaude.ps1'))
+Assert-Fixture ($runnerText -notmatch 'Invoke-NativeSafe') 'Guest-RunClaude.ps1 still mentions Invoke-NativeSafe'
+
+. (Import-FixtureFunctions 'Guest-RunClaude.ps1' @('Assert-GuestPath', 'Get-QuotaField', 'Assert-NoMcpRegistrations', 'Get-WorkspaceSnapshot'))
+$checkStart = $runnerText.IndexOf('if ($env:CLAUDE_CONFIG_DIR)')
+$checkEnd = $runnerText.IndexOf('} catch {', $checkStart)
+Assert-Fixture ($checkStart -gt 0 -and $checkEnd -gt $checkStart) 'Could not locate MCP discovery block in Guest-RunClaude.ps1'
+$discoveryCheck = [scriptblock]::Create($runnerText.Substring($checkStart, $checkEnd - $checkStart))
+
+$GuestProfileDir = Join-Path $root 'guest-profile'
+$workspaceDir = Join-Path $root 'guest-workspace\demo-app'
+$env:ProgramFiles = Join-Path $root 'progfiles'
+$env:ProgramData = Join-Path $root 'progdata'
+Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue
+foreach ($dir in @($GuestProfileDir, (Join-Path $GuestProfileDir '.claude'), $workspaceDir,
+    (Join-Path $env:ProgramFiles 'ClaudeCode'), (Join-Path $env:ProgramData 'ClaudeCode'))) {
+    $null = [IO.Directory]::CreateDirectory($dir)
+}
+
+# 1. .claude.json with "projects": {} succeeds under Set-StrictMode -Version Latest
+$claudeJson = Join-Path $GuestProfileDir '.claude.json'
+[IO.File]::WriteAllText($claudeJson, '{"projects":{}}', $utf8NoBom)
+& $discoveryCheck
+[IO.File]::WriteAllText($claudeJson, '{"projects":{"C:\\Synthetic\\App":{"allowedTools":[],"enableAllProjectMcpServers":false,"hooks":{}}}}', $utf8NoBom)
+& $discoveryCheck
+
+# 2. Inspects $env:ProgramData\ClaudeCode\managed-{mcp,settings}.json and rejects hooks, enableAllProjectMcpServers, apiKeyHelper
+$managedMcp = Join-Path $env:ProgramData 'ClaudeCode\managed-mcp.json'
+$managedSettings = Join-Path $env:ProgramData 'ClaudeCode\managed-settings.json'
+
+[IO.File]::WriteAllText($managedMcp, '{"mcpServers":{"unapproved":{"command":"node"}}}', $utf8NoBom)
+Assert-Throws { & $discoveryCheck } '*Unapproved Claude MCP registration*'
+[IO.File]::Delete($managedMcp)
+& $discoveryCheck
+
+foreach ($payload in @(
+    '{"hooks":{"PreToolUse":[{"matcher":"*"}]}}',
+    '{"enableAllProjectMcpServers":true}',
+    '{"apiKeyHelper":"C:\\Synthetic\\helper.cmd"}'
+)) {
+    [IO.File]::WriteAllText($managedSettings, $payload, $utf8NoBom)
+    Assert-Throws { & $discoveryCheck } '*Unapproved Claude MCP registration*'
+    [IO.File]::Delete($managedSettings)
+
+    [IO.File]::WriteAllText($claudeJson, ('{"projects":{"C:\\Synthetic\\App":' + $payload + '}}'), $utf8NoBom)
+    Assert-Throws { & $discoveryCheck } '*Unapproved Claude MCP registration*'
+    [IO.File]::WriteAllText($claudeJson, '{"projects":{}}', $utf8NoBom)
+}
+& $discoveryCheck
+""")
+
+    def test_route_trace_proof_persists_past_180s_and_legacy_unshared_gateway_status_works(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Test-GatewayStatusFresh', 'Get-GatewayProbeKey',
+    'Get-GatewayRouteStatus', 'New-VerifiedRoute', 'Read-RouteEvent', 'Get-VerifiedRoute'))
+$GatewayEnabled = $true
+$GatewayPaused = ''
+$GatewayProbePorts = @(@{ host = '127.0.0.1'; port = 1080 })
+$VmId = [guid]'00000000-0000-4000-8000-000000000010'
+$ExpectedExitIP = '198.51.100.45'
+$ExpectedCountry = 'US'
+$TraceUrl = 'https://trace.example.net/route'
+$ports = @{ '127.0.0.1:1080' = $true }
+$script:calls = 0
+$script:answer = @{ IP = '198.51.100.45'; Country = 'us' }
+$script:status = $null
+function Get-GatewayStatusObject { $script:status }
+function Invoke-GuestRouteTrace { param($Session) $script:calls++; $script:answer }
+
+# 1. Succeeded trace_url proof stays valid past 180s while (RouteReady, RouteGeneration) is unchanged
+$initial = Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session'
+Assert-Fixture ($null -ne $initial -and $initial.ip -ceq '198.51.100.45' -and $initial.country -ceq 'US' -and $script:calls -eq 1) 'Initial trace proof failed'
+$script:RouteTraceProof.time = [DateTimeOffset]::UtcNow.AddSeconds(-600).ToString('o')
+$reused = Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session'
+Assert-Fixture ($null -ne $reused -and $reused.ip -ceq '198.51.100.45' -and $reused.country -ceq 'US') 'Trace proof expired while route remained ready in same generation'
+Assert-Fixture ($script:calls -eq 1) 'Unchanged route re-ran trace_url'
+$reusedStamp = [DateTimeOffset]::Parse($reused.time)
+Assert-Fixture ($reusedStamp -ge [DateTimeOffset]::UtcNow.AddSeconds(-30)) 'Reused trace proof did not carry a fresh timestamp for guest verification'
+
+# Readiness drop clears cached trace proof
+Assert-Fixture ($null -eq (Get-VerifiedRoute (Read-RouteEvent $ports $false) $null 'session')) 'Not-ready route returned proof'
+Assert-Fixture ($null -eq $script:RouteTraceProof) 'Readiness drop kept old trace proof'
+
+# 2. Unshared legacy single-route gateway status.json (State='Online', fresh Time, no Route/Routes) works
+$script:calls = 0
+$script:status = [pscustomobject]@{
+    State   = 'Online'
+    Time    = [DateTimeOffset]::UtcNow.ToString('o')
+    ExitIP  = '198.51.100.45'
+    Country = 'us'
+}
+$legacyObs = Read-RouteEvent $ports $true
+Assert-Fixture ($legacyObs.Available -and $legacyObs.Ready -and $legacyObs.Fresh) 'Legacy unshared status.json was not treated as fresh ready route'
+$legacyVerified = Get-VerifiedRoute $legacyObs $null 'session'
+Assert-Fixture ($null -ne $legacyVerified -and $legacyVerified.ip -ceq '198.51.100.45' -and $legacyVerified.country -ceq 'US') 'Legacy unshared status.json failed Get-VerifiedRoute'
+Assert-Fixture ($script:calls -eq 0) 'Legacy fresh status.json unnecessarily invoked trace_url'
+
+# Legacy availability-only status.json (State='Online', fresh Time, no Route/Routes, no ExitIP) allows trace_url fallback
+$null = Read-RouteEvent $ports $false
+$script:status = [pscustomobject]@{
+    State = 'Online'
+    Time  = [DateTimeOffset]::UtcNow.ToString('o')
+}
+$availOnlyObs = Read-RouteEvent $ports $true
+Assert-Fixture ($availOnlyObs.Available -and $availOnlyObs.Ready -and -not $availOnlyObs.Fresh) 'Availability-only legacy status.json was misclassified'
+$fallbackVerified = Get-VerifiedRoute $availOnlyObs $null 'session'
+Assert-Fixture ($null -ne $fallbackVerified -and $fallbackVerified.ip -ceq '198.51.100.45' -and $script:calls -eq 1) 'Availability-only legacy status.json prevented trace_url proof'
+
+# Legacy Offline status blocks route availability
+$script:status = [pscustomobject]@{
+    State = 'Offline'
+    Time  = [DateTimeOffset]::UtcNow.ToString('o')
+}
+$offlineObs = Read-RouteEvent $ports $true
+Assert-Fixture (-not $offlineObs.Available -and -not $offlineObs.Ready) 'Offline legacy status.json remained available'
+Assert-Fixture ($null -eq (Get-VerifiedRoute $offlineObs $null 'session')) 'Offline legacy status.json verified route'
+""")
+
+    def test_restore_recovery_clears_snapshot_without_loop_on_legacy_python_and_accepts_credential_xml_principals(self):
+        self.run_ps(QUEUE_FIXTURE + r"""
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Assert-PythonRuntime', 'Test-Descendant'))
+function Get-CanonicalLocalPath { param($Path) [IO.Path]::GetFullPath($Path) }
+$lockedDir = $root
+$lockedBin = Join-Path $root 'bin'
+$null = [IO.Directory]::CreateDirectory($lockedBin)
+$deployedConfig = Join-Path $lockedBin 'config.json'
+$daemonScript = Join-Path $lockedBin 'daemon.ps1'
+$powerShell = Join-Path $root 'powershell.exe'
+$actionArgs = '-File fixture.ps1'
+$legacyActionArgs = '-File fixture.ps1 -ConfigPath config.json'
+$taskAction = @{ Execute = $powerShell; WorkingDirectory = $lockedBin; Arguments = $actionArgs }
+$recoveryPath = Join-Path $lockedDir 'install-recovery.json'
+$recDpapi = Join-Path $lockedDir 'recovery.dpapi'
+$recSalt = Join-Path $lockedDir 'recovery.salt'
+foreach ($f in @($recoveryPath, $recDpapi, $recSalt)) { [IO.File]::WriteAllText($f, 'snapshot') }
+[IO.File]::WriteAllText($daemonScript, 'new')
+
+$legacyVenvPy = Join-Path $root '.venv\Scripts\python.exe'
+$null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($legacyVenvPy))
+[IO.File]::WriteAllText($legacyVenvPy, '')
+function Read-ConfigObject { @{ host = @{ python_exe = $legacyVenvPy } } }
+function Assert-TrustedPath { param($Path) }
+function Write-AtomicBytes { param($Path, $Bytes, [switch]$Locked) [IO.File]::WriteAllBytes($Path, $Bytes) }
+function Get-Acl {
+    param($LiteralPath)
+    $acl = [pscustomobject]@{}
+    $acl | Add-Member ScriptMethod SetSecurityDescriptorSddlForm { param($Sddl, $Sections) }
+    $acl
+}
+function Set-Acl { param($LiteralPath, $AclObject) $calls.Add('restore-acl') }
+function Register-ScheduledTask { param($TaskPath, $TaskName, $Xml, [switch]$Force) $calls.Add("register-$Xml") }
+function Start-ScheduledTask { param($TaskPath, $TaskName) $calls.Add('start'); $script:taskState = 'Running' }
+
+$files = @(@{ Path = $daemonScript; Exists = $true; AclOnly = $false; Sddl = 'fixture-acl'; Bytes = 'b2xk' })
+$warnings = @(Restore-Recovery @{
+    OldRoot = $dataRoot; NewRoot = $dataRoot; GuestDirty = $false; Files = $files
+    Task = @{ Xml = 'legacy-v1-xml'; Enabled = $true; Running = $true }
+} 3>&1)
+Assert-Fixture (($warnings | Out-String) -like '*restored task remains disabled*') 'Expected disabled-task warning on untrusted legacy Python'
+Assert-Fixture (-not [IO.File]::Exists($recoveryPath) -and -not [IO.File]::Exists($recDpapi) -and -not [IO.File]::Exists($recSalt)) 'Restore-Recovery left recovery artifacts behind (rollback loop risk)'
+Assert-Fixture (-not $script:taskEnabled -and 'enable' -notin $calls -and 'start' -notin $calls) 'Untrusted legacy Python task was re-enabled or started'
+Assert-Fixture (([IO.File]::ReadAllText($daemonScript)) -ceq 'old') 'Prior daemon bytes were not restored'
+
+# Verify guest-cred.xml accepts user, .\user, and COMPUTER\user and canonicalizes to COMPUTER\user
+$installerText = [IO.File]::ReadAllText((Join-Path $admin 'Install-Bridge.ps1'))
+$credStart = $installerText.IndexOf('$guestUser = "$($config.vm.guest_computer_name)\$($config.vm.guest_username)"')
+$credEnd = $installerText.IndexOf('if (-not $SkipGuestSetup -or $reenroll)', $credStart)
+Assert-Fixture ($credStart -gt 0 -and $credEnd -gt $credStart) 'Could not locate credential XML enrollment block in Install-Bridge.ps1'
+$credEnroll = [scriptblock]::Create($installerText.Substring($credStart, $credEnd - $credStart))
+
+$config = @{ vm = @{ guest_computer_name = 'SANDBOX-01'; guest_username = 'operator' } }
+$vm = @{ Id = [guid]'00000000-0000-4000-8000-000000000001' }
+$credentialXml = Join-Path $root 'guest-cred.xml'
+function Get-InstalledCredential { throw 'No installed DPAPI credential' }
+function Get-Credential { throw 'Unexpected interactive credential prompt' }
+
+$secret = ConvertTo-SecureString 'SyntheticFixturePass!1' -AsPlainText -Force
+foreach ($accepted in @('operator', '.\operator', 'SANDBOX-01\operator', 'sandbox-01\OPERATOR')) {
+    ([pscredential]::new($accepted, $secret)) | Export-Clixml -LiteralPath $credentialXml
+    . $credEnroll
+    Assert-Fixture ($xmlVerified -and $reenroll) "guest-cred.xml principal '$accepted' was not marked verified"
+    Assert-Fixture ($credential.UserName -ceq 'SANDBOX-01\operator') "Principal '$accepted' was not canonicalized to COMPUTER\user"
+    Assert-Fixture ($credential.GetNetworkCredential().Password -ceq 'SyntheticFixturePass!1') 'Imported password did not round-trip'
+}
+foreach ($rejectedPrincipal in @('OTHERBOX\operator', 'SANDBOX-01\intruder', 'intruder')) {
+    ([pscredential]::new($rejectedPrincipal, $secret)) | Export-Clixml -LiteralPath $credentialXml
+    Assert-Throws { . $credEnroll } '*exported guest credential principal differs*'
+}
 """)

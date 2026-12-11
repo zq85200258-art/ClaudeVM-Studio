@@ -111,6 +111,77 @@ class RdpDockTests(unittest.TestCase):
         self.assertFalse(self.dock._tainted)
         self.assertTrue(self.dock._gate_closed)
 
+    def test_tainted_dock_permits_hide_exit_fullscreen_and_disconnect_while_blocking_show(self):
+        self.dock._host = self.host
+        self.host.Visible = True
+        self.dock._fullscreen_state["active"] = True
+        self.dock._close_gate(tainted=True)
+        self.assertTrue(self.dock.tainted)
+
+        for blocked in (
+            {**self.layout, "visible": True, "hidden": False},
+            {**self.layout, "visible": True, "hidden": True, "require_hidden_ack": True},
+        ):
+            with self.subTest(blocked=blocked), self.assertRaises(BackendError) as raised:
+                self.dock.update_layout({**blocked, "_generation": self.dock.layout_generation})
+            self.assertEqual(raised.exception.code, "NATIVE_RDP_FAILED")
+
+        with self.assertRaises(BackendError) as raised:
+            self.dock.set_fullscreen(True)
+        self.assertEqual(raised.exception.code, "NATIVE_RDP_FAILED")
+
+        fullscreen_calls = []
+
+        def fake_fullscreen(_form, state, enabled, **kwargs):
+            fullscreen_calls.append((enabled, kwargs.get("animate")))
+            state["active"] = enabled
+            return enabled
+
+        with patch("backend.rdp_dock.apply_window_fullscreen", side_effect=fake_fullscreen):
+            self.assertEqual(self.dock.set_fullscreen(False, animate=True), {"fullscreen": False})
+        self.assertFalse(self.dock.is_fullscreen())
+        self.assertEqual(fullscreen_calls, [(False, False), (False, False)])
+
+        hide_result = self.dock.update_layout({
+            **self.layout, "hidden": True, "visible": False, "require_hidden_ack": True,
+            "_generation": self.dock.layout_generation,
+        })
+        self.assertTrue(hide_result["hidden_ack"])
+        self.assertFalse(self.host.Visible)
+        self.assertTrue(self.dock.tainted)
+        with self.assertRaises(BackendError):
+            self.dock.update_layout({
+                **self.layout, "visible": True, "hidden": False, "_generation": self.dock.layout_generation,
+            })
+
+        self.host.DetachAndDispose.return_value = SimpleNamespace(
+            IsCompleted=True, IsFaulted=False, IsCanceled=False, Result=True,
+        )
+        with patch("backend.rdp_dock.apply_window_fullscreen", return_value=False):
+            disconnected = self.dock.disconnect()
+        self.assertEqual(disconnected["connection_state"], 0)
+        self.assertFalse(self.dock.tainted)
+
+        # Re-taint and verify connect() also recovers via quiesce() and unblocks visible=True.
+        self.dock._host = self.host
+        self.host.IsDisposed = False
+        self.host.ConnectionState = 0
+        self.host.Open.side_effect = lambda *_args: setattr(self.host, "ConnectionState", 1)
+        self.dock._close_gate(tainted=True)
+        with (
+            patch.object(self.dock, "ensure_available"),
+            patch("backend.rdp_dock.read_credential", return_value=("", "fixture", "fixture")),
+            patch("backend.rdp_dock.apply_window_fullscreen", return_value=False),
+        ):
+            connected = self.dock.connect(self.config, self.temp)
+        self.assertFalse(self.dock.tainted)
+        self.assertEqual(connected["connection_state"], 1)
+        shown = self.dock.update_layout({
+            **self.layout, "visible": True, "hidden": False, "_generation": self.dock.layout_generation,
+        })
+        self.assertTrue(shown["attached"])
+        self.assertTrue(self.host.Visible)
+
     def test_connect_uses_exact_signature_and_invokes_ui_thread(self):
         identity = ("", "fixture-" + uuid4().hex, uuid4().hex)
         rdp = self.config["rdp"]

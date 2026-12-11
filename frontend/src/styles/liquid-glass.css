@@ -1848,15 +1848,18 @@ html[data-theme='light'] .toast-capsule {
   width: 100%;
   min-width: 0;
   padding: 7px 9px;
-  border: 1px solid var(--glass-border, rgba(127, 127, 127, 0.3));
+  border: 1px solid var(--glass-border-inner);
   border-radius: 9px;
-  background: var(--surface, transparent);
+  background: var(--glass-input-bg);
   color: var(--text-primary);
   font: inherit;
 }
 
 .sidebar.collapsed .profile-selector {
   padding-inline: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .profile-settings {
@@ -1869,7 +1872,7 @@ html[data-theme='light'] .toast-capsule {
   align-items: center;
   gap: 8px;
   padding-block: 9px;
-  border-bottom: 1px solid var(--glass-border, rgba(127, 127, 127, 0.2));
+  border-bottom: 1px solid var(--glass-border-inner);
 }
 
 .profile-entry strong,
@@ -1897,9 +1900,9 @@ html[data-theme='light'] .toast-capsule {
 .profile-editor input {
   width: 100%;
   padding: 8px 10px;
-  border: 1px solid var(--glass-border, rgba(127, 127, 127, 0.3));
+  border: 1px solid var(--glass-border-inner);
   border-radius: 8px;
-  background: var(--surface, transparent);
+  background: var(--glass-input-bg);
   color: var(--text-primary);
 }
 
@@ -1912,4 +1915,15 @@ html[data-theme='light'] .toast-capsule {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+
+.audit-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.audit-results .profile-entry {
+  grid-template-columns: minmax(0, 1fr) auto;
 }

@@ -90,8 +90,9 @@ export function BridgeView({
   const sampleAgeText = quota.source === 'official_sync' ? formatSampleAge(quota.sampled_at) : '';
   const sampleStale = quota.source === 'official_sync' && isSampleStale(quota.sampled_at, 15);
 
-  const effortLabel = bridge.effort_source === 'studio' ? '默认思考强度（仅 Studio）' : '默认思考强度';
-  const canEditEffort = bridge.effort_source === 'studio' || Boolean(bridge.effort_revision);
+  const effortSource = { bridge: '桥接配置', studio: '仅 Studio', unavailable: '桥接配置不可用' }[bridge.effort_source];
+  const effortLabel = '默认思考强度（' + effortSource + '）';
+  const canEditEffort = bridge.effort_source === 'studio' || (bridge.effort_source === 'bridge' && !!bridge.effort_revision);
   const applyPlanPatch = (patch: Partial<Extract<PlanSettingsPayload, { plan_label: string }>>) => {
     onUpdatePlanSettings({
       plan_label: patch.plan_label ?? quota.plan_label,
@@ -415,7 +416,7 @@ export function BridgeView({
               <span className="kv-key">默认路由模型</span>
               <span className="badge accent">
                 <Sparkles size={12} />
-                {bridge.default_model.toUpperCase()} · {bridge.default_effort}
+                {bridge.default_model.toUpperCase()} · {bridge.effort_source === 'unavailable' ? effortSource : bridge.default_effort + ' · ' + effortSource}
               </span>
             </div>
             <div className="kv-row">

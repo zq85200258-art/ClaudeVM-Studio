@@ -167,11 +167,15 @@ def quota_snapshot(plan, status, calls, now):
     # A call up to five seconds ahead of this clock counts as occurring now.
     recent_end = bisect_right(calls, now + CALL_CLOCK_SKEW_SEC)
     until = parse_time(guard.get("cooldown_until"))
+    estimated = False
     remaining = guard.get("cooldown_remaining_sec")
     if until is None and type(remaining) is not int and recent_end:
-        until = min(calls[recent_end - 1], now) + cooldown
+        until = calls[recent_end - 1] + cooldown
+        estimated = True
     if until is not None:
         remaining = max(0, math.ceil(until - now))
+        if estimated:
+            remaining = min(remaining, cooldown)
     return {
         "plan_label": plan["label"],
         "source": "official_sync" if official_available else "local_counter",
@@ -319,7 +323,19 @@ class BridgeAdapter:
         locked = Path(config["host"]["locked_dir"]).resolve()
         if path.is_relative_to(locked) or after.st_nlink != 1:
             raise ValueError("Protected Bridge configuration.")
-        return (path, identity, raw), overrides, config["policy"]["default_effort"]
+        writable = bool(after.st_mode & stat.S_IWRITE)
+        if writable and os.name == "nt":
+            import _winapi
+
+            try:
+                handle = _winapi.CreateFile(str(path), 0x2, 7, 0, _winapi.OPEN_EXISTING, 0x00300000, 0)
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 5:
+                    raise
+                writable = False
+            else:
+                _winapi.CloseHandle(handle)
+        return (path, identity, raw, writable), overrides, config["policy"]["default_effort"]
 
     def _read_effort(self):
         if not self.effort_bound:
@@ -334,7 +350,7 @@ class BridgeAdapter:
         return {
             "default_effort": effort,
             "effort_source": "bridge",
-            "effort_revision": self._effort_revision if observed[1][-1] & stat.S_IWRITE else None,
+            "effort_revision": self._effort_revision if observed[3] else None,
         }
 
     @staticmethod
@@ -346,7 +362,7 @@ class BridgeAdapter:
             import _winapi
 
             # CREATE_NEW keeps the lock exclusive. Windows removes it when the handle closes.
-            create_new, delete_on_close, open_reparse_point, delete_access = 1, 0x04000000, 0x00200000, 0x00010000
+            create_new, delete_on_close, open_reparse_point, delete_access = 1, 0x04000000, 0x00300000, 0x00010000
             handle = _winapi.CreateFile(
                 str(lock), _winapi.GENERIC_WRITE | delete_access, 0, 0, create_new,
                 delete_on_close | open_reparse_point, 0,
@@ -369,7 +385,7 @@ class BridgeAdapter:
         try:
             observed, overrides, previous = self._observe_effort()
             path = observed[0]
-            if not observed[1][-1] & stat.S_IWRITE:
+            if not observed[3]:
                 raise PermissionError
             if not revision or revision != self._effort_revision or observed != self._effort_observation:
                 raise BackendError("CONFIG_CONFLICT", "The Bridge configuration changed. Refresh and try again.")
@@ -422,7 +438,7 @@ class BridgeAdapter:
             resolved = path.resolve(strict=False)
             protected = ("backend", "native", "config.example.json", "config.local.json")
             client_owned = resolved.parent.name.casefold() == "state" and resolved.name.casefold() in {
-                "call_history.json", "client.lock",
+                "call_history.json", "client.lock", "client.transition.lock",
             }
             if client_owned or path.is_dir() or any(resolved.is_relative_to(ROOT / name) for name in protected):
                 raise ValueError

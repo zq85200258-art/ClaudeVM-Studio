@@ -255,6 +255,7 @@ class StudioTrayTests(unittest.TestCase):
         self.assertEqual([args.args[0] for args in core.PostWebMessageAsJson.call_args_list], [
             '{"type":"studio-visibility","visible":false}',
             '{"type":"studio-visibility","visible":true}',
+            '{"type":"studio-fullscreen","fullscreen":false}',
             '{"type":"studio-visibility","visible":false}',
             '{"type":"studio-visibility","visible":true}',
         ])

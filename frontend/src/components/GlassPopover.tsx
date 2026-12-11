@@ -81,7 +81,10 @@ export function GlassPopover({
       if (ready) setAcknowledged(true);
       else onCloseRef.current();
     });
-    return () => { current = false; };
+    return () => {
+      current = false;
+      if (!panelRef.current && leaseRef.current === lease) release();
+    };
   }, [acquire, open, release]);
 
   useLayoutEffect(() => release, [release]);

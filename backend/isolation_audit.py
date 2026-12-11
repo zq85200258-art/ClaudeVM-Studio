@@ -101,7 +101,8 @@ try {
     if ($connected.Count) {
         $switches = 'isolated'
         foreach ($nic in $connected) {
-            if ($nic.SwitchName -eq 'Default Switch') { $switches = 'unsafe'; break }
+            if ($nic.SwitchName -eq 'Default Switch' -or
+                [string]$nic.SwitchId -eq 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444') { $switches = 'unsafe'; break }
             try { $switch = Get-VMSwitch -Id $nic.SwitchId } catch { $switch = $null }
             if ($switch.SwitchType -eq 'External') { $switches = 'unsafe'; break }
             if ($switch.SwitchType -notin @('Internal', 'Private')) { $switches = 'unknown' }
@@ -125,7 +126,7 @@ $inputData = ConvertFrom-Json -InputObject $env:STUDIO_AUDIT_INPUT
 if ($vm.State -ne 'Running') { return }
 # The exporting Windows user decrypts the credential in this process.
 $credentialPath = $env:STUDIO_CREDENTIAL_FILE
-for ($item = Get-Item -LiteralPath $credentialPath; $item; $item = $item.Parent) {
+for ($item = Get-Item -LiteralPath $credentialPath -Force; $item; $item = $item.Parent) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid credential path' }
     if ($item -is [IO.FileInfo]) {
         if ($item.Length -gt 65536) { throw 'Invalid credential file' }
@@ -176,12 +177,16 @@ $guestScript = {
     try {
         $override = Get-WinUILanguageOverride
         $langs = @(Get-WinUserLanguageList)
-        $location = Get-WinHomeLocation
-        $region = [Globalization.RegionInfo]::new($settings.country)
+        $regionMatches = $true
+        if ($settings.country) {
+            $location = Get-WinHomeLocation
+            $region = [Globalization.RegionInfo]::new($settings.country)
+            $regionMatches = $location.GeoId -eq $region.GeoId
+        }
         $result.locale = (Get-WinSystemLocale).Name -eq 'en-US' -and (Get-UICulture).Name -eq 'en-US' -and
             (!$override -or $override.Name -eq 'en-US') -and (Get-Culture).Name -eq 'en-US' -and
             $langs.Count -eq 1 -and $langs[0].LanguageTag -eq 'en-US' -and
-            (@($langs[0].InputMethodTips) -join ',') -eq '0409:00000409' -and $location.GeoId -eq $region.GeoId
+            (@($langs[0].InputMethodTips) -join ',') -eq '0409:00000409' -and $regionMatches
     } catch {}
     function BrowserPolicy {
         $complete = $true
@@ -190,7 +195,6 @@ $guestScript = {
             $names = @('chrome.exe', 'msedge.exe', 'brave.exe', 'firefox.exe', 'chromium.exe')
             $filter = ($names | ForEach-Object { "Name='$_'" }) -join ' OR '
             $browsers = @(Get-CimInstance -ClassName Win32_Process -Filter $filter)
-            if (!$browsers.Count) { $complete = $false }
             foreach ($browser in $browsers) {
                 if (!$browser.CommandLine) { $complete = $false }
                 elseif ($browser.CommandLine -match $flags) { return $false }
@@ -262,14 +266,42 @@ $guestScript = {
     $result.browsers = BrowserPolicy
 
     function GuestBoundary($gateway) {
-        if (!$gateway) { return 'unknown' }
         try {
             $routes = @(Get-NetRoute -PolicyStore ActiveStore)
             $interfaces = @(Get-NetIPInterface -PolicyStore ActiveStore | Where-Object {
                 $_.ConnectionState -eq 'Connected' -and $_.InterfaceIndex -ne 1
             })
-            if (!$interfaces.Count -or !$routes.Count) { return 'unknown' }
+            if (!$interfaces.Count) { return 'unknown' }
             $activeIf = @($interfaces | Select-Object -ExpandProperty InterfaceIndex -Unique)
+            $connectionProfiles = @(Get-NetConnectionProfile | Where-Object { $_.InterfaceIndex -in $activeIf })
+            if (@($connectionProfiles.InterfaceIndex | Select-Object -Unique).Count -ne $activeIf.Count) { return 'unknown' }
+            $profileNames = @($connectionProfiles | ForEach-Object {
+                if ($_.NetworkCategory -eq 'DomainAuthenticated') { 'Domain' } else { [string]$_.NetworkCategory }
+            } | Select-Object -Unique)
+            $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { $_.Name -in $profileNames })
+            if (!$profiles.Count -or $profiles.Count -ne $profileNames.Count) { return 'unknown' }
+            if (@($profiles | Where-Object { $_.Enabled -eq 'False' -or $_.DefaultOutboundAction -in @('Allow', 'NotConfigured') }).Count) {
+                return 'unsafe'
+            }
+            if (@($profiles | Where-Object { $_.Enabled -ne 'True' -or $_.DefaultOutboundAction -ne 'Block' }).Count) {
+                return 'unknown'
+            }
+            $allows = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Allow |
+                Where-Object {
+                    $ruleProfiles = ([string]$_.Profile) -split ',\s*'
+                    'Any' -in $ruleProfiles -or @($ruleProfiles | Where-Object { $_ -in $profileNames }).Count
+                })
+            if ($allows.Count) {
+                $filters = @($allows | Get-NetFirewallAddressFilter)
+                if ($filters.Count -ne $allows.Count) { return 'unknown' }
+                foreach ($filter in $filters) {
+                    if (!$filter.RemoteAddress) { return 'unknown' }
+                    if (@($filter.RemoteAddress | Where-Object {
+                        $_ -notin @($gateway, '127.0.0.1', '::1', ($gateway + '/32'), ($gateway + '/128'))
+                    }).Count) { return 'unsafe' }
+                }
+            }
+            if (!$gateway -or !$routes.Count) { return 'unknown' }
             $routes = @($routes | Where-Object { $_.InterfaceIndex -in $activeIf })
             $defaults = @($routes | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0', '::/0') })
             if (@($defaults | Where-Object { $_.NextHop -ne $gateway }).Count) { return 'unsafe' }
@@ -287,33 +319,6 @@ $guestScript = {
             if ($routedElsewhere.Count) { return 'unsafe' }
             if (!$dns.Count -or !$up.Count -or $up.Count -ne $activeIf.Count) { return 'unknown' }
             if (($v6Adapters.Count -or $v6Routes.Count) -and !$v6Tunnel.Count) { return 'unknown' }
-            $connectionProfiles = @(Get-NetConnectionProfile | Where-Object { $_.InterfaceIndex -in $activeIf })
-            if (@($connectionProfiles.InterfaceIndex | Select-Object -Unique).Count -ne $activeIf.Count) { return 'unknown' }
-            $profileNames = @($connectionProfiles | ForEach-Object {
-                if ($_.NetworkCategory -eq 'DomainAuthenticated') { 'Domain' } else { [string]$_.NetworkCategory }
-            } | Select-Object -Unique)
-            $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { $_.Name -in $profileNames })
-            if (!$profiles.Count -or $profiles.Count -ne $profileNames.Count) { return 'unknown' }
-            if (@($profiles | Where-Object { $_.Enabled -eq 'False' -or $_.DefaultOutboundAction -eq 'Allow' }).Count) {
-                return 'unsafe'
-            }
-            if (@($profiles | Where-Object { $_.Enabled -ne 'True' -or $_.DefaultOutboundAction -ne 'Block' }).Count) {
-                return 'unknown'
-            }
-            $allows = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Allow |
-                Where-Object {
-                    $ruleProfiles = ([string]$_.Profile) -split ',\s*'
-                    'Any' -in $ruleProfiles -or @($ruleProfiles | Where-Object { $_ -in $profileNames }).Count
-                })
-            if ($allows.Count) {
-                $filters = @($allows | Get-NetFirewallAddressFilter)
-                if ($filters.Count -ne $allows.Count) { return 'unknown' }
-                foreach ($filter in $filters) {
-                    if (!$filter.RemoteAddress -or @($filter.RemoteAddress | Where-Object {
-                        $_ -notin @($gateway, '127.0.0.1', '::1', ($gateway + '/32'), ($gateway + '/128'))
-                    }).Count) { return 'unknown' }
-                }
-            }
             if (!(Get-Service -Name MpsSvc | Where-Object Status -eq 'Running')) { return 'unknown' }
             return 'isolated'
         } catch { return 'unknown' }
@@ -412,6 +417,17 @@ class AuditOperation(TraceCancellation):
         self.reason = None
         self.done = Event()
         self.results = {}
+        self.worker = None
+        self.released = False
+
+    @property
+    def retired(self):
+        with self.lock:
+            return self.released and (self.worker is None or not self.worker.is_alive())
+
+    def release(self):
+        with self.lock:
+            self.released = True
 
     def cancel(self, reason="AUDIT_CANCELLED"):
         with self.lock:
@@ -429,10 +445,9 @@ class AuditOperation(TraceCancellation):
         return min(self.expires, monotonic() + 8)
 
     def record(self, check, code):
-        # Only the audit worker writes evidence. The API reads after completion
-        # or takes a fixed-key snapshot when the wall budget expires.
-        if not self() and monotonic() < self.expires:
-            self.results[check] = code
+        with self.lock:
+            if not self() and monotonic() < self.expires:
+                self.results[check] = code
 
     def run(self, inspect):
         failed = False
@@ -442,20 +457,29 @@ class AuditOperation(TraceCancellation):
             try:
                 inspect()
             except Exception:
-                failed = True
+                with self.lock:
+                    failed = True
             finally:
                 self.done.set()
 
-        Thread(target=work, name="studio-isolation-audit", daemon=True).start()
+        with self.lock:
+            self.worker = Thread(target=work, name="studio-isolation-audit", daemon=True)
+            self.worker.start()
         if not self.done.wait(max(0, self.expires - monotonic())):
             self.cancel("DEADLINE")
-        if self.reason == "PROFILE_CHANGED":
+        with self.lock:
+            reason = self.reason
+            codes = self.results.copy()
+            incomplete = failed
+        if reason is None:
+            self.worker.join()
+        if reason == "PROFILE_CHANGED":
             raise changed()
-        if self.reason == "AUDIT_CANCELLED":
+        if reason == "AUDIT_CANCELLED":
             raise BackendError("AUDIT_CANCELLED", "The isolation audit was cancelled.")
-        if failed and self.reason != "DEADLINE":
+        if incomplete and reason != "DEADLINE":
             raise BackendError("AUDIT_UNAVAILABLE", "The isolation audit could not complete.")
-        return report(self.results, default="DEADLINE")
+        return report(codes, default="DEADLINE")
 
 
 def report(codes=None, *, default="DEMO"):
@@ -520,7 +544,7 @@ def _uniqueness(binding, operation):
 DOCUMENTATION_NETWORKS = tuple(map(ipaddress.ip_network, (
     "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32",
 )))
-EXAMPLE_VM_ALIASES = frozenset(("example vm", "claude-sandbox-vm", "workstation-01"))
+EXAMPLE_VM_ALIASES = frozenset(("example vm", "claude-sandbox-vm", "workstation-01", "claudeuser"))
 
 EXAMPLE_ALIAS = re.compile(
     r"(?i)^(?:example|demo|placeholder|changeme|your[-_ ]+(?:vm|user|host|account))"
@@ -670,7 +694,7 @@ def inspect_isolation(binding, profile, operation, installed, *, native=ROOT / "
         except ValueError:
             relay = ""
         settings.update(username=identity["guest_username"], host_name=identity["guest_computer_name"],
-                        timezone=identity["expected_timezone_id"], country=network["expected_country"] or "US", gateway=relay)
+                        timezone=identity["expected_timezone_id"], country=network["expected_country"], gateway=relay)
         path = (binding.base / vm["credential_ref"]).absolute()
         try:
             reject_reparse_chain(path)

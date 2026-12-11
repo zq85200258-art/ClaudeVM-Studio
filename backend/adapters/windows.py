@@ -124,14 +124,15 @@ class WindowsJob:
             while found:
                 if entry.process_id == process.pid:
                     thread = kernel.OpenThread(2, False, entry.thread_id)  # THREAD_SUSPEND_RESUME
-                    if not thread:
-                        raise c.WinError(c.get_last_error())
-                    try:
-                        if kernel.ResumeThread(thread) == 1:
-                            return
-                        raise OSError("Could not resume audit process")
-                    finally:
-                        kernel.CloseHandle(thread)
+                    if thread:
+                        try:
+                            previous = kernel.ResumeThread(thread)
+                            if previous == 1:
+                                return
+                            if previous == 0xFFFFFFFF:
+                                raise c.WinError(c.get_last_error())
+                        finally:
+                            kernel.CloseHandle(thread)
                 entry.size = c.sizeof(entry)
                 found = kernel.Thread32Next(snapshot, c.byref(entry))
             raise OSError("Audit process has no primary thread")
@@ -197,6 +198,8 @@ def run_job(command, env, *, operation, deadline, input_data=None):
             with suppress(OSError):
                 if process.poll() is None:
                     process.kill()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=1.0)
             if reader is None:
                 process.stdout.close()
             if writer is None and process.stdin is not None:

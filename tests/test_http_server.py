@@ -14,8 +14,8 @@ from uuid import uuid4
 from backend import __main__ as launcher
 from backend.api import BackendAPI
 from backend.common import BackendError
-from backend.config_store import ConfigStore
-from backend.http_server import LOOPBACK, MAX_BODY, READ_CHUNK, ApiHandler, ApiServer, DeadlineReader
+from backend.config_store import V1_1_DEFAULTS, ConfigStore
+from backend.http_server import LOOPBACK, MAX_BODY, READ_CHUNK, REQUEST_TIMEOUT, ApiHandler, ApiServer, DeadlineReader
 from backend.mock_backend import MockBackend
 
 
@@ -305,6 +305,28 @@ class HttpTests(unittest.TestCase):
             )
         self.assertEqual((status, body["error"]["code"]), (408, "REQUEST_TIMEOUT"))
 
+    def test_post_resets_timeout_when_transport_supports_settimeout(self):
+        class TimedMemorySocket(MemorySocket):
+            def __init__(self, incoming):
+                super().__init__(incoming)
+                self.timeouts = []
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+        head = (
+            f"POST /api/v1/actions/vm_disconnect HTTP/1.1\r\n"
+            f"Host: {LOOPBACK}:{self.server.server_port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: 2\r\n\r\n{{}}"
+        ).encode("ascii")
+        transport = TimedMemorySocket(head)
+        ApiHandler(transport, (LOOPBACK, 0), self.server)
+        self.assertEqual(transport.timeouts, [REQUEST_TIMEOUT])
+        response = http.client.HTTPResponse(MemorySocket(transport.output))
+        response.begin()
+        self.assertEqual(response.status, 200)
+
 
 class LauncherHttpTests(unittest.TestCase):
     def test_refuses_implicit_live_http_before_loading_configuration(self):
@@ -325,7 +347,7 @@ class LauncherHttpTests(unittest.TestCase):
         ):
             with (
                 self.subTest(args=args, configured=configured),
-                patch.object(launcher, "ConfigStore"),
+                patch.object(launcher, "ConfigStore") as store,
                 patch.object(launcher.LiveBackend, "__init__", return_value=None),
                 patch.object(launcher.LiveBackend, "close"),
                 patch.object(launcher, "ApiServer") as server,
@@ -333,6 +355,8 @@ class LauncherHttpTests(unittest.TestCase):
                 patch.dict(os.environ),
                 redirect_stdout(StringIO()) as output,
             ):
+                store.return_value.current.return_value = (V1_1_DEFAULTS, Path("config.example.json"), True)
+                store.return_value.is_catalog = False
                 os.environ.pop("CLAUDEVM_HTTP_TOKEN", None)
                 if configured is not None:
                     os.environ["CLAUDEVM_HTTP_TOKEN"] = configured

@@ -656,9 +656,11 @@ function Assert-NoMcpRegistrations {
     if ($settings -isnot [pscustomobject]) { throw 'Invalid Claude configuration.' }
     $entries = @($settings)
     $projects = Get-QuotaField $settings 'projects'
-    if ($null -ne $projects) { $entries += @($projects.PSObject.Properties.Value) }
+    if ($null -ne $projects) {
+        foreach ($property in $projects.PSObject.Properties) { $entries += $property.Value }
+    }
     foreach ($entry in $entries) {
-        foreach ($key in @('mcpServers', 'enabledPlugins', 'enabledMcpjsonServers')) {
+        foreach ($key in @('mcpServers', 'enabledPlugins', 'enabledMcpjsonServers', 'enableAllProjectMcpServers', 'hooks', 'apiKeyHelper')) {
             $registration = Get-QuotaField $entry $key
             if ($null -eq $registration) { continue }
             if ($key -eq 'enabledPlugins' -and $registration -is [pscustomobject]) {
@@ -689,7 +691,9 @@ try {
         (Join-Path $GuestProfileDir '.claude\settings.json'),
         (Join-Path $GuestProfileDir '.claude\settings.local.json'),
         (Join-Path $env:ProgramFiles 'ClaudeCode\managed-mcp.json'),
-        (Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json')
+        (Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json'),
+        (Join-Path $env:ProgramData 'ClaudeCode\managed-mcp.json'),
+        (Join-Path $env:ProgramData 'ClaudeCode\managed-settings.json')
     )) {
         Assert-NoMcpRegistrations $path
     }
@@ -807,7 +811,7 @@ try {
         $timedOut = $true
         if ($proc.Id -ne $PID) {
             try {
-                $null = Invoke-NativeSafe -FilePath 'taskkill.exe' -ArgumentList @('/PID', [string]$proc.Id, '/T', '/F') -SuppressStderr
+                & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /PID $proc.Id /T /F 2>$null | Out-Null
             } catch {}
             try {
                 if (-not $proc.HasExited) { $proc.Kill() }

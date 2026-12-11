@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeout
+from contextlib import suppress
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Lock, get_ident
@@ -136,6 +137,13 @@ def notify_transition_ready(
         pass
 
 
+def post_fullscreen_reset(form):
+    with suppress(Exception):
+        core = form.browser.webview.CoreWebView2
+        if core is not None:
+            core.PostWebMessageAsJson('{"type":"studio-fullscreen","fullscreen":false}')
+
+
 def apply_window_fullscreen(
     form,
     saved_state: dict,
@@ -171,7 +179,8 @@ def apply_window_fullscreen(
     helper = _load_window_helper(native_dir)
 
     def toggle():
-        if getattr(form, "IsDisposed", False) or not getattr(form, "IsHandleCreated", True):
+        if (getattr(form, "IsDisposed", False) or not getattr(form, "IsHandleCreated", True)
+                or enabled and not getattr(form, "Visible", True)):
             return False
         if not animate and helper is not None and hasattr(helper, "CancelActiveTransition"):
             helper.CancelActiveTransition(int(form.Handle.ToInt64()))
@@ -481,6 +490,8 @@ class RdpDock:
 
     def set_fullscreen(self, enabled: bool, *, dark: bool = False, bar_height: float = 38.0,
                        animate: bool = True) -> dict:
+        animate = animate and not self._tainted
+
         def toggle(form):
             previous = self.is_fullscreen()
             active = apply_window_fullscreen(
@@ -509,7 +520,7 @@ class RdpDock:
         if self._window is None or os.name != "nt":
             self._fullscreen_state["active"] = bool(enabled)
             return {"fullscreen": bool(enabled)}
-        active = self._on_ui(toggle, self.is_fullscreen, recovery=not enabled and not animate)
+        active = self._on_ui(toggle, self.is_fullscreen, recovery=not enabled)
         return {"fullscreen": active}
 
     def _signal_transition(self, *, content_ready: bool) -> None:
@@ -552,6 +563,10 @@ class RdpDock:
             from System.Drawing import Rectangle
             from ClaudeVMNative import NativeRdpHost
 
+            if not all(hasattr(NativeRdpHost, member) for member in (
+                "DetachAndDispose", "SetSizingMode", "HasLockedRedirectionPolicy",
+            )):
+                raise RuntimeError("The loaded RDP DLL is out of date.")
             self._bounds_type = Rectangle
             self._uint_type = UInt32
             self._host_type = NativeRdpHost
@@ -563,6 +578,10 @@ class RdpDock:
     @property
     def layout_generation(self):
         return self._gate_generation
+
+    @property
+    def tainted(self):
+        return self._tainted
 
     def _close_gate(self, *, tainted=False):
         with self._gate_lock:
@@ -591,6 +610,7 @@ class RdpDock:
             if self._form_ready(form) and (generation != self._taint_hidden_generation or self.is_fullscreen()):
                 apply_window_fullscreen(form, self._fullscreen_state, False,
                                         native_dir=self._native_dir, animate=False)
+                post_fullscreen_reset(form)
                 self._transition_deadline = 0.0
                 self._taint_hidden_generation = generation
         except Exception:
@@ -658,6 +678,9 @@ class RdpDock:
             self._reap_detached()
             host = self._host
             try:
+                if host is not None and getattr(host, "IsDisposed", False) is True:
+                    with self._gate_lock:
+                        self._host = self._detach_task = host = None
                 if host is not None:
                     host.Visible = False
                 active = apply_window_fullscreen(
@@ -863,11 +886,14 @@ class RdpDock:
                 result["hidden_ack"] = True
             return result
 
-        return self._on_ui(update, unavailable, generation=layout.get("_generation"))
+        return self._on_ui(
+            update, unavailable, generation=layout.get("_generation"),
+            recovery=bool((layout.get("hidden") or layout.get("require_hidden_ack")) and not layout.get("visible")),
+        )
 
     def connect(self, vm, base, *, expected_principal=None):
         self.ensure_available()
-        if self._tainted:
+        if self._tainted or self._host is not None and self._disconnect_requested:
             self.quiesce()
         generation = self._gate_generation
         current = self._on_ui(self._status, lambda: None)
@@ -933,6 +959,10 @@ class RdpDock:
         return self._on_ui(open_session, self._disconnected, generation=generation)
 
     def disconnect(self):
+        if self._tainted:
+            self.quiesce()
+            return self._disconnected()
+
         def close_session(_form):
             if self._host is None:
                 return self._disconnected()

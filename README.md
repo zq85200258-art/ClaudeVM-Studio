@@ -13,6 +13,10 @@
 - **Companion Agent Skill (`skills/claude-vm/`)**: Included [claude-vm/SKILL.md](skills/claude-vm/SKILL.md) defining the Zero-CN ASCII airlock workflow, Anthropic Usage Policy & Consumer ToS pre-flight checklist, standing `opus` model policy, and session/quota/circuit-breaker discipline for MCP callers.
 - **100% Config-Driven & Open-Source Safe**: Zero hardcoded real IPs, credentials, or vendor names. Built-in `--mock` mode lets anyone preview or contribute to the UI without Hyper-V.
 
+## v2
+
+RFC-0002 is implemented through PR-1 to PR-6. Bridge installs run a protected SYSTEM daemon and use per-instance credentials, queues and retention. Studio publishes section-level snapshot deltas and can edit the Bridge thinking effort when its operator configuration is writable. The opt-in 2.0 catalog pins VM identities, checks for overlapping bindings, and detaches the current RDP session before switching. The read-only isolation audit runs on demand. Existing 1.1 files keep their format until explicit promotion. [RFC-0002](rfcs/0002-v2-hardening-and-multi-profile.md)
+
 ## Architecture
 
 - **Frontend (`frontend/`)**: React 19 + TypeScript + Vite + Motion (iOS 27 Liquid Glass design system).
@@ -76,10 +80,9 @@ Follow [bridge/README.md](bridge/README.md) to deploy the isolated VMBus MCP bri
 python -B -m unittest discover -s bridge -p "test_*.py" -v
 ```
 
-## Experimental Proposals (`rfcs/`) — Design Only
+## RFCs
 
-> [!WARNING]
-> Proposals under [`rfcs/`](rfcs/README.md) are **draft architectural explorations only and are NOT implemented in v1.x**. Current `ClaudeVM Studio` remains strictly air-gapped at the host filesystem boundary (`fDisableCdm=1`, zero shared folders, explicit staged VMBus jobs via [`bridge/gate.py`](bridge/gate.py)).
+[RFC-0001](rfcs/0001-host-direct-edit.md) and [RFC-0003](rfcs/0003-l3-wireguard-snat-tcp-alignment.md) are Draft / Not Implemented. The host filesystem boundary uses staged and validated VMBus jobs with RDP drive redirection disabled.
 
 ### [RFC-0001: Direct Host File Editing from Inside the VM](rfcs/0001-host-direct-edit.md)
 
@@ -87,7 +90,7 @@ Explores aggressive designs for letting Claude Code / Claude Desktop inside the 
 
 | Approach | Transport | `gate.py` Airlock | Verdict |
 | :--- | :--- | :--- | :--- |
-| **Current Baseline (v1.x)** | VMBus / PowerShell Direct | Double preflight on staged jobs | **Keep as default** |
+| **Current Baseline (v2)** | VMBus / PowerShell Direct | Double preflight on staged jobs | **Keep as default** |
 | **Option 3: Scoped Filesystem MCP/RPC Broker** | `AF_HYPERV` (no TCP/IP) | Per-call read/write filtering | **First prototype candidate** (no guest OS mount; host `git worktree` + diff approval; shell forbidden) |
 | **Option 1: NTFS Shadow + Atomic Patch Broker** | `AF_HYPERV` | Inline on sync & apply | Consider only if native guest IDE/test tools are required |
 | **Option 2: Sanitizing Virtual Mount (WinFsp / 9P)** | `AF_HYPERV` | Per-operation policy & metadata strip | Heavy driver/oplock/cache complexity; IDE-in-VM only |
@@ -109,7 +112,7 @@ Read the full specification, threat model, and mandatory prototype guardrails in
 - [Backend-Frontend API Contract](docs/API_CONTRACT.md)
 - [Turnkey MCP Bridge Setup Guide](bridge/README.md)
 - [Companion `claude-vm` Agent Skill](skills/claude-vm/SKILL.md)
-- [Experimental Proposals (`rfcs/`) — Draft Only](rfcs/README.md)
+- [RFC index](rfcs/README.md)
 
 ## License
 

@@ -71,13 +71,24 @@ class NativeBuildTests(unittest.TestCase):
         self.assertIn("ClearPassword();", dispose)
         self.assertIn('session.ClearTextPassword = "";', self.code)
         self.assertLess(opened.index("_client.Connect();"), opened.index("ClearPassword();"))
-        detach = self.block("public async Task<bool> DetachAndDispose", "protected override void Dispose")
+        detach = self.block("public Task<bool> DetachAndDispose", "protected override void Dispose")
+        self.assertIn("if (InvokeRequired) throw new InvalidOperationException", detach)
+        self.assertIn("new TaskCompletionSource<bool>()", detach)
+        self.assertIn("new System.Windows.Forms.Timer()", detach)
+        self.assertIn("Math.Max(1, timeoutMs)", detach)
+        self.assertNotIn("Task.Delay", detach)
         self.assertLess(detach.index("Hide();"), detach.index("_client.Disconnect();"))
-        self.assertIn("await Task.Delay(15);", detach)
-        self.assertIn("deadline.ElapsedMilliseconds <= timeoutMs", detach)
-        cleanup = detach.split("finally", 1)[1]
-        for step in ("Parent.Controls.Remove(this)", "_ax.Dispose()", "Dispose();"):
-            self.assertIn(step, cleanup)
+        self.assertLess(detach.index("ClearPassword();"), detach.index("_client.Disconnect();"))
+        for step in ("StopDetachTimer();", "Dispose();", "completion.TrySetResult(disconnected);",
+                     "completion.TrySetException(error);"):
+            self.assertIn(step, detach)
+        disconnected = self.block("internal void HandleDisconnected", "private void ScheduleReclip")
+        self.assertIn("StopDetachTimer();", disconnected)
+        self.assertIn("BeginInvoke(new MethodInvoker(delegate { FinishDetach(true); }));", disconnected)
+        for step in ("StopDetachTimer();", "_client = null;", "base.Dispose(true);", "completion.TrySetResult(true);"):
+            self.assertIn(step, dispose)
+        disconnect = self.block("public void Disconnect(", "private void ClearPassword(")
+        self.assertIn("ClearPassword();", disconnect.split("finally", 1)[1])
         erase = self.block("protected override void WndProc(ref Message m)\n        {\n            if (m.Msg == NativeWin32.WM_ERASEBKGND)\n            {\n                try", "protected override void OnHandleCreated")
         self.assertLess(erase.index("catch (COMException)"), erase.index("base.WndProc"))
 

@@ -41,6 +41,7 @@ export function GlassSidebar({
   switching,
   onSwitch,
 }: GlassSidebarProps) {
+  const activeProfileName = catalog?.profiles.find(({ id }) => id === catalog.active_profile_id)?.profile_name;
   const ramGb = (snapshot.vm.memory_assigned_mb / 1024).toFixed(1);
   const maxGb = (snapshot.vm.memory_max_mb / 1024).toFixed(0);
   const hostFreeGb = (snapshot.vm.host_ram_free_mb / 1024).toFixed(1);
@@ -74,14 +75,14 @@ export function GlassSidebar({
         <select
           className="profile-selector"
           aria-label="当前工作区"
-          title="切换工作区"
+          title={activeProfileName ?? '切换工作区'}
           value={catalog.active_profile_id}
           disabled={switching || catalog.profiles.length < 2}
           onChange={(event) => onSwitch(event.target.value)}
         >
           {catalog.profiles.map((profile) => (
             <option key={profile.id} value={profile.id}>
-              {collapsed ? profile.id : profile.profile_name}
+              {profile.profile_name}
             </option>
           ))}
         </select>

@@ -52,12 +52,16 @@ function Assert-NoReparsePath {
 }
 
 function Assert-TrustedPath {
-    param([string]$Path, [switch]$AncestorOnly, [switch]$AllowIngress)
+    param([string]$Path, [switch]$AncestorOnly, [switch]$AllowIngress, [string]$IngressParent)
     Assert-NoReparsePath $Path
     $rights = [Security.AccessControl.FileSystemRights]
-    $replacement = $rights::Delete -bor $rights::DeleteSubdirectoriesAndFiles -bor
-        $rights::ChangePermissions -bor $rights::TakeOwnership -bor $rights::WriteAttributes -bor $rights::WriteExtendedAttributes
-    $current = $Path
+    $genericWrite = [uint32]0x10000000 -bor [uint32]0x40000000 -bor [uint32]0x02000000
+    $replacement = [uint32]($rights::Delete -bor $rights::DeleteSubdirectoriesAndFiles -bor
+        $rights::ChangePermissions -bor $rights::TakeOwnership) -bor $genericWrite
+    $attributes = [uint32]($rights::WriteAttributes -bor $rights::WriteExtendedAttributes)
+    $dataWrite = [uint32]($rights::WriteData -bor $rights::AppendData)
+    $commonData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
+    $current = [IO.Path]::GetFullPath($Path)
     $leaf = -not $AncestorOnly
     while ($current) {
         $acl = Get-Acl -LiteralPath $current
@@ -67,11 +71,36 @@ function Assert-TrustedPath {
             throw "Untrusted path owner: $current"
         }
         $mask = $replacement
-        if ($leaf -and -not $AllowIngress) { $mask = $mask -bor $rights::WriteData -bor $rights::AppendData }
-        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq 'Allow' -and
-                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-                $rule.IdentityReference.Value -notin $trusted -and ($rule.FileSystemRights -band $mask)) {
+        if ($leaf -or $current.TrimEnd('\') -ine $commonData) { $mask = $mask -bor $attributes }
+        if ($leaf -and -not $AllowIngress) { $mask = $mask -bor $dataWrite }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        $ingress = ''
+        if (($leaf -and $AllowIngress) -or ($IngressParent -and $current -ieq $IngressParent)) {
+            # Recognize only the installer's explicit child delegation paired with directory access.
+            $delegates = @($rules | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and
+                $_.InheritanceFlags -eq 'None' -and $_.PropagationFlags -eq 'None' -and
+                $_.IdentityReference.Value -match '\AS-1-(?:5-21(?:-[0-9]+){4}|12-1(?:-[0-9]+){4})\z' -and
+                $_.FileSystemRights -in @(
+                    [Security.AccessControl.FileSystemRights]'ReadAndExecute, CreateFiles, Synchronize',
+                    [Security.AccessControl.FileSystemRights]'ReadAndExecute, CreateFiles, CreateDirectories, Synchronize')
+            })
+            if ($delegates.Count -eq 1) { $ingress = $delegates[0].IdentityReference.Value }
+        }
+        foreach ($rule in $rules) {
+            $sid = $rule.IdentityReference.Value
+            if ($rule.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
+            $inheritOnly = $rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly
+            if ($inheritOnly -and -not $leaf -and $sid -eq 'S-1-3-0') { continue }
+            $bits = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rule.FileSystemRights.value__), 0)
+            if ($inheritOnly) {
+                if ($sid -eq $ingress -and -not $rule.IsInherited -and $rule.PropagationFlags -eq 'InheritOnly' -and
+                    $rule.InheritanceFlags -in @('ObjectInherit', 'ContainerInherit, ObjectInherit') -and
+                    $bits -eq [uint32]($rights::Modify -bor $rights::Synchronize)) { continue }
+                if ($bits -band ($replacement -bor $attributes -bor $dataWrite)) {
+                    throw "Untrusted inheritable path write rights: $current"
+                }
+            } elseif ($bits -band $mask) {
                 throw "Untrusted path write or replacement rights: $current"
             }
         }
@@ -157,15 +186,41 @@ public static class BridgeFileBoundary {
     }
 
     public static Sample Read(string path, int limit) {
-        using (var handle = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+        using (var handle = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00300000, IntPtr.Zero)) {
             FileStream stream = null;
             try { return ReadHandle(path, limit, handle, out stream); }
             finally { if (stream != null) stream.Dispose(); }
         }
     }
 
+    public static Sample ReadStaged(string root, string path, int limit) {
+        var directories = new System.Collections.Generic.Stack<SafeFileHandle>();
+        var parents = new System.Collections.Generic.Stack<string>();
+        string current = Path.GetDirectoryName(path);
+        while (!String.Equals(current, root, StringComparison.OrdinalIgnoreCase)) {
+            if (String.IsNullOrEmpty(current)) throw new IOException("Path escapes staging.");
+            parents.Push(current);
+            current = Path.GetDirectoryName(current);
+        }
+        parents.Push(root);
+        try {
+            foreach (string directory in parents) {
+                // Prevent writes and renames of each verified directory while opening the file.
+                var handle = CreateFileW(directory, 0x80, 1, IntPtr.Zero, 3, 0x02300000, IntPtr.Zero);
+                directories.Push(handle);
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                Info info;
+                if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if ((info.Attributes & 0x410) != 0x10) throw new IOException("Reparse point in staging directory.");
+            }
+            return Read(path, limit);
+        } finally {
+            while (directories.Count != 0) directories.Pop().Dispose();
+        }
+    }
+
     public static Sample Claim(string path, int limit) {
-        using (var handle = CreateFileW(path, 0x800C0000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+        using (var handle = CreateFileW(path, 0x800C0000, 1, IntPtr.Zero, 3, 0x00300000, IntPtr.Zero)) {
             FileStream stream = null;
             try {
                 Sample captured = ReadHandle(path, limit, handle, out stream);
@@ -183,7 +238,7 @@ public static class BridgeFileBoundary {
     }
 
     public static bool RemoveMatching(string path, byte[] expected, long ticks) {
-        using (var handle = CreateFileW(path, 0x80010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+        using (var handle = CreateFileW(path, 0x80010000, 1, IntPtr.Zero, 3, 0x00300000, IntPtr.Zero)) {
             FileStream stream = null;
             try {
                 Sample current = ReadHandle(path, expected.Length, handle, out stream);
@@ -396,7 +451,7 @@ function Set-BridgeLockedAcl {
     if ($ReadAccount -and $ReadAccount -ne $adminSid -and $ReadAccount -ne $systemSid) {
         $grant = if ($Directory) { 'ReadAndExecute' } else { 'Read' }
         $flags = if ($Layout -eq 'Traverse') { 'None' } else { $inherit }
-        if ($Layout -eq 'Traverse') { $grant = 'Traverse' }
+        if ($Layout -eq 'Traverse') { $grant = 'Traverse, ReadAttributes' }
         if ($Layout -in @('State', 'Ingress')) {
             $grant = 'ReadAndExecute, CreateFiles'
             $flags = 'None'
@@ -411,9 +466,13 @@ function Set-BridgeLockedAcl {
 }
 
 function Write-AtomicBytes {
-    param([string]$Path, [byte[]]$Bytes, [switch]$Locked)
+    param([string]$Path, [byte[]]$Bytes, [switch]$Locked, [string]$TempDirectory)
     Assert-NoReparsePath $Path
     $tmp = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
+    if ($TempDirectory) {
+        Assert-TrustedPath $TempDirectory
+        $tmp = Join-Path $TempDirectory ([IO.Path]::GetFileName($tmp))
+    }
     try {
         [System.IO.File]::WriteAllBytes($tmp, $Bytes)
         if ($Locked) {
@@ -676,6 +735,9 @@ function Assert-InstanceAvailable {
                     (Test-Descendant $pair.Second $pair.First)) { throw 'Bridge roots and locked directories must be distinct.' }
             }
             if ($ClientKey -ieq $otherKey) { throw 'The MCP server name is already assigned to another bridge.' }
+            if ($credentialXml -ieq $otherLocked -or (Test-Descendant $credentialXml $otherLocked)) {
+                throw 'The credential export cannot reside in another bridge locked directory.'
+            }
             if ($credentialXml -and $other.host.credential_xml -and
                 $credentialXml -ieq (Get-CanonicalLocalPath $other.host.credential_xml)) {
                 throw 'Each bridge requires its own credential export path.'
@@ -779,7 +841,7 @@ function Invoke-GuestDeployment {
                 if ($entry.Exists) { Write-GuestEntry $path ([Convert]::FromBase64String($entry.Bytes)) }
                 else {
                     Assert-GuestPath $path
-                    [IO.File]::Delete($path)
+                    if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
                 }
             }
             if (-not $request.LegacyRecovery) {
@@ -910,7 +972,7 @@ function Assert-DaemonOwnership {
         Assert-TrustedPath $Layout[$name]
     }
     foreach ($name in @('State', 'Queued', 'Staged')) { Assert-TrustedPath $Layout[$name] -AllowIngress }
-    Assert-TrustedPath $Layout.Status
+    Assert-TrustedPath $Layout.Status -IngressParent $Layout.State
     foreach ($name in @('Completed', 'Logs', 'Temp')) { Assert-ProtectedTree $Layout[$name] }
     foreach ($name in @('Queued', 'Running', 'Staged', 'State')) { Assert-PlainTree $Layout[$name] }
 }
@@ -921,19 +983,18 @@ function Initialize-DataLayout {
     Assert-NoReparsePath $Layout.Root
     if ([IO.Directory]::Exists($Layout.Root)) {
         Assert-DaemonOwnership $Layout
-        return
+    } else {
+        foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp', 'State', 'Queued', 'Staged')) {
+            $null = [IO.Directory]::CreateDirectory($Layout[$name])
+            if ($name -eq 'Temp') { Set-BridgeLockedAcl $Layout[$name] -Directory }
+            else { Set-BridgeLockedAcl $Layout[$name] -Directory -ReadAccount $usersSid }
+        }
+        Write-AtomicBytes -Path $Layout.Status -Bytes ($utf8NoBom.GetBytes('{}')) -Locked
+        Set-BridgeLockedAcl $Layout.Status -ReadAccount $usersSid
     }
-    foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp', 'State', 'Queued', 'Staged')) {
-        $null = [IO.Directory]::CreateDirectory($Layout[$name])
-        if ($name -eq 'Temp') { Set-BridgeLockedAcl $Layout[$name] -Directory }
-        else { Set-BridgeLockedAcl $Layout[$name] -Directory -ReadAccount $usersSid }
-    }
-    Write-AtomicBytes -Path $Layout.Status -Bytes ($utf8NoBom.GetBytes('{}')) -Locked
-    Set-BridgeLockedAcl $Layout.Status -ReadAccount $usersSid
     Set-BridgeLockedAcl $Layout.State -Directory -ReadAccount $Account -Layout State
-    foreach ($name in @('Queued', 'Staged')) {
-        Set-BridgeLockedAcl $Layout[$name] -Directory -ReadAccount $Account -Layout Ingress
-    }
+    Set-BridgeLockedAcl $Layout.Queued -Directory -ReadAccount $Account -Layout State
+    Set-BridgeLockedAcl $Layout.Staged -Directory -ReadAccount $Account -Layout Ingress
     Assert-DaemonOwnership $Layout
 }
 
@@ -1069,32 +1130,40 @@ function Restore-Recovery {
                 Write-AtomicBytes -Path $entry.Path -Bytes ([Convert]::FromBase64String($entry.Bytes)) -Locked
             }
             $acl = Get-Acl -LiteralPath $entry.Path
-            $acl.SetSecurityDescriptorSddlForm($entry.Sddl)
+            $acl.SetSecurityDescriptorSddlForm($entry.Sddl, [Security.AccessControl.AccessControlSections]::Access)
             Set-Acl -LiteralPath $entry.Path -AclObject $acl
         } elseif (-not $entry.AclOnly) {
-            [IO.File]::Delete($entry.Path)
+            if ([IO.File]::Exists($entry.Path)) { [IO.File]::Delete($entry.Path) }
         }
     }
     if ($Snapshot.Task.Xml) {
         Register-ScheduledTask @taskKey -Xml $Snapshot.Task.Xml -Force | Out-Null
         Disable-ScheduledTask @taskKey | Out-Null
         if ($Snapshot.Task.Enabled) {
-            $old = Read-ConfigObject $deployedConfig
-            foreach ($path in @($deployedConfig, $daemonScript, (Join-Path $lockedBin 'gate.py'),
-                    (Join-Path $lockedBin 'config_loader.py'))) { Assert-TrustedPath $path }
-            Assert-PythonRuntime $old.host.python_exe $lockedDir
-            $actions = @((Get-ScheduledTask @taskKey).Actions)
-            if ($actions.Count -ne 1 -or $actions[0].Execute -ine $powerShell -or
-                $actions[0].WorkingDirectory -ine $lockedBin -or
-                $actions[0].Arguments -notin @($actionArgs, $legacyActionArgs)) { throw 'The restored task action is not trusted.' }
-            Enable-ScheduledTask @taskKey | Out-Null
-            if ($Snapshot.Task.Running) { Start-ScheduledTask @taskKey }
+            try {
+                $old = Read-ConfigObject $deployedConfig
+                foreach ($path in @($deployedConfig, $daemonScript, (Join-Path $lockedBin 'gate.py'),
+                        (Join-Path $lockedBin 'config_loader.py'))) { Assert-TrustedPath $path }
+                Assert-PythonRuntime $old.host.python_exe $lockedDir
+                $actions = @((Get-ScheduledTask @taskKey).Actions)
+                if ($actions.Count -ne 1 -or $actions[0].Execute -ine $powerShell -or
+                    $actions[0].WorkingDirectory -ine $lockedBin -or
+                    $actions[0].Arguments -notin @($actionArgs, $legacyActionArgs)) { throw 'The restored task action is not trusted.' }
+                Enable-ScheduledTask @taskKey | Out-Null
+                if ($Snapshot.Task.Running) { Start-ScheduledTask @taskKey }
+            } catch {
+                Disable-ScheduledTask @taskKey -ErrorAction SilentlyContinue | Out-Null
+                Write-Warning "The restored task remains disabled. Verify its runtime and action before enabling it. $($_.Exception.Message)"
+            }
         }
     } elseif (Get-ScheduledTask @taskKey -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask @taskKey -Confirm:$false
     }
-    [IO.File]::Delete($recoveryPath)
-    foreach ($name in @('recovery.dpapi', 'recovery.salt')) { [IO.File]::Delete((Join-Path $lockedDir $name)) }
+    if ([IO.File]::Exists($recoveryPath)) { [IO.File]::Delete($recoveryPath) }
+    foreach ($name in @('recovery.dpapi', 'recovery.salt')) {
+        $path = Join-Path $lockedDir $name
+        if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+    }
 }
 
 function Read-ConfigObject {
@@ -1193,6 +1262,10 @@ $dpapiPath = Join-Path $lockedDir 'vm-cred.dpapi'
 $entropyPath = Join-Path $lockedDir 'entropy.bin'
 $recoveryPath = Join-Path $lockedDir 'install-recovery.json'
 $credentialXml = Get-CanonicalLocalPath ([IO.Path]::Combine($configBase, $config.host.credential_xml))
+if ([IO.Path]::GetExtension($credentialXml) -ine '.xml' -or
+    [IO.Path]::GetFileName($credentialXml) -in @('vm-cred.dpapi', 'entropy.bin', 'install-recovery.json', 'recovery.dpapi', 'recovery.salt')) {
+    throw 'host.credential_xml must name a guest credential XML export.'
+}
 $studioSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 if ($StudioUserAccount) {
     $account = [Security.Principal.NTAccount]::new($StudioUserAccount)
@@ -1208,13 +1281,15 @@ $daemonScript = Join-Path $lockedBin 'Host-VMBusDaemon.ps1'
 $deployedConfig = Join-Path $lockedBin $configName
 $actionArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $daemonScript
 $legacyActionArgs = $actionArgs + (' -ConfigPath "{0}"' -f $deployedConfig)
-$installerMutex = [Threading.Mutex]::new($false, 'Global\ClaudeVMBridgeInstaller')
-$installerHeld = $false
+$installLockPath = Join-Path $lockedDir 'install.lock'
+Assert-NoReparsePath $installLockPath
+if ([IO.File]::Exists($installLockPath)) { Assert-TrustedPath $installLockPath }
 try {
-    try { $installerHeld = $installerMutex.WaitOne(0) }
-    catch [Threading.AbandonedMutexException] { $installerHeld = $true }
-    if (-not $installerHeld) { throw 'Another bridge installation is in progress.' }
-    $installGuard = [IO.File]::Open((Join-Path $lockedDir 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $installGuard = [IO.File]::Open($installLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch [IO.IOException] {
+    throw 'Could not acquire the protected installation lock. Check whether an installation is in progress.'
+}
+try {
     $pauses = @()
     $candidate = $null
     $guestSession = $null
@@ -1318,6 +1393,15 @@ try {
         $config.host.locked_dir = $lockedDir
         $config.host.operator_config_path = $configPath
         $config.host.credential_xml = $credentialXml
+        if ([string]::IsNullOrWhiteSpace($config.host.python_exe)) {
+            try {
+                if (-not $installed.host.python_exe) { throw 'No installed runtime.' }
+                Assert-PythonRuntime $installed.host.python_exe $lockedDir
+                $config.host.python_exe = $installed.host.python_exe
+            } catch {
+                throw 'host.python_exe must point to a machine-wide python.exe or an administrator-staged python.exe under locked_dir.'
+            }
+        }
         $config.host.python_exe = $python = Find-Python $config.host.python_exe
         $candidate = Join-Path $lockedDir ('candidate-' + [guid]::NewGuid().ToString('N'))
         $null = [IO.Directory]::CreateDirectory($candidate)
@@ -1371,7 +1455,7 @@ try {
             GuestDirty = $false
             GuestPowerDirty = $false
         }
-        $rollback.Files += @(Get-RecoveryFile $dpapiPath; Get-RecoveryFile $entropyPath; Get-RecoveryFile $credentialXml -AclOnly)
+        $rollback.Files += @(Get-RecoveryFile $dpapiPath; Get-RecoveryFile $entropyPath)
         Save-Recovery $rollback
         Stop-DeploymentTask -Roots $roots -TaskChanged ([ref]$rollbackNeeded)
         Assert-Drained $roots
@@ -1384,15 +1468,25 @@ try {
         $credential = $null
         try { $credential = Get-InstalledCredential $vm.Id $guestUser } catch {}
         $reenroll = -not $credential
+        $xmlVerified = $false
+        $acceptedUsers = @($config.vm.guest_username, ".\$($config.vm.guest_username)", $guestUser)
         if (-not $credential -and [IO.File]::Exists($credentialXml)) {
-            try { $credential = Import-Clixml -LiteralPath $credentialXml } catch {}
+            try { $export = Import-Clixml -LiteralPath $credentialXml } catch { $export = $null }
+            if ($export) {
+                if ($export -isnot [pscredential] -or $export.UserName -notin $acceptedUsers) {
+                    throw 'The exported guest credential principal differs from the configured principal.'
+                }
+                $credential = $export
+                $xmlVerified = $true
+            }
         }
         if (-not $credential) {
             $credential = Get-Credential -UserName $guestUser -Message 'Enter the guest credential for this bridge.'
         }
-        if ($credential -isnot [pscredential] -or $credential.UserName -ine $guestUser) {
+        if ($credential -isnot [pscredential] -or $credential.UserName -notin $acceptedUsers) {
             throw 'The guest credential principal differs from the configured principal.'
         }
+        $credential = [pscredential]::new($guestUser, $credential.Password)
 
         if (-not $SkipGuestSetup -or $reenroll) {
             $rollback.Guest = @{ VmId = $vm.Id.ToString(); Config = $config.vm; Installation = $config.guest_installation; LegacyRoot = $legacyRoot; Files = @(); PriorPower = [string]$vm.State }
@@ -1417,10 +1511,19 @@ try {
         }
         if ($guestSession) { Close-DirectSession $guestSession; $guestSession = $null }
         Save-MachineCredential $vm.Id $guestUser $credential
-        if ([IO.File]::Exists($credentialXml)) { Set-BridgeLockedAcl $credentialXml -ReadAccount $studioSid }
+        if ([IO.File]::Exists($credentialXml) -and ((Test-Descendant $credentialXml $lockedDir) -or $xmlVerified)) {
+            $rollback.Files += Get-RecoveryFile $credentialXml -AclOnly
+            Save-Recovery $rollback
+            Set-BridgeLockedAcl $credentialXml -ReadAccount $studioSid
+        }
 
         foreach ($name in $files.Keys) {
             Write-AtomicBytes -Path (Join-Path $lockedBin $name) -Bytes $files[$name] -Locked
+        }
+        Set-BridgeLockedAcl $lockedDir -Directory -ReadAccount $studioSid -Layout Traverse
+        Set-BridgeLockedAcl $lockedBin -Directory -ReadAccount $studioSid -Layout Traverse
+        foreach ($name in @($configName, 'bridge.config.example.json')) {
+            Set-BridgeLockedAcl (Join-Path $lockedBin $name) -ReadAccount $studioSid
         }
         $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs -WorkingDirectory $lockedBin
         $startup = New-ScheduledTaskTrigger -AtStartup
@@ -1433,7 +1536,7 @@ try {
         $requestTime = [DateTimeOffset]::UtcNow
         $requestStamp = $requestTime.ToString('o')
         $request = @{ requested_at = $requestStamp } | ConvertTo-Json -Compress
-        Write-AtomicBytes -Path (Join-Path $layout.State 'quota_refresh_request.json') -Bytes ($utf8NoBom.GetBytes($request))
+        Write-AtomicBytes -Path (Join-Path $layout.State 'quota_refresh_request.json') -Bytes ($utf8NoBom.GetBytes($request)) -TempDirectory $layout.Temp
         $null = Wait-DaemonHeartbeat -Since $requestTime -TimeoutSec 35 -RequestStamp $requestStamp -AllowDeferred:$SkipGuestSetup
         [IO.File]::Delete($recoveryPath)
         $rollback = $null
@@ -1456,11 +1559,9 @@ try {
             foreach ($item in Get-ChildItem -LiteralPath $candidate -File -Force) { [IO.File]::Delete($item.FullName) }
             [IO.Directory]::Delete($candidate)
         }
-        $installGuard.Dispose()
     }
 } finally {
-    if ($installerHeld) { $installerMutex.ReleaseMutex() }
-    $installerMutex.Dispose()
+    $installGuard.Dispose()
 }
 
 Write-Host 'Bridge is running and acknowledged the quota refresh request.'

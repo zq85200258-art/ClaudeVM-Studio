@@ -428,8 +428,8 @@ def is_reparse_or_symlink(path: Path) -> bool:
 
 def has_reparse_in_hierarchy(path: Path, stop_at: Path | None = None) -> bool:
     """Check path and its parents (up to stop_at if provided) for symlinks/reparse points."""
-    cur = path
-    stop_resolved = stop_at.absolute() if stop_at is not None else None
+    cur = Path(os.path.abspath(path))
+    stop_resolved = Path(os.path.abspath(stop_at)) if stop_at is not None else None
     visited: set[str] = set()
     while True:
         key = str(cur)
@@ -438,7 +438,7 @@ def has_reparse_in_hierarchy(path: Path, stop_at: Path | None = None) -> bool:
         visited.add(key)
         if is_reparse_or_symlink(cur):
             return True
-        if stop_resolved is not None and cur.absolute() == stop_resolved:
+        if stop_resolved is not None and cur == stop_resolved:
             break
         parent = cur.parent
         if parent == cur:
@@ -564,6 +564,7 @@ def normalize_relative_path(rel_path: str) -> tuple[str | None, list[str]]:
         basename_lower == ".env"
         or basename_lower.startswith(".env.")
         or basename_lower in BLOCKED_BASENAMES
+        or basename_lower in BLOCKED_EXTENSIONS
     ):
         violations.append(f"file_path({rel_path!r}): blocked sensitive file {basename!r}")
     else:

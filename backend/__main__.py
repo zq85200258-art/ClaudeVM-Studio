@@ -98,7 +98,6 @@ def _no_cache_server_class(webview_module):
             def js_api(uid):
                 if server is None or uid != server.uid:
                     bottle.abort(404)
-                bottle.response.headers["Access-Control-Allow-Origin"] = "*"
                 bottle.response.headers["Access-Control-Allow-Methods"] = "PUT, GET, POST, DELETE, OPTIONS"
                 bottle.response.headers["Access-Control-Allow-Headers"] = "Origin, Accept, Content-Type, X-CSRF-Token"
                 body = json.loads(bottle.request.body.read().decode("utf-8"))

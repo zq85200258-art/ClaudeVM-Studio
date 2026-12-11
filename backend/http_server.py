@@ -234,4 +234,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             self._respond(HTTPStatus.BAD_REQUEST, failure("INVALID_JSON", "Request body must be valid JSON."))
             return
+        if hasattr(self.connection, "settimeout"):
+            self.connection.settimeout(REQUEST_TIMEOUT)
         self._respond(HTTPStatus.OK, getattr(self.server.api, method)(payload))
