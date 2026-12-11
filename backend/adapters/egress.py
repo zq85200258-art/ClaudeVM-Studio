@@ -1,15 +1,18 @@
 """TCP health and exit verification through the configured gateway."""
 
 import http.client
+import io
 import ipaddress
 import json
 import socket
 import struct
 from pathlib import Path
+from threading import Lock
 from time import monotonic, perf_counter, sleep, time
 from urllib.parse import urlsplit
 
 from ..common import BackendError, as_dict, is_unsafe_path_str, iso_utc, parse_time, read_telemetry
+from ..config_store import trace_url as valid_trace_url
 from .windows import restart_task
 
 STATUS_MAX_AGE_SEC = 600
@@ -23,9 +26,45 @@ def tcp_open(host, port, timeout=0.8):
         return False
 
 
-def receive_exact(sock, length):
+class TraceCancellation:
+    def __init__(self):
+        self._lock = Lock()
+        self._sockets = set()
+        self._cancelled = False
+
+    def __call__(self):
+        return self._cancelled
+
+    def register(self, sock):
+        with self._lock:
+            if self._cancelled:
+                sock.close()
+                raise OSError("Trace cancelled")
+            self._sockets.add(sock)
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            for sock in self._sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+            self._sockets.clear()
+
+
+def _arm(sock, deadline, cancelled):
+    remaining = deadline - monotonic()
+    if cancelled() or remaining <= 0:
+        raise TimeoutError("Trace cancelled or expired")
+    sock.settimeout(remaining)
+
+
+def receive_exact(sock, length, deadline, cancelled):
     data = bytearray()
     while len(data) < length:
+        _arm(sock, deadline, cancelled)
         chunk = sock.recv(length - len(data))
         if not chunk:
             raise OSError("SOCKS connection closed")
@@ -33,57 +72,92 @@ def receive_exact(sock, length):
     return data
 
 
-def socks_connect(proxy, host, port):
-    sock = socket.create_connection((proxy["host"], proxy["port"]), timeout=2)
+def _register(sock, cancelled):
+    register = getattr(cancelled, "register", None)
+    if register is not None:
+        register(sock)
+
+
+def socks_connect(proxy, host, port, *, deadline=None, cancelled=lambda: False):
+    deadline = monotonic() + 4 if deadline is None else deadline
+    raw_proxy = proxy["host"]
+    address = ipaddress.ip_address("127.0.0.1" if raw_proxy.lower() == "localhost" else raw_proxy)
+    sock = socket.socket(socket.AF_INET if address.version == 4 else socket.AF_INET6, socket.SOCK_STREAM)
     try:
+        _register(sock, cancelled)
+        _arm(sock, deadline, cancelled)
+        sock.connect((str(address), proxy["port"]))
+        _arm(sock, deadline, cancelled)
         sock.sendall(b"\x05\x01\x00")
-        if receive_exact(sock, 2) != b"\x05\x00":
+        if receive_exact(sock, 2, deadline, cancelled) != b"\x05\x00":
             raise OSError("SOCKS negotiation failed")
         try:
             destination = ipaddress.ip_address(host)
-            address = bytes([1 if destination.version == 4 else 4]) + destination.packed
+            target = bytes([1 if destination.version == 4 else 4]) + destination.packed
         except ValueError:
-            name = host.encode("idna")
-            address = bytes([3, len(name)]) + name
-        sock.sendall(b"\x05\x01\x00" + address + struct.pack("!H", port))
-        version, result, _, kind = receive_exact(sock, 4)
+            name = host.encode("ascii")
+            target = bytes([3, len(name)]) + name
+        _arm(sock, deadline, cancelled)
+        sock.sendall(b"\x05\x01\x00" + target + struct.pack("!H", port))
+        version, result, _, kind = receive_exact(sock, 4, deadline, cancelled)
         if version != 5 or result != 0 or kind not in (1, 3, 4):
             raise OSError("SOCKS route unavailable")
-        length = receive_exact(sock, 1)[0] if kind == 3 else {1: 4, 4: 16}[kind]
-        receive_exact(sock, length + 2)
+        length = receive_exact(sock, 1, deadline, cancelled)[0] if kind == 3 else {1: 4, 4: 16}[kind]
+        receive_exact(sock, length + 2, deadline, cancelled)
         return sock
-    except Exception:
+    except BaseException:
         sock.close()
         raise
 
 
-def fetch_trace(url, proxy):
+class _TraceReader(io.RawIOBase):
+    def __init__(self, sock, deadline, cancelled):
+        self.sock = sock
+        self.deadline = deadline
+        self.cancelled = cancelled
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        _arm(self.sock, self.deadline, self.cancelled)
+        return self.sock.recv_into(buffer)
+
+    def makefile(self, _mode):
+        return io.BufferedReader(self)
+
+
+def fetch_trace(url, proxy, *, cancelled=lambda: False):
     import ssl
 
-    url = urlsplit(url)
-    if proxy is None or url.scheme != "https":
-        raise ValueError("Exit tracing requires HTTPS over SOCKS.")
-    port = url.port or 443
-    path = url.path or "/"
-    with_connection = http.client.HTTPSConnection(url.hostname, port, timeout=2)
-    try:
-        with_connection.sock = socks_connect(proxy, url.hostname, port)
-        with_connection.sock = ssl.create_default_context().wrap_socket(
-            with_connection.sock, server_hostname=url.hostname
-        )
-        with_connection.request("GET", path, headers={"Accept": "text/plain, application/json"})
-        response = with_connection.getresponse()
-        if response.status != 200:
-            return {}
-        body = response.read(16385)
-        if len(body) > 16384:
-            return {}
-        body = body.decode()
-        if body.lstrip().startswith("{"):
-            return as_dict(json.loads(body))
-        return dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
-    finally:
-        with_connection.close()
+    deadline = monotonic() + 4
+    if proxy is None or not url or not valid_trace_url(url):
+        raise ValueError("Exit tracing requires a valid HTTPS URL over SOCKS.")
+    parsed = urlsplit(url)
+    port = parsed.port or 443
+    context = ssl.create_default_context()
+    with socks_connect(proxy, parsed.hostname, port, deadline=deadline, cancelled=cancelled) as raw:
+        with context.wrap_socket(raw, server_hostname=parsed.hostname, do_handshake_on_connect=False) as tls:
+            _register(tls, cancelled)
+            _arm(tls, deadline, cancelled)
+            tls.do_handshake()
+            _arm(tls, deadline, cancelled)
+            request = (
+                f"GET {parsed.path or '/'} HTTP/1.1\r\nHost: {parsed.netloc}\r\n"
+                "Accept: text/plain, application/json\r\nConnection: close\r\n\r\n"
+            )
+            tls.sendall(request.encode("ascii"))
+            with http.client.HTTPResponse(_TraceReader(tls, deadline, cancelled)) as response:
+                response.begin()
+                if response.status != 200:
+                    return {}
+                body = response.read(16385)
+    if len(body) > 16384 or cancelled() or monotonic() >= deadline:
+        return {}
+    content = body.decode()
+    if content.lstrip().startswith("{"):
+        return as_dict(json.loads(content))
+    return dict(line.split("=", 1) for line in content.splitlines() if "=" in line)
 
 
 def network_snapshot(config):
@@ -108,18 +182,29 @@ class EgressAdapter:
         self.base = base
 
     def probe(self, cancelled=lambda: False):
+        return self._sample(cancelled, deep=True)
+
+    def sample_local(self):
+        return self._sample(lambda: False, deep=False)
+
+    def _sample(self, cancelled, *, deep):
         result = network_snapshot(self.config)
         start = perf_counter()
+        trace_url = self.config["trace_url"]
         for port in result["ports"]:
             if cancelled():
                 return result
-            port["open"] = tcp_open(port["host"], port["port"])
+            host = port["host"]
+            if trace_url and port["id"] == "socks":
+                try:
+                    host = "127.0.0.1" if host.lower() == "localhost" else str(ipaddress.ip_address(host))
+                except ValueError:
+                    continue
+            port["open"] = tcp_open(host, port["port"])
         proxy = next((port for port in result["ports"] if port["id"] == "socks"), None)
-        trace_url = self.config["trace_url"]
-        if trace_url and proxy is not None and proxy["open"] and not cancelled():
+        if deep and trace_url and proxy is not None and proxy["open"] and not cancelled():
             try:
-                trace = fetch_trace(trace_url, proxy)
-                self._apply_exit_fields(result, trace)
+                self._apply_exit_fields(result, fetch_trace(trace_url, proxy, cancelled=cancelled))
             except (ImportError, OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
                 pass
         status_state = ""
@@ -128,7 +213,7 @@ class EgressAdapter:
         status_path = self.config["gateway_status_path"]
         trace_missing_proxy = bool(trace_url) and proxy is None
         if (
-            not result["actual_exit_ip"] and not trace_missing_proxy and status_path
+            not trace_url and status_path
             and not is_unsafe_path_str(status_path) and not cancelled()
         ):
             status = as_dict(read_telemetry(self.base / Path(status_path)))
@@ -168,7 +253,10 @@ class EgressAdapter:
         elif status_state:
             result["gateway_state"] = status_state
         result["latency_ms"] = round((perf_counter() - start) * 1000)
-        result["last_checked_at"] = iso_utc(status_time) if (status_time is not None and not trace_url) else iso_utc()
+        if status_time is not None:
+            result["last_checked_at"] = iso_utc(status_time)
+        elif deep:
+            result["last_checked_at"] = iso_utc()
         return result
 
     @staticmethod

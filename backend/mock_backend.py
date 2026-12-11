@@ -82,7 +82,7 @@ class MockBackend:
     def save_config(self, patch):
         with self._lock:
             previous, _, _ = self.store.current()
-            config = self.store.save(patch)
+            config = self.store.save(patch, include_sampling=False)
             previous_services = {s["id"]: s for s in previous["companion_services"]}
             self._service_states = {
                 s["id"]: self._service_states[s["id"]]

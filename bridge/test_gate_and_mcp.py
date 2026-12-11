@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,25 @@ class TestConfigLoader(unittest.TestCase):
 
 
 class TestGateScanner(unittest.TestCase):
+    def test_reparse_check_rejects_unreadable_paths_and_junction_attributes(self):
+        path = Path("fixture")
+        for error in (PermissionError(), FileNotFoundError(), OSError()):
+            with self.subTest(error=type(error)), mock.patch.object(gate.os, "lstat", side_effect=error):
+                self.assertTrue(gate.is_reparse_or_symlink(path))
+        for mode, attributes, expected in (
+            (stat.S_IFREG, 0, False), (stat.S_IFLNK, 0, True), (stat.S_IFDIR, 0x400, True),
+        ):
+            with self.subTest(mode=mode, attributes=attributes), mock.patch.object(
+                gate.os, "lstat", return_value=mock.Mock(st_mode=mode, st_file_attributes=attributes)
+            ):
+                self.assertIs(gate.is_reparse_or_symlink(path), expected)
+
+    def test_project_slug_reserves_windows_device_names(self):
+        for slug in ("aux", "COM0", "lpt0", "example.", "example "):
+            with self.subTest(slug=slug):
+                self.assertTrue(gate.scan_payload(prompt="Review this fixture.", project_slug=slug, files={}))
+        self.assertEqual(gate.scan_payload(prompt="Review this fixture.", project_slug="sample-0", files={}), [])
+
     def test_clean_english_passes(self) -> None:
         prompt = (
             "Review the scheduling service in src/scheduler.py and propose a cleaner "
@@ -655,7 +675,30 @@ class TestMCPServer(unittest.TestCase):
                 server.claude_ask("Review the sample scheduler.", timeout_sec=30)
             daemon.join(timeout=5)
             self.assertEqual(captured[0]["model"], "sonnet")
-            self.assertEqual(run.call_args.args[0], ["schtasks.exe", "/Run", "/TN", "Example-Bridge-Task"])
+            self.assertEqual(run.call_args.args[0], ["schtasks.exe", "/Run", "/TN", r"\Example-Bridge-Task"])
+
+    def test_schtasks_uses_exact_case_preserving_folder_and_leaf(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "bridge.config.local.json"
+            config_path.write_text(json.dumps({"host": {"daemon_task_name": r"BridgeTests\Mixed-Case"}}), encoding="utf-8")
+            server = mcp_server.ClaudeVMBridgeServer(config_path=config_path)
+            with mock.patch.object(mcp_server.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                self.assertTrue(server._kick_daemon()[0])
+            self.assertEqual(run.call_args.args[0], ["schtasks.exe", "/Run", "/TN", r"\BridgeTests\Mixed-Case"])
+
+    def test_install_pause_refuses_submission_before_staging_or_task_kick(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            server = mcp_server.ClaudeVMBridgeServer(bridge_root=root)
+            marker = root / ".bridge-installing"
+            marker.touch()
+            with mock.patch.object(server, "_kick_daemon") as kick:
+                with self.assertRaises(mcp_server.ToolExecutionError) as raised:
+                    server.claude_ask("Review the sample scheduler.", timeout_sec=30)
+            kick.assert_not_called()
+            self.assertEqual(raised.exception.payload["error"], "bridge_installing")
+            self.assertFalse(any((root / "jobs" / "staged").glob("*")))
+            self.assertTrue(marker.exists())
 
     def _spawn_mock_daemon(
         self,

@@ -32,6 +32,40 @@ $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
+$devicePattern = '^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])$'
+if ($JobId -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,79}[A-Za-z0-9_-])?\z' -or
+    ($JobId -split '\.', 2)[0] -match $devicePattern -or
+    $ProjectSlug -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?\z' -or
+    ($ProjectSlug -split '\.', 2)[0] -match $devicePattern -or $ProjectSlug.Contains('..')) {
+    throw 'Invalid job or project identifier.'
+}
+
+function Assert-GuestPath {
+    param([string]$Path)
+    while ($Path) {
+        try {
+            $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest path contains a reparse point.' }
+        } catch [System.Management.Automation.ItemNotFoundException] {}
+        $Path = [IO.Path]::GetDirectoryName($Path)
+    }
+}
+
+function Resolve-GuestOutputPath {
+    param([string]$Root, [string]$Relative)
+    if (-not $Relative -or $Relative -match '[^\x20-\x7e]|[:*?"<>|]') { throw 'Unsafe guest output path.' }
+    foreach ($part in ($Relative -split '[\\/]')) {
+        if (-not $part -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
+            ($part -split '\.', 2)[0].TrimEnd(' ') -match $devicePattern) { throw 'Unsafe guest output component.' }
+    }
+    $path = [IO.Path]::GetFullPath((Join-Path $Root $Relative))
+    if (-not $path.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Guest output path escapes its root.'
+    }
+    Assert-GuestPath $path
+    return $path
+}
+
 $runDir = Join-Path (Join-Path $GuestWorkRoot 'runs') $JobId
 $outputsDir = Join-Path $runDir 'outputs'
 $workspaceDir = Join-Path (Join-Path $GuestWorkRoot 'workspace') $ProjectSlug
@@ -42,9 +76,10 @@ $claudeExe = Join-Path $claudeBin 'claude.exe'
 $gitRoot = Join-Path $env:ProgramFiles 'Git'
 $gitBashPath = Join-Path $gitRoot 'bin\bash.exe'
 
-New-Item -ItemType Directory -Force -Path $runDir | Out-Null
-New-Item -ItemType Directory -Force -Path $outputsDir | Out-Null
-New-Item -ItemType Directory -Force -Path $workspaceDir | Out-Null
+foreach ($directory in @($runDir, $outputsDir, $workspaceDir)) {
+    Assert-GuestPath $directory
+    $null = [IO.Directory]::CreateDirectory($directory)
+}
 
 function Write-Utf8NoBom {
     param(
@@ -447,6 +482,7 @@ function Write-ResultJson {
         error         = $ErrorText
         raw_cli_meta  = $RawCliMeta
     }
+    Assert-GuestPath $resultPath
     $json = $payload | ConvertTo-Json -Depth 10
     $tmpPath = '{0}.{1}.tmp' -f $resultPath, [guid]::NewGuid().ToString('N')
     try {
@@ -462,19 +498,27 @@ function Write-ResultJson {
 
 function Get-WorkspaceSnapshot {
     param([string]$RootDir)
-    $snap = @{}
-    if (-not (Test-Path -LiteralPath $RootDir)) { return $snap }
-    $rootFull = (Get-Item -LiteralPath $RootDir).FullName.TrimEnd('\')
-    $files = Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force -ErrorAction SilentlyContinue
-    foreach ($f in $files) {
-        $rel = $f.FullName.Substring($rootFull.Length).TrimStart('\')
-        if ($rel -match '(^|\\)\.git(\\|$)') { continue }
-        $snap[$rel] = @{
-            Ticks  = $f.LastWriteTimeUtc.Ticks
-            Length = $f.Length
+    $snapshot = @{}
+    Assert-GuestPath $RootDir
+    $root = [IO.Path]::GetFullPath($RootDir).TrimEnd('\')
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($root)
+    while ($pending.Count) {
+        $directory = $pending.Pop()
+        Assert-GuestPath $directory
+        foreach ($item in Get-ChildItem -LiteralPath $directory -Force) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Workspace reparse point.' }
+            if ($item.Name -ieq '.git') { continue }
+            if ($item.PSIsContainer) {
+                $pending.Push($item.FullName)
+                continue
+            }
+            $relative = $item.FullName.Substring($root.Length + 1)
+            if ($snapshot.ContainsKey($relative)) { throw 'Workspace contains a file name alias.' }
+            $snapshot[$relative] = @{ Ticks = $item.LastWriteTimeUtc.Ticks; Length = $item.Length }
         }
     }
-    return $snap
+    return $snapshot
 }
 
 function Quote-WinArg {
@@ -840,6 +884,69 @@ if ($cliOutput.windows.Count -gt 0) {
         }
     }
 }
+if (-not ('BridgeOutputBoundary' -as [type])) {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class BridgeOutputBoundary {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Info {
+        public uint Attributes;
+        public FileTime Creation, Access, Write;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileTime {
+        public uint Low, High;
+        public long Value { get { return ((long)High << 32) | Low; } }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder text, uint size, uint flags);
+
+
+    public static byte[] Read(string path, int limit) {
+        using (var handle = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            Info info;
+            if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if ((info.Attributes & 0x450) != 0 || info.Links != 1 || info.SizeHigh != 0 || info.SizeLow > limit)
+                throw new IOException("Invalid output file or byte limit exceeded.");
+            var text = new StringBuilder(32768);
+            uint count = GetFinalPathNameByHandleW(handle, text, (uint)text.Capacity, 0);
+            if (count == 0 || count >= text.Capacity ||
+                !String.Equals(text.ToString(), @"\\?\" + Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The open output file is outside its expected path.");
+            using (var stream = new FileStream(handle, FileAccess.Read, 4096, false)) {
+                var bytes = new byte[info.SizeLow];
+                int offset = 0;
+                while (offset < bytes.Length) {
+                    int read = stream.Read(bytes, offset, bytes.Length - offset);
+                    if (read == 0) throw new EndOfStreamException();
+                    offset += read;
+                }
+                if (stream.ReadByte() >= 0) throw new IOException("Output file changed while reading.");
+                return bytes;
+            }
+        }
+    }
+}
+'@
+}
+$remainingOutputBytes = 16MB
 $changedFiles = New-Object System.Collections.Generic.List[string]
 $postSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
 foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
@@ -854,13 +961,14 @@ foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
         }
     }
     if ($isChanged) {
-        $srcFile = Join-Path $workspaceDir $relPath
-        $dstFile = Join-Path $outputsDir $relPath
-        $dstParent = Split-Path -Path $dstFile -Parent
-        if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {
-            New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
-        }
-        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        $srcFile = Resolve-GuestOutputPath $workspaceDir $relPath
+        $dstFile = Resolve-GuestOutputPath $outputsDir $relPath
+        $bytes = [BridgeOutputBoundary]::Read($srcFile, $remainingOutputBytes)
+        $remainingOutputBytes -= $bytes.Length
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dstFile))
+        Assert-GuestPath $dstFile
+        $stream = [IO.File]::Open($dstFile, 'CreateNew', 'Write', 'None')
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
         $changedFiles.Add(($relPath -replace '\\', '/'))
     }
 }

@@ -31,6 +31,10 @@
       }
     ]
   },
+  "guest_sampling": {
+    "usage_interval_sec": 300,
+    "health_interval_sec": 1200
+  },
   "airlock": {
     "extra_forbidden_terms": [],
     "extra_forbidden_ips": [],

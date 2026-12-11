@@ -17,25 +17,34 @@ import sys
 from typing import Any, Iterable, Mapping
 
 if __package__:
-    from .config_loader import load_config
+    from .config_loader import installed_config, load_config
+elif sys.flags.isolated:
+    import importlib.util
+
+    peer = Path(__file__).with_name("config_loader.py")
+    spec = importlib.util.spec_from_file_location("config_loader", peer)
+    config_loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(config_loader)
+    installed_config, load_config = config_loader.installed_config, config_loader.load_config
 else:
-    # Isolated Python omits the script directory. Import the locked sibling explicitly.
-    if sys.flags.isolated:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from config_loader import load_config
+    from config_loader import installed_config, load_config
 
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB
 
 # Allowed ASCII bytes: HT (\x09), LF (\x0a), CR (\x0d), printable ASCII (\x20-\x7e).
 ALLOWED_ASCII_BYTES = frozenset({0x09, 0x0A, 0x0D} | set(range(0x20, 0x7F)))
 
-PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PROJECT_SLUG_RE = re.compile(
+    r"(?!CON(?:IN\$|OUT\$)?(?:\.|$)|(?:PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$))"
+    r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?",
+    re.IGNORECASE | re.ASCII,
+)
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 WINDOWS_DEVICE_RE = re.compile(
-    r"^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)",
+    r"^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)",
     re.IGNORECASE,
 )
 
@@ -406,7 +415,7 @@ def is_reparse_or_symlink(path: Path) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
-        return False
+        return True
     if stat.S_ISLNK(st.st_mode):
         return True
     file_attrs = getattr(st, "st_file_attributes", 0)
@@ -417,7 +426,7 @@ def is_reparse_or_symlink(path: Path) -> bool:
 def has_reparse_in_hierarchy(path: Path, stop_at: Path | None = None) -> bool:
     """Check path and its parents (up to stop_at if provided) for symlinks/reparse points."""
     cur = path
-    stop_resolved = stop_at.resolve() if stop_at is not None else None
+    stop_resolved = stop_at.absolute() if stop_at is not None else None
     visited: set[str] = set()
     while True:
         key = str(cur)
@@ -426,12 +435,8 @@ def has_reparse_in_hierarchy(path: Path, stop_at: Path | None = None) -> bool:
         visited.add(key)
         if is_reparse_or_symlink(cur):
             return True
-        if stop_resolved is not None:
-            try:
-                if cur.resolve() == stop_resolved:
-                    break
-            except OSError:
-                pass
+        if stop_resolved is not None and cur.absolute() == stop_resolved:
+            break
         parent = cur.parent
         if parent == cur:
             break
@@ -528,7 +533,7 @@ def normalize_relative_path(rel_path: str) -> tuple[str | None, list[str]]:
         violations.append(f"file_path({rel_path!r}): absolute path or drive/colon is forbidden")
 
     unified = rel_path.replace("\\", "/")
-    parts = [p for p in unified.split("/") if p != ""]
+    parts = unified.split("/")
     if not parts:
         violations.append(f"file_path({rel_path!r}): path has no components")
         return None, violations
@@ -537,6 +542,8 @@ def normalize_relative_path(rel_path: str) -> tuple[str | None, list[str]]:
         violations.append(f"file_path({rel_path!r}): leading or trailing slash is forbidden")
 
     for part in parts:
+        if not part or re.search(r'[<>:"|?*\x00-\x1f\x7f]', part):
+            violations.append(f"file_path({rel_path!r}): invalid Windows path component")
         if part in (".", ".."):
             violations.append(f"file_path({rel_path!r}): path traversal component {part!r} is forbidden")
         elif part.endswith(" ") or part.endswith("."):
@@ -545,7 +552,7 @@ def normalize_relative_path(rel_path: str) -> tuple[str | None, list[str]]:
             )
         if part.rstrip(" .").lower() in BLOCKED_DIR_NAMES:
             violations.append(f"file_path({rel_path!r}): blocked directory component {part!r}")
-        if WINDOWS_DEVICE_RE.match(part):
+        if WINDOWS_DEVICE_RE.match(part.split(".", 1)[0].rstrip(" ")):
             violations.append(f"file_path({rel_path!r}): reserved Windows device name {part!r}")
 
     basename = parts[-1]
@@ -752,11 +759,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="JOB_JSON",
         help="Verify a queued/running job JSON and its staged files (exits 0 on pass, 2 on violation)",
     )
+    parser.add_argument("--installed-config", type=Path)
     parser.add_argument("--config", metavar="CONFIG_JSON", help="Use an explicit local bridge config")
     args = parser.parse_args(argv)
 
     if args.check_job:
-        violations = check_job_file(args.check_job, config=load_config(args.config))
+        violations = check_job_file(args.check_job, config=installed_config(args.installed_config) if args.installed_config else load_config(args.config))
         print(json.dumps({"ok": not violations, "violations": violations}, ensure_ascii=True))
         return 0 if not violations else 2
 

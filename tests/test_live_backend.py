@@ -2,11 +2,11 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from time import perf_counter
 from unittest.mock import Mock, patch
 
-from backend.adapters.egress import network_snapshot
+from backend.adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellation, network_snapshot
 from backend.adapters.hyperv import vm_snapshot
 from backend.adapters.services import service_snapshot
 from backend.api import BackendAPI
@@ -192,41 +192,251 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual(backend._revisions["bridge"], 0)
 
     def test_delayed_layout_and_vm_reads_cannot_republish_connected_state(self):
-        entered, release = Event(), Event()
+        layout_entered, vm_entered, release, published, disconnected = (Event() for _ in range(5))
         dock = Mock()
         connected = {**disconnected_layout(), "connection_state": 1, "attached": True, "_seq": 1}
 
         def layout(_payload):
-            entered.set()
-            release.wait(2)
+            layout_entered.set()
+            release.wait(3)
             return connected
+
+        def inspect(adapter):
+            vm_entered.set()
+            release.wait(3)
+            return {**vm_snapshot(adapter.config), "state": "Running", "rdp_state": "connected"}
 
         dock.update_layout.side_effect = layout
         dock.disconnect.return_value = {**disconnected_layout(), "_seq": 2}
-        dock.status.return_value = connected
-        backend = LiveBackend(self.store, dock=dock)
-        backend.close()
+        self.vm_probe.side_effect = inspect
+        backend = LiveBackend(self.store, desktop=True, dock=dock)
+        self.addCleanup(backend.close)
         api = BackendAPI(backend)
-        results = []
-        concurrent = Thread(target=lambda: results.append(api.update_rdp_layout()), daemon=True)
-        concurrent.start()
-        try:
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(api.vm_disconnect()["ok"])
-        finally:
-            release.set()
-            concurrent.join(2)
+        results, disconnect_results = [], []
+        original_publish = backend._publish
+
+        def publish(section, value, revision):
+            original_publish(section, value, revision)
+            if section == "vm":
+                published.set()
+
+        def disconnect():
+            disconnect_results.append(api.vm_disconnect())
+            disconnected.set()
+
+        layout_thread = Thread(target=lambda: results.append(api.update_rdp_layout()), daemon=True)
+        disconnect_thread = Thread(target=disconnect, daemon=True)
+        with patch.object(backend, "_publish", side_effect=publish):
+            layout_thread.start()
+            try:
+                self.assertTrue(layout_entered.wait(1))
+                self.assertTrue(vm_entered.wait(1))
+                disconnect_thread.start()
+                self.assertTrue(disconnected.wait(1), "VM disconnect waited for a read")
+                self.assertTrue(disconnect_results[0]["ok"])
+            finally:
+                release.set()
+                layout_thread.join(2)
+                if disconnect_thread.ident is not None:
+                    disconnect_thread.join(2)
+            self.assertTrue(published.wait(1))
         self.assertEqual(results[0]["data"], disconnected_layout())
-        backend._desktop = True
-        backend._stopped.clear()
-        try:
-            backend._refresh_vm(backend._config, self.base)
-        finally:
-            backend._stopped.set()
-        dock.status.assert_called_once()
+        dock.status.assert_not_called()
         snapshot = api.get_snapshot()["data"]
+        self.assertEqual(snapshot["vm"]["state"], "Running")
         self.assertEqual(snapshot["vm"]["rdp_state"], "disconnected")
         self.assertNotIn("_seq", snapshot["vm"])
+
+    def test_stalled_background_vm_inspect_leaves_vm_actions_available(self):
+        entered, release, finished = Event(), Event(), Event()
+
+        def inspect(adapter):
+            if current_thread().name == "studio-inspect":
+                entered.set()
+                release.wait(3)
+            return {**vm_snapshot(adapter.config), "state": "Running"}
+
+        self.vm_probe.side_effect = inspect
+        with patch("backend.live_backend.HyperVAdapter.power", autospec=True) as power:
+            backend = LiveBackend(self.store, dock=Mock())
+            results = []
+
+            def start():
+                results.append(BackendAPI(backend).vm_power({"action": "start"}))
+                finished.set()
+
+            action = Thread(target=start, daemon=True)
+            try:
+                self.assertTrue(entered.wait(1))
+                action.start()
+                self.assertTrue(finished.wait(1), "VM power waited for the background inspect")
+                self.assertTrue(results[0]["ok"])
+                self.assertEqual(power.call_args.args[1], "start")
+            finally:
+                release.set()
+                if action.ident is not None:
+                    action.join(2)
+                backend.close()
+
+    def backend_with_manual_sampling(self, *, trace=False):
+        if trace:
+            self.store.save({"network": {
+                "trace_url": "https://trace.example.invalid/",
+                "gateway_status_path": "gateway.json",
+                "expected_exit_ip": "203.0.113.42", "expected_country": "GB",
+                "probe_ports": [
+                    {"id": "socks", "label": "SOCKS", "host": "192.168.0.1", "port": 1080},
+                    {"id": "vm_relay", "label": "Relay", "host": "192.168.0.2", "port": 13389},
+                ],
+            }})
+        with (
+            patch.object(LiveBackend, "_work"),
+            patch.object(LiveBackend, "_work_medium"),
+        ):
+            backend = LiveBackend(self.store, dock=Mock())
+        self.addCleanup(backend.close)
+        return backend
+
+    def test_visibility_wakes_both_daemon_loops_without_waiting_for_the_state_lock(self):
+        backend = self.backend_with_manual_sampling()
+        self.assertTrue(backend._worker.daemon)
+        self.assertTrue(backend._medium_worker.daemon)
+        finished = Event()
+
+        def hide():
+            backend.set_visible(False)
+            finished.set()
+
+        notifier = Thread(target=hide, daemon=True)
+        try:
+            with backend._state_lock:
+                notifier.start()
+                self.assertTrue(finished.wait(1))
+                self.assertTrue(backend._wake.is_set())
+                self.assertTrue(backend._medium_wake.is_set())
+        finally:
+            notifier.join(2)
+        self.assertEqual((backend._sampling_delay("fast"), backend._sampling_delay("medium")), (20, 45))
+        backend._wake.clear()
+        backend._medium_wake.clear()
+        backend.set_visible(False)
+        self.assertFalse(backend._wake.is_set())
+        self.assertFalse(backend._medium_wake.is_set())
+        backend.set_visible(True)
+        self.assertTrue(backend._wake.is_set() and backend._medium_wake.is_set())
+        self.assertEqual((backend._sampling_delay("fast"), backend._sampling_delay("medium")), (4, 15))
+
+    def sample_network(self, backend, adapter):
+        backend._sample_network(adapter, backend._route_generation, backend._revisions["network"])
+
+    def test_startup_edges_and_gateway_restart_coalesce_with_no_idle_trace(self):
+        backend = self.backend_with_manual_sampling(trace=True)
+        adapter = EgressAdapter(backend._config["network"], self.base)
+        opened = set()
+        clock = [100.0]
+
+        def restart(_adapter):
+            opened.update((1080, 13389))
+            self.sample_network(backend, adapter)
+            self.assertIsNone(backend._run_trace(automatic=True))
+
+        with (
+            patch("backend.live_backend.monotonic", side_effect=lambda: clock[0]),
+            patch("backend.adapters.egress.tcp_open", side_effect=lambda _host, port: port in opened),
+            patch("backend.adapters.egress.fetch_trace", return_value={"ip": "203.0.113.42", "loc": "GB"}) as fetch,
+            patch("backend.adapters.egress.EgressAdapter.probe", autospec=True, side_effect=EgressAdapter.probe) as probe,
+            patch("backend.adapters.egress.EgressAdapter.restart", autospec=True, side_effect=restart),
+        ):
+            self.sample_network(backend, adapter)
+            backend._run_trace(automatic=True)
+            self.assertEqual(probe.call_count, 1)
+            opened.add(1080)
+            self.sample_network(backend, adapter)
+            opened.add(13389)
+            self.sample_network(backend, adapter)
+            self.assertTrue(backend._run_trace(automatic=True)["exit_verified"])
+            self.assertEqual(probe.call_count, 2)
+            fetch.assert_called_once()
+
+            clock[0] += 3600
+            self.sample_network(backend, adapter)
+            self.assertIsNone(backend._run_trace(automatic=True))
+            self.assertIsNone(backend._trace_due)
+            self.assertEqual(probe.call_count, 2)
+
+            opened.clear()
+            self.sample_network(backend, adapter)
+            opened.add(1080)
+            self.sample_network(backend, adapter)
+            self.assertTrue(backend.network_restart_gateway()["exit_verified"])
+            self.sample_network(backend, adapter)
+            self.assertIsNone(backend._run_trace(automatic=True))
+            self.assertEqual(probe.call_count, 3)
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_route_closure_cancels_explicit_check_and_fences_late_probe_result(self):
+        backend = self.backend_with_manual_sampling(trace=True)
+        adapter = EgressAdapter(backend._config["network"], self.base)
+        entered, cancelled, release = Event(), Event(), Event()
+        results = []
+        is_open = [True]
+        original_cancel = TraceCancellation.cancel
+
+        def probe(prober, *, cancelled):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            self.assertTrue(cancelled())
+            return {**network_snapshot(prober.config), "gateway_state": "online",
+                    "actual_exit_ip": "203.0.113.42", "exit_verified": True}
+
+        def cancel_trace(token):
+            original_cancel(token)
+            cancelled.set()
+
+        with (
+            patch("backend.adapters.egress.EgressAdapter.probe", autospec=True, side_effect=probe),
+            patch("backend.adapters.egress.tcp_open", side_effect=lambda *_args: is_open[0]),
+            patch.object(TraceCancellation, "cancel", autospec=True, side_effect=cancel_trace),
+        ):
+            self.sample_network(backend, adapter)
+            worker = Thread(target=lambda: results.append(backend.network_verify()), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                is_open[0] = False
+                self.sample_network(backend, adapter)
+                self.assertTrue(cancelled.is_set())
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertFalse(results[0]["exit_verified"])
+        self.assertEqual(backend.snapshot()["network"]["gateway_state"], "offline")
+
+    def test_telemetry_cannot_revive_failed_or_expired_trace_proof(self):
+        backend = self.backend_with_manual_sampling(trace=True)
+        adapter = EgressAdapter(backend._config["network"], self.base)
+        atomic_json(self.base / "gateway.json", {
+            "State": "Online", "ExitIP": "203.0.113.42", "Time": iso_utc(),
+        })
+        clock = [100.0]
+        with (
+            patch("backend.live_backend.monotonic", side_effect=lambda: clock[0]),
+            patch("backend.adapters.egress.tcp_open", return_value=True),
+            patch("backend.adapters.egress.fetch_trace", side_effect=[{}, {"ip": "203.0.113.42", "loc": "GB"}]),
+        ):
+            self.assertFalse(backend.network_verify()["exit_verified"])
+            self.sample_network(backend, adapter)
+            self.assertEqual(backend._trace_status, "deep_failed")
+            self.assertEqual(backend.snapshot()["network"]["gateway_state"], "degraded")
+            self.assertFalse(backend.snapshot()["network"]["exit_verified"])
+
+            self.assertTrue(backend.network_verify()["exit_verified"])
+            clock[0] += STATUS_MAX_AGE_SEC + 1
+            self.sample_network(backend, adapter)
+            self.assertEqual(backend._trace_status, "deep_expired")
+            result = backend.snapshot()["network"]
+            self.assertEqual(result["gateway_state"], "degraded")
+            self.assertFalse(result["exit_verified"])
 
     def test_theme_save_preserves_inflight_quota_result(self):
         backend = LiveBackend(self.store, dock=Mock())
@@ -278,6 +488,11 @@ class LiveBackendTests(unittest.TestCase):
         backend = LiveBackend(self.store)
         backend.close()
         self.assertTrue(backend._worker.daemon)
-        with patch.object(backend._worker, "join") as join:
+        with (
+            patch.object(backend._worker, "join") as fast_join,
+            patch.object(backend._medium_worker, "join") as medium_join,
+        ):
             backend.close()
-        join.assert_called_once_with(timeout=2.0)
+        fast_join.assert_called_once_with(timeout=2.0)
+        medium_join.assert_called_once()
+        self.assertLessEqual(medium_join.call_args.kwargs["timeout"], 2.0)

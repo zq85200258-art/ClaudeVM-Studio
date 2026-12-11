@@ -334,6 +334,26 @@ class BridgeAdapterTests(unittest.TestCase):
         self.assertIsNone(quota["source_kind"])
         self.assertIsNone(quota["sampled_at"])
 
+    def test_transient_sharing_violation_reuses_last_sample_only_for_same_binding(self):
+        status = self.put("status_file", {"official_usage": {"five_hour": {"used_percent": 27}}})
+        before = self.adapter.snapshot()
+        sharing = PermissionError("fixture sharing violation")
+        sharing.winerror = 32
+
+        def read(path):
+            if path == status:
+                raise sharing
+            return read_json(path)
+
+        with patch("backend.adapters.bridge.read_json", side_effect=read):
+            self.assertEqual(self.adapter.snapshot(), before)
+            independent = BridgeAdapter(self.config, self.base)
+            self.assertIsNone(independent.snapshot()["quota"]["five_hour"]["used_percent"])
+        status.write_bytes(b"{")
+        self.assertIsNone(self.adapter.snapshot()["quota"]["five_hour"]["used_percent"])
+        with patch("backend.adapters.bridge.read_json", side_effect=read):
+            self.assertIsNone(self.adapter.snapshot()["quota"]["five_hour"]["used_percent"])
+
     def test_corrupt_and_missing_state_is_safe(self):
         path = self.put("call_history_file", [])
         path.write_bytes(b"{")

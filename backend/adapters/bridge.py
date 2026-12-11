@@ -4,11 +4,12 @@ import ipaddress
 import math
 import re
 from pathlib import Path
+from threading import Lock
 from time import monotonic, sleep, time
 
 from ..common import (
     ROOT, BackendError, as_dict, atomic_json, count, is_unsafe_path_str, iso_utc, parse_time,
-    read_telemetry, reject_reparse_chain, timestamp_or_none,
+    read_json, read_telemetry, reject_reparse_chain, timestamp_or_none,
 )
 from ..config_store import bridge_file, identifier, secret_key
 
@@ -252,6 +253,8 @@ class BridgeAdapter:
     def __init__(self, config: dict, base: Path):
         self.config = config
         self.root = base / config["root_dir"] if config["root_dir"] else None
+        self._last_read = {}
+        self._read_lock = Lock()
 
     def _path(self, field, *, strict=False):
         value = self.config[field]
@@ -284,15 +287,27 @@ class BridgeAdapter:
         except (OSError, ValueError, RuntimeError):
             raise BackendError("CONFIG_INVALID", "Choose a safe, writable bridge state file.") from None
 
+    def _read_sample(self, field):
+        path = self._path(field)
+        with self._read_lock:
+            try:
+                value = read_json(path) if path is not None else None
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) in (32, 33):
+                    return self._last_read.get(field)
+                value = None
+            except (OSError, ValueError, RecursionError):
+                value = None
+            self._last_read[field] = value
+            return value
+
     def snapshot(self):
         if not self.config["enabled"]:
             return bridge_snapshot(self.config)
         return bridge_snapshot(
-            self.config,
-            read_telemetry(self._path("status_file")),
-            read_telemetry(self._path("call_history_file")),
-            read_telemetry(self._path("circuit_breaker_file")),
-            read_telemetry(self._path("sessions_file")),
+            self.config, *(self._read_sample(field) for field in (
+                "status_file", "call_history_file", "circuit_breaker_file", "sessions_file",
+            )),
         )
 
     def _state_path(self, field):

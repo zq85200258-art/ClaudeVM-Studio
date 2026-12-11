@@ -1,15 +1,16 @@
 import json
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
-from backend.adapters.egress import EgressAdapter
+from backend.adapters.egress import EgressAdapter, TraceCancellation, fetch_trace, socks_connect
 from backend.adapters.hyperv import HyperVAdapter
 from backend.adapters.windows import powershell, restart_task
 from backend.adapters.services import ServiceAdapter
@@ -366,6 +367,16 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(values["STUDIO_MIN_MB"], str(preset["min_mb"]))
         self.assertNotIn(adapter.config["vm_name"], script)
 
+    def test_hyperv_inspect_imports_only_the_pinned_system_manifest(self):
+        with patch("backend.adapters.hyperv.powershell", return_value='{"state":"Running"}') as shell:
+            self.assertEqual(HyperVAdapter(self.config["vm"]).inspect()["state"], "Running")
+        script, values = shell.call_args.args
+        self.assertIn(r"Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules\Hyper-V'", script)
+        self.assertIn("Join-Path $moduleRoot 'Hyper-V.psd1'", script)
+        self.assertIn("Get-ChildItem -LiteralPath $moduleRoot", script)
+        self.assertIn("Import-Module -Name $manifest -ErrorAction Stop", script)
+        self.assertEqual(values["STUDIO_VM_NAME"], self.config["vm"]["vm_name"])
+
     def test_trace_uses_configured_socks_and_matches_ip_country(self):
         config = {**self.config["network"], "expected_exit_ip": "203.0.113.15", "expected_country": "GB"}
         adapter = EgressAdapter(config, self.temp)
@@ -413,17 +424,112 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(stale["actual_exit_ip"], "")
         self.assertEqual(stale["gateway_state"], "degraded")
 
-    def test_windows_shell_uses_systemroot_executable(self):
+    def test_windows_shell_pins_system_executable_and_uses_only_the_environment_allowlist(self):
         system_root = os.environ.get("SystemRoot", r"C:\Windows")
         expected = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        environ = {
+            "SystemRoot": system_root, "WINDIR": system_root, "TEMP": str(self.temp),
+            "CLAUDEVM_HTTP_TOKEN": "fixture", "PSModulePath": r"C:\fixture\user-modules",
+            "PATH": r"C:\fixture\bin", "APPDATA": r"C:\fixture\appdata", "STUDIO_VM_NAME": "inherited",
+        }
         with (
+            patch.dict(os.environ, environ, clear=True),
             patch("backend.adapters.windows.os.name", "nt"),
             patch("backend.adapters.windows.subprocess.CREATE_NO_WINDOW", 0, create=True),
             patch("backend.adapters.windows.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="")) as run,
         ):
-            powershell("Write-Output 'fixture'")
+            powershell("Write-Output 'fixture'", {"STUDIO_VM_NAME": "Demo"})
+            with self.assertRaises(BackendError):
+                powershell("Write-Output 'fixture'", {"PSModulePath": r"C:\fixture\user-modules"})
+        run.assert_called_once()
         self.assertEqual(run.call_args.args[0][0], str(expected))
         self.assertIs(run.call_args.kwargs["shell"], False)
+        self.assertEqual(run.call_args.kwargs["env"], {
+            "SystemRoot": system_root, "WINDIR": system_root, "TEMP": str(self.temp),
+            "PSModulePath": str(expected.parent / "Modules"), "STUDIO_VM_NAME": "Demo",
+        })
+
+    def trace_sockets(self):
+        raw, tls = MagicMock(), MagicMock()
+        raw.__enter__.return_value = raw
+        tls.__enter__.return_value = tls
+        raw.recv.side_effect = [b"\x05\x00", b"\x05\x00\x00\x01", b"\xc0\xa8\x00\x01\x00\x00"]
+        context = Mock()
+        context.wrap_socket.return_value = tls
+        return raw, tls, context
+
+    def test_socks_tls_and_http_share_one_deadline_including_body_reads(self):
+        raw, tls, context = self.trace_sockets()
+        clock = [100.0]
+        raw.connect.side_effect = lambda _address: clock.__setitem__(0, 101.0)
+        tls.do_handshake.side_effect = lambda: clock.__setitem__(0, 102.0)
+        chunks = iter([
+            (103.0, b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+            (104.1, b"part"),
+        ])
+
+        def recv_into(buffer):
+            clock[0], chunk = next(chunks)
+            buffer[:len(chunk)] = chunk
+            return len(chunk)
+
+        tls.recv_into.side_effect = recv_into
+        ssl = SimpleNamespace(create_default_context=lambda: context)
+        with (
+            patch.dict(sys.modules, {"ssl": ssl}),
+            patch("backend.adapters.egress.socket.socket", return_value=raw),
+            patch("backend.adapters.egress.monotonic", side_effect=lambda: clock[0]),
+        ):
+            with self.assertRaises(TimeoutError):
+                fetch_trace("https://trace.example.invalid/path", {"host": "192.168.0.1", "port": 1080})
+        raw.connect.assert_called_once_with(("192.168.0.1", 1080))
+        self.assertEqual(raw.settimeout.call_args_list[0].args, (4.0,))
+        self.assertEqual([call.args[0] for call in tls.settimeout.call_args_list], [3.0, 2.0, 2.0, 1.0])
+        self.assertEqual(tls.recv_into.call_count, 2)
+
+    def test_cancellation_closes_raw_and_tls_sockets_during_blocking_calls(self):
+        for blocked_phase in ("connect", "handshake"):
+            with self.subTest(blocked_phase=blocked_phase):
+                raw, tls, context = self.trace_sockets()
+                entered, released = Event(), Event()
+                stop = TraceCancellation()
+
+                def block(*_args):
+                    entered.set()
+                    if not released.wait(3):
+                        raise AssertionError("Cancellation did not interrupt the socket.")
+                    raise OSError("Fixture socket closed")
+
+                if blocked_phase == "connect":
+                    raw.connect.side_effect = block
+                    raw.shutdown.side_effect = lambda _how: released.set()
+                else:
+                    tls.do_handshake.side_effect = block
+                    tls.shutdown.side_effect = lambda _how: released.set()
+                ssl = SimpleNamespace(create_default_context=lambda: context)
+                with (
+                    patch.dict(sys.modules, {"ssl": ssl}),
+                    patch("backend.adapters.egress.socket.socket", return_value=raw),
+                    ThreadPoolExecutor(max_workers=1) as worker,
+                ):
+                    trace = worker.submit(fetch_trace, "https://trace.example.invalid",
+                                          {"host": "192.168.0.1", "port": 1080}, cancelled=stop)
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        stop.cancel()
+                        with self.assertRaisesRegex(OSError, "Fixture socket closed"):
+                            trace.result(timeout=1)
+                    finally:
+                        released.set()
+                raw.close.assert_called()
+                if blocked_phase == "handshake":
+                    tls.close.assert_called()
+
+    def test_trace_proxy_never_resolves_a_dns_name(self):
+        with patch("backend.adapters.egress.socket.socket") as create_socket:
+            with self.assertRaises(ValueError):
+                socks_connect({"host": "proxy.example.invalid", "port": 1080}, "trace.example.invalid", 443)
+            create_socket.assert_not_called()
 
     def test_trace_requires_socks_and_missing_socks_degrades(self):
         config = self.config["network"]

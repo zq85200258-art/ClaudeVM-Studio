@@ -24,12 +24,12 @@ from typing import Any
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
 if __package__:
     from . import gate
-    from .config_loader import load_config
+    from .config_loader import load_config, task_parts
 else:
     if str(DEFAULT_BRIDGE_ROOT) not in sys.path:
         sys.path.insert(0, str(DEFAULT_BRIDGE_ROOT))
     import gate
-    from config_loader import load_config
+    from config_loader import load_config, task_parts
 
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 VALID_MODELS = ("opus", "sonnet")
@@ -346,8 +346,10 @@ class ClaudeVMBridgeServer:
         config_path: Path | str | None = None,
     ):
         self.config = load_config(config_path, bridge_root=bridge_root or DEFAULT_BRIDGE_ROOT)
-        self.root = Path(bridge_root or self.config["host"]["bridge_root"])
+        self.root = Path(bridge_root or self.config["host"]["bridge_root"]).absolute()
         self.task_name = self.config["host"]["daemon_task_name"]
+        task_path, task_leaf = task_parts(self.task_name)
+        self._task_path = task_path + task_leaf
         self.gateway = self.config["gateway"]
         if not isinstance(self.gateway["enabled"], bool):
             raise ValueError("gateway.enabled must be a boolean")
@@ -382,7 +384,13 @@ class ClaudeVMBridgeServer:
             self.staged_dir,
             self.completed_dir,
         ):
-            d.mkdir(parents=True, exist_ok=True)
+            if any(
+                gate.is_reparse_or_symlink(path)
+                for path in reversed((d, *d.parents)) if os.path.lexists(path)
+            ):
+                raise ToolExecutionError({"error": "unsafe_queue_path", "message": "Bridge directory is unsafe."})
+            if not d.is_dir():
+                d.mkdir(parents=True, exist_ok=True)
 
     def _count_json_files(self, folder: Path) -> int:
         if not folder.is_dir():
@@ -669,6 +677,8 @@ class ClaudeVMBridgeServer:
         return collected
 
     def _check_active_vm_jobs(self) -> None:
+        if os.path.lexists(self.root / ".bridge-installing"):
+            raise ToolExecutionError({"error": "bridge_installing", "message": "Bridge submission is paused for installation."})
         queued_cnt = self._count_json_files(self.queued_dir)
         running_cnt = self._count_json_files(self.running_dir)
         if queued_cnt > 0 or running_cnt > 0:
@@ -971,7 +981,7 @@ class ClaudeVMBridgeServer:
         creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
         try:
             proc = subprocess.run(
-                ["schtasks.exe", "/Run", "/TN", self.task_name],
+                ["schtasks.exe", "/Run", "/TN", self._task_path],
                 capture_output=True,
                 timeout=10,
                 creationflags=creationflags,
@@ -1072,6 +1082,8 @@ class ClaudeVMBridgeServer:
         job_staged_dir = self.staged_dir / job_id
         queued_path = self.queued_dir / f"{job_id}.json"
 
+        cleanup_staging = True
+        staging_created = False
         try:
             # 3. Single-flight lock + Pro anti-bot pacing.
             lock_path = self._acquire_lock(job_id)
@@ -1081,7 +1093,8 @@ class ClaudeVMBridgeServer:
             resolved_session = self._resolve_session_id(project_slug, resume_session_id)
 
             # 5. Stage clean ASCII files.
-            job_staged_dir.mkdir(parents=True, exist_ok=True)
+            job_staged_dir.mkdir()
+            staging_created = True
             staged_rel_list: list[str] = []
             for norm_rel, raw in sorted(normalized_files.items()):
                 dest = job_staged_dir / Path(*norm_rel.split("/"))
@@ -1104,13 +1117,16 @@ class ClaudeVMBridgeServer:
                 "staged_dir": str(job_staged_dir),
                 "staged_files": staged_rel_list,
             }
+            self._check_active_vm_jobs()
             _atomic_write_json(queued_path, job_record)
+            cleanup_staging = False
 
             # 7. Kick Scheduled Task (require healthy non-stale status if schtasks fails).
             daemon_ok, kick_detail = self._kick_daemon()
             if not daemon_ok:
                 try:
-                    queued_path.unlink(missing_ok=True)
+                    queued_path.unlink()
+                    cleanup_staging = True
                 except OSError:
                     pass
                 raise ToolExecutionError(
@@ -1140,6 +1156,7 @@ class ClaudeVMBridgeServer:
                     parsed = _read_json_safe(result_path)
                     if isinstance(parsed, dict):
                         result_data = parsed
+                        cleanup_staging = True
                         break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1150,7 +1167,8 @@ class ClaudeVMBridgeServer:
 
             if result_data is None:
                 try:
-                    queued_path.unlink(missing_ok=True)
+                    queued_path.unlink()
+                    cleanup_staging = True
                 except OSError:
                     pass
                 raise ToolExecutionError(
@@ -1224,7 +1242,8 @@ class ClaudeVMBridgeServer:
 
             return response_payload
         finally:
-            shutil.rmtree(job_staged_dir, ignore_errors=True)
+            if cleanup_staging and staging_created and not gate.has_reparse_in_hierarchy(job_staged_dir):
+                shutil.rmtree(job_staged_dir, ignore_errors=True)
             self._release_lock(lock_path, job_id)
 
     def claude_ask(

@@ -1,110 +1,155 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param(
-    [switch]$RunOnce,
-    [int]$PollIntervalMs = 1500,
-    [int]$HeartbeatIntervalSec = 15,
-    [int]$GuestProbeIntervalSec = 1200,
-    [int]$GuestUsageIntervalSec = 30,
-    [string]$ConfigPath = '',
-    [string]$BridgeRoot = ''
-)
+param([switch]$RunOnce)
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Security
+$system32 = [Environment]::SystemDirectory
+$env:PSModulePath = Join-Path $system32 'WindowsPowerShell\v1.0\Modules'
+$adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$servicingSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$devicePattern = '^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])$'
+
+# Validate the helper's ownership before importing any code from its directory.
+function Assert-LocalPath {
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2) -match '[:*?"<>|\p{Cc}]') {
+        throw 'Expected an absolute local path.'
+    }
+    foreach ($part in ($Path.Substring(3) -split '[\\/]')) {
+        if ($part -and ($part.EndsWith(' ') -or $part.EndsWith('.') -or
+            ($part -split '\.', 2)[0].TrimEnd(' ') -match $devicePattern)) {
+            throw 'Path contains an unsafe Windows name.'
+        }
+    }
+}
+
+function Assert-NoReparsePath {
+    param([string]$Path)
+    Assert-LocalPath $Path
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        try {
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Reparse point rejected: $current"
+            }
+        } catch [System.Management.Automation.ItemNotFoundException] {}
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
+
+function Assert-TrustedPath {
+    param([string]$Path, [switch]$AncestorOnly, [switch]$AllowIngress)
+    Assert-NoReparsePath $Path
+    $rights = [Security.AccessControl.FileSystemRights]
+    $replacement = $rights::Delete -bor $rights::DeleteSubdirectoriesAndFiles -bor
+        $rights::ChangePermissions -bor $rights::TakeOwnership -bor $rights::WriteAttributes -bor $rights::WriteExtendedAttributes
+    $current = $Path
+    $leaf = -not $AncestorOnly
+    while ($current) {
+        $acl = Get-Acl -LiteralPath $current
+        $trusted = @($adminSid.Value, $systemSid.Value)
+        if (-not $leaf) { $trusted += $servicingSid }
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            throw "Untrusted path owner: $current"
+        }
+        $mask = $replacement
+        if ($leaf -and -not $AllowIngress) { $mask = $mask -bor $rights::WriteData -bor $rights::AppendData }
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                $rule.IdentityReference.Value -notin $trusted -and ($rule.FileSystemRights -band $mask)) {
+                throw "Untrusted path write or replacement rights: $current"
+            }
+        }
+        $leaf = $false
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
 
 $ScriptBinDir = $PSScriptRoot
-$sourceRoot = Split-Path -Parent $ScriptBinDir
-$configName = 'bridge.config.local.json'
-if (-not $ConfigPath) {
-    $ConfigPath = Join-Path $ScriptBinDir $configName
-    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        $lookupRoot = if ($BridgeRoot) { $BridgeRoot } else { $sourceRoot }
-        $ConfigPath = Join-Path $lookupRoot $configName
-    }
-}
-$ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
-$config = $null
-if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-    $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($config -isnot [pscustomobject]) { throw 'Bridge configuration must be a JSON object.' }
+$helper = Join-Path $ScriptBinDir 'Install-Bridge.ps1'
+Assert-TrustedPath $PSCommandPath
+Assert-TrustedPath $helper
+. $helper -RuntimeHelpersOnly
+Set-BridgeProcessEnvironment
+Initialize-FileBoundary
+
+$ConfigPath = Join-Path $ScriptBinDir 'bridge.config.local.json'
+$DefaultsPath = Join-Path $ScriptBinDir 'bridge.config.example.json'
+$ValidatorPath = Join-Path $ScriptBinDir 'config_loader.py'
+$GatePyPath = Join-Path $ScriptBinDir 'gate.py'
+$GuestRunSrc = Join-Path $ScriptBinDir 'Guest-RunClaude.ps1'
+foreach ($path in @($ConfigPath, $DefaultsPath, $ValidatorPath, $GatePyPath, $GuestRunSrc)) { Assert-TrustedPath $path }
+$raw = Read-ConfigObject $ConfigPath
+if ($raw.host.locked_dir -isnot [string] -or $raw.host.python_exe -isnot [string]) { throw 'Invalid pinned host settings.' }
+$CredDir = $raw.host.locked_dir
+if ($ScriptBinDir -ine (Join-Path $CredDir 'bin') -or $CredDir -ine (Get-CanonicalLocalPath $CredDir)) {
+    throw 'The daemon must run from its pinned instance bin.'
 }
 
-function Get-BridgeSetting {
-    param([string]$Section, [string]$Name, $Default)
-    $value = $config.$Section
-    if ($null -ne $value) {
-        if ($value -isnot [pscustomobject]) { throw "Configuration section $Section must be an object." }
-        $property = $value.PSObject.Properties[$Name]
-        if ($null -ne $property) { return ,$property.Value }
-    }
-    return ,$Default
+function Get-PythonPath {
+    Assert-PythonRuntime $raw.host.python_exe $CredDir
+    return $raw.host.python_exe
 }
 
-if (-not $BridgeRoot) {
-    $configuredRoot = [string](Get-BridgeSetting 'host' 'bridge_root' '')
-    if ($configuredRoot) {
-        $BridgeRoot = [System.IO.Path]::Combine((Split-Path -Parent $ConfigPath), $configuredRoot)
-    } else {
-        $BridgeRoot = $sourceRoot
-    }
-}
-$BridgeRoot = [System.IO.Path]::GetFullPath($BridgeRoot)
+$PythonExe = Get-PythonPath
+$verified = Invoke-TrustedPython $PythonExe $ScriptBinDir @($ValidatorPath, $ConfigPath)
+$config = $verified | ConvertFrom-Json
+$BridgeRoot = $config.host.bridge_root
+Assert-LocalPath $BridgeRoot
+if ($BridgeRoot -ine (Get-CanonicalLocalPath $BridgeRoot)) { throw 'The data root must be absolute and canonical.' }
+Assert-BridgeLayout $CredDir $null $BridgeRoot
+$layout = Get-DataLayout $BridgeRoot
+Assert-DaemonOwnership $layout
 
-$StateDir         = Join-Path $BridgeRoot 'state'
-$LogsDir          = Join-Path $BridgeRoot 'logs'
-$JobsDir          = Join-Path $BridgeRoot 'jobs'
-$QueuedDir        = Join-Path $JobsDir 'queued'
-$RunningDir       = Join-Path $JobsDir 'running'
-$StagedDirRoot    = Join-Path $JobsDir 'staged'
-$CompletedDir     = Join-Path $JobsDir 'completed'
-$StatusPath       = Join-Path $StateDir 'status.json'
+$StateDir = $layout.State
+$LogsDir = $layout.Logs
+$QueuedDir = $layout.Queued
+$RunningDir = $layout.Running
+$StagedDirRoot = $layout.Staged
+$CompletedDir = $layout.Completed
+$StatusPath = $layout.Status
+$StatusTempDir = $layout.Temp
 $QuotaRefreshReqPath = Join-Path $StateDir 'quota_refresh_request.json'
-$LogPath          = Join-Path $LogsDir 'daemon.log'
+$LogPath = Join-Path $LogsDir 'daemon.log'
 
-$CredDir          = Get-BridgeSetting 'host' 'locked_dir' 'C:\ProgramData\ClaudeVM-Bridge'
-$CredentialXml    = Get-BridgeSetting 'host' 'credential_xml' 'C:\ProgramData\ClaudeVM-Bridge\guest-cred.xml'
-$DaemonTaskName   = Get-BridgeSetting 'host' 'daemon_task_name' 'ClaudeVM-Bridge'
-$PreferredPython  = Get-BridgeSetting 'host' 'python_exe' ''
-$LockedBinDir     = [System.IO.Path]::GetFullPath((Join-Path $CredDir 'bin'))
-$GuestRunSrc      = Join-Path $ScriptBinDir 'Guest-RunClaude.ps1'
-if ($ScriptBinDir -ieq $LockedBinDir) {
-    $GatePyPath = Join-Path $LockedBinDir 'gate.py'
-} else {
-    $GatePyPath = Join-Path $sourceRoot 'gate.py'
+$CredDpapiPath = Join-Path $CredDir 'vm-cred.dpapi'
+$CredEntropyPath = Join-Path $CredDir 'entropy.bin'
+$GatewayEnabled = $config.gateway.enabled
+$GatewayStatus = $config.gateway.status_file
+$GatewayPaused = $config.gateway.paused_file
+$GatewayTask = if ($GatewayEnabled) { Split-ExactTask $config.gateway.task_name } else { @{} }
+$ExpectedExitIP = $config.gateway.expected_exit_ip
+$GatewayProbePorts = $config.gateway.probe_ports
+
+$VmId = [guid]$config.vm.id
+$VmName = $config.vm.name
+$GuestUser = "$($config.vm.guest_computer_name)\$($config.vm.guest_username)"
+$GuestProfileDir = $config.vm.guest_profile_dir
+$GuestWorkRoot = $config.vm.guest_work_root
+$DefaultModel = $config.policy.default_model
+$taskKey = Split-ExactTask $config.host.daemon_task_name
+$mutexKey = ($taskKey.TaskPath + $taskKey.TaskName).ToUpperInvariant().Replace('\', '/')
+$MutexName = "Global\ClaudeVMBridgeDaemon-$mutexKey"
+$PollIntervalMs = 1500
+$HeartbeatIntervalSec = 15
+$GuestProbeIntervalSec = [int]$config.guest_sampling.health_interval_sec
+$GuestUsageIntervalSec = [int]$config.guest_sampling.usage_interval_sec
+$MaxPayloadBytes = 4MB
+$MaxOutputBytes = 16MB
+$JobIdPattern = '\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,79}[A-Za-z0-9_-])?\z'
+$ProducedJobIdPattern = '\Ajob-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\z'
+$Utf8NoBom = [Text.UTF8Encoding]::new($false, $true)
+
+function Test-QueueId {
+    param([string]$Id)
+    return $Id -cmatch $JobIdPattern -and ($Id -split '\.', 2)[0] -notmatch $devicePattern
 }
 
-$CredDpapiPath    = Join-Path $CredDir 'vm-cred.dpapi'
-$CredEntropyPath  = Join-Path $CredDir 'entropy.bin'
-
-$GatewayEnabled   = Get-BridgeSetting 'gateway' 'enabled' $false
-if ($GatewayEnabled -isnot [bool]) { throw 'gateway.enabled must be a boolean.' }
-$GatewayStatus    = Get-BridgeSetting 'gateway' 'status_file' 'C:\ProgramData\ClaudeVM-Network\status.json'
-$GatewayPaused    = Get-BridgeSetting 'gateway' 'paused_file' 'C:\ProgramData\ClaudeVM-Network\paused'
-$GatewayTaskName  = Get-BridgeSetting 'gateway' 'task_name' 'VM-Gateway-Task'
-$ExpectedExitIP   = [string](Get-BridgeSetting 'gateway' 'expected_exit_ip' '')
-$GatewayProbePorts = Get-BridgeSetting 'gateway' 'probe_ports' @(
-    @{ host = '127.0.0.1'; port = 1080 }
-    @{ host = '172.16.0.1'; port = 8080 }
-)
-
-$VmId             = Get-BridgeSetting 'vm' 'id' ''
-$VmName           = Get-BridgeSetting 'vm' 'name' 'Claude-Sandbox-VM'
-$GuestComputer    = Get-BridgeSetting 'vm' 'guest_computer_name' 'WORKSTATION-01'
-$GuestUsername    = Get-BridgeSetting 'vm' 'guest_username' 'ClaudeUser'
-$GuestUser        = "$GuestComputer\$GuestUsername"
-$GuestProfileDir  = Get-BridgeSetting 'vm' 'guest_profile_dir' ([System.IO.Path]::Combine('C:\Users', 'ClaudeUser'))
-$GuestWorkRoot    = Get-BridgeSetting 'vm' 'guest_work_root' 'C:\CCWork'
-$DefaultModel     = Get-BridgeSetting 'policy' 'default_model' 'opus'
-$MutexName        = "Global\ClaudeVMBridgeDaemon-$DaemonTaskName"
-$MaxPayloadBytes  = 4 * 1024 * 1024
-$JobIdPattern     = '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$'
-$Utf8NoBom        = New-Object System.Text.UTF8Encoding($false)
-
-foreach ($d in @($StateDir, $LogsDir, $QueuedDir, $RunningDir, $StagedDirRoot, $CompletedDir)) {
-    if (-not (Test-Path -LiteralPath $d)) {
-        New-Item -ItemType Directory -Path $d -Force | Out-Null
-    }
+function Get-VMBusCredential {
+    return Read-MachineCredential -VmId $VmId -GuestUser $GuestUser -BlobPath $CredDpapiPath -SaltPath $CredEntropyPath
 }
 
 function Write-DaemonLog {
@@ -113,10 +158,12 @@ function Write-DaemonLog {
         [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO'
     )
     try {
+        Assert-NoReparsePath $LogPath
         if (Test-Path -LiteralPath $LogPath) {
             $fi = Get-Item -LiteralPath $LogPath -ErrorAction SilentlyContinue
             if ($fi -and $fi.Length -gt 5242880) {
                 $rot = "$LogPath.1"
+                Assert-NoReparsePath $rot
                 if (Test-Path -LiteralPath $rot) { Remove-Item -LiteralPath $rot -Force -ErrorAction SilentlyContinue }
                 Move-Item -LiteralPath $LogPath -Destination $rot -Force -ErrorAction SilentlyContinue
             }
@@ -134,11 +181,15 @@ function Write-AtomicJson {
         [Parameter(Mandatory = $true)]$Object,
         [int]$Depth = 10
     )
+    Assert-NoReparsePath $Path
+    Assert-TrustedPath $StatusTempDir
     $parent = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    $tmp = '{0}.{1}.tmp' -f $Path, ([guid]::NewGuid().ToString('N'))
+    $tmpName = '{0}.{1}.tmp' -f ([IO.Path]::GetFileName($Path)), ([guid]::NewGuid().ToString('N'))
+    $tmp = Join-Path $StatusTempDir $tmpName
+    Assert-NoReparsePath $tmp
     $json = $Object | ConvertTo-Json -Depth $Depth
     try {
         [System.IO.File]::WriteAllText($tmp, $json, $Utf8NoBom)
@@ -156,6 +207,7 @@ function Write-AtomicJson {
             [System.IO.File]::Move($tmp, $Path)
         }
     } finally {
+        Assert-NoReparsePath $tmp
         if (Test-Path -LiteralPath $tmp) {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         }
@@ -164,8 +216,11 @@ function Write-AtomicJson {
 
 function Clear-StaleStatusTmpFiles {
     try {
-        $stale = @(Get-ChildItem -LiteralPath $StateDir -Filter 'status.json.*.tmp' -File -ErrorAction SilentlyContinue)
+        Assert-TrustedPath $StatusTempDir
+        $stale = @(Get-ChildItem -LiteralPath $StatusTempDir -Filter 'status.json.*.tmp' -File -ErrorAction SilentlyContinue)
         foreach ($f in $stale) {
+            if ($f.Name -cnotmatch '\Astatus\.json\.[0-9a-f]{32}\.tmp\z') { continue }
+            Assert-NoReparsePath $f.FullName
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
         }
         if ($stale.Count -gt 0) {
@@ -173,65 +228,6 @@ function Clear-StaleStatusTmpFiles {
         }
     } catch {
         Write-DaemonLog -Message "Failed to purge stale status tmp files: $($_.Exception.Message)" -Level 'WARN'
-    }
-}
-
-function Import-SystemHyperVModule {
-    if (Get-Module -Name Hyper-V) { return }
-    $sysPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $modRoot = Join-Path (Split-Path -Parent $sysPs) 'Modules\Hyper-V\'
-    $hvMod = Get-Module -Name Hyper-V -ListAvailable | Where-Object {
-        $_.Path.StartsWith($modRoot, [StringComparison]::OrdinalIgnoreCase)
-    } | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty Path
-    if (-not $hvMod) {
-        throw 'System Hyper-V PowerShell module was not found.'
-    }
-    Import-Module -Name $hvMod -ErrorAction Stop
-}
-
-function Get-PythonPath {
-    if ($PreferredPython) {
-        if (Test-Path -LiteralPath $PreferredPython -PathType Leaf) { return $PreferredPython }
-        throw "host.python_exe was not found: $PreferredPython"
-    }
-    $venv = [System.IO.Path]::GetFullPath((Join-Path $BridgeRoot '..\.venv\Scripts\python.exe'))
-    if (Test-Path -LiteralPath $venv -PathType Leaf) { return $venv }
-    $cmd = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    return $null
-}
-
-function Get-VMBusCredential {
-    if (-not (Test-Path -LiteralPath $CredDpapiPath -PathType Leaf)) {
-        if (-not (Test-Path -LiteralPath $CredentialXml -PathType Leaf)) {
-            throw 'Guest credential is missing. Export it to host.credential_xml and run bridge/admin/Install-Bridge.ps1.'
-        }
-        $credential = Import-Clixml -LiteralPath $CredentialXml
-        if ($credential -isnot [pscredential]) { throw 'host.credential_xml must contain a PSCredential.' }
-        return $credential
-    }
-    if (-not (Test-Path -LiteralPath $CredEntropyPath -PathType Leaf)) {
-        throw "Missing DPAPI entropy file: $CredEntropyPath"
-    }
-    $protected = [System.IO.File]::ReadAllBytes($CredDpapiPath)
-    $entropy   = [System.IO.File]::ReadAllBytes($CredEntropyPath)
-    $plainBytes = $null
-    $chars = $null
-    try {
-        $plainBytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
-            $protected,
-            $entropy,
-            [System.Security.Cryptography.DataProtectionScope]::LocalMachine
-        )
-        $chars = [System.Text.Encoding]::UTF8.GetChars($plainBytes)
-        $sec = New-Object System.Security.SecureString
-        foreach ($ch in $chars) { $sec.AppendChar($ch) }
-        $sec.MakeReadOnly()
-        return [pscredential]::new($GuestUser, $sec)
-    } finally {
-        if ($chars) { [Array]::Clear($chars, 0, $chars.Length) }
-        if ($plainBytes) { [Array]::Clear($plainBytes, 0, $plainBytes.Length) }
-        if ($entropy)    { [Array]::Clear($entropy, 0, $entropy.Length) }
     }
 }
 
@@ -265,11 +261,11 @@ function Get-GatewayPortStates {
 }
 
 function Get-GatewayStatusObject {
-    if (-not (Test-Path -LiteralPath $GatewayStatus -PathType Leaf)) {
+    if (-not $GatewayStatus -or -not (Test-Path -LiteralPath $GatewayStatus -PathType Leaf)) {
         return $null
     }
     try {
-        return (Get-Content -LiteralPath $GatewayStatus -Raw -ErrorAction Stop | ConvertFrom-Json)
+        return Read-ConfigObject $GatewayStatus
     } catch {
         return $null
     }
@@ -292,13 +288,13 @@ function Test-GatewayStatusFresh {
 function Ensure-GatewayHealthy {
     if (-not $GatewayEnabled) { return $true }
 
-    $task = Get-ScheduledTask -TaskName $GatewayTaskName -ErrorAction SilentlyContinue
-    if (-not $task) { throw "Gateway scheduled task '$GatewayTaskName' was not found." }
+    $task = Get-ScheduledTask @GatewayTask -ErrorAction SilentlyContinue
+    if (-not $task) { throw "Gateway scheduled task '$($config.gateway.task_name)' was not found." }
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     $startAttempted = $false
     do {
         if (Test-Path -LiteralPath $GatewayPaused -PathType Leaf) {
-            throw "Gateway task '$GatewayTaskName' is manually paused."
+            throw "Gateway task '$($config.gateway.task_name)' is manually paused."
         }
         $ports = Get-GatewayPortStates
         $st = Get-GatewayStatusObject
@@ -309,221 +305,253 @@ function Ensure-GatewayHealthy {
         }
         if (-not $startAttempted -and $task.State -ne 'Running') {
             $startAttempted = $true
-            Write-DaemonLog -Message "Starting gateway scheduled task '$GatewayTaskName'." -Level 'WARN'
-            Start-ScheduledTask -TaskName $GatewayTaskName -ErrorAction SilentlyContinue
+            Write-DaemonLog -Message "Starting gateway scheduled task '$($config.gateway.task_name)'." -Level 'WARN'
+            Start-ScheduledTask @GatewayTask -ErrorAction SilentlyContinue
         }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
 
     $portDetails = ($ports | ConvertTo-Json -Compress)
-    throw "Gateway unhealthy (ports=$portDetails, state=$($st.State), exit IP=$($st.ExitIP), fresh=$fresh). Check $GatewayStatus and '$GatewayTaskName'."
+    throw "Gateway unhealthy (ports=$portDetails, state=$($st.State), exit IP=$($st.ExitIP), fresh=$fresh). Check $GatewayStatus and '$($config.gateway.task_name)'."
 }
 
 function Get-BridgeVM {
     Import-SystemHyperVModule
-    $parsedId = [guid]::Empty
-    if ([guid]::TryParse([string]$VmId, [ref]$parsedId) -and $parsedId -ne [guid]::Empty) {
-        return Get-VM -Id $parsedId -ErrorAction Stop
-    }
-    return Get-VM -Name $VmName -ErrorAction Stop
+    return Resolve-BridgeVM ($VmId.ToString()) $VmName
 }
 
 function Ensure-VMRunningAndSession {
     param([pscredential]$Credential)
-    $vm = Get-BridgeVM
-    if ($vm.State -in @('Off', 'Saved')) {
-        Write-DaemonLog -Message "Starting $VmName from state $($vm.State)."
-        Start-VM -VM $vm | Out-Null
-    } elseif ($vm.State -eq 'Paused') {
-        Write-DaemonLog -Message "Resuming $VmName from Paused state."
-        Resume-VM -VM $vm | Out-Null
-    } elseif ($vm.State -notin @('Running', 'Starting', 'Resuming')) {
-        throw "$VmName cannot be started from state $($vm.State)."
-    }
-
-    $deadline = [DateTime]::UtcNow.AddSeconds(120)
-    $lastErr = $null
-    while ([DateTime]::UtcNow -lt $deadline) {
-        try {
-            $s = New-PSSession -VMId $vm.Id -Credential $Credential -ErrorAction Stop
-            return $s
-        } catch {
-            $lastErr = $_.Exception.Message
-            Start-Sleep -Seconds 2
-        }
-    }
-    throw "PowerShell Direct session to $VmName failed to become ready within 120s: $lastErr"
+    return Start-DeploymentSession -VM (Get-BridgeVM) -Credential $Credential -CanStart
 }
 
-function Test-PureAsciiBytes {
-    param([byte[]]$Bytes)
-    foreach ($b in $Bytes) {
-        if ($b -gt 127) { return $false }
-        if ($b -lt 32 -and $b -ne 9 -and $b -ne 10 -and $b -ne 13) { return $false }
-    }
-    return $true
+function New-ProtectedCapture {
+    $id = 'job-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $path = Join-Path $StatusTempDir $id
+    $null = [IO.Directory]::CreateDirectory($path)
+    Assert-TrustedPath $path
+    return $path
 }
 
-function Test-JobAirlockDefenseInDepth {
-    param(
-        [string]$RunningJobPath,
-        $JobObj
-    )
-    $violations = New-Object System.Collections.Generic.List[string]
+function Remove-ProtectedCapture {
+    param([string]$Path)
+    if ([IO.Path]::GetFileName($Path) -cnotmatch $ProducedJobIdPattern -or
+        [IO.Path]::GetDirectoryName($Path) -ine $StatusTempDir) { throw 'Invalid capture path.' }
+    Assert-ProtectedTree $Path
+    [IO.Directory]::Delete($Path, $true)
+}
 
-    $fileJobId = [System.IO.Path]::GetFileNameWithoutExtension($RunningJobPath)
-    if ($JobObj.job_id -cne $fileJobId) {
-        $violations.Add('The job_id must match the queue filename.')
+function Get-VerifiedJob {
+    param([string]$RunningJobPath, [string]$JobId, [string]$Capture)
+    Assert-NoReparsePath $RunningJobPath
+    $record = [BridgeFileBoundary]::Claim($RunningJobPath, 12MB)
+    $job = $Utf8NoBom.GetString($record.Bytes) | ConvertFrom-Json
+    if ($job -isnot [pscustomobject] -or $job.job_id -cne $JobId -or
+        $job.prompt -isnot [string] -or -not $job.prompt -or
+        $job.project_slug -isnot [string] -or
+        $job.project_slug -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?\z' -or
+        ($job.project_slug -split '\.', 2)[0] -match $devicePattern -or $job.project_slug.Contains('..')) {
+        throw 'Invalid job descriptor.'
     }
-    $slug = [string]$JobObj.project_slug
-    if (-not $slug -or $slug -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
-        $violations.Add('Invalid project_slug format (must be pure ASCII identifier).')
+    if (($job.mode -and $job.mode -cnotin @('ask', 'code')) -or
+        ($job.model -and $job.model -cnotin @('opus', 'sonnet')) -or
+        ($null -ne $job.allow_bash -and $job.allow_bash -isnot [bool])) { throw 'Invalid job parameters.' }
+    foreach ($bound in @(@{ Name = 'max_turns'; Min = 1; Max = 50 }, @{ Name = 'timeout_sec'; Min = 30; Max = 1800 })) {
+        $value = $job.($bound.Name)
+        if ($null -ne $value -and (($value -isnot [int] -and $value -isnot [long]) -or
+            $value -lt $bound.Min -or $value -gt $bound.Max)) { throw 'Invalid job bounds.' }
     }
-    $resumeRaw = if ($JobObj.PSObject.Properties.Name -contains 'resume_session_id' -and $null -ne $JobObj.resume_session_id) { [string]$JobObj.resume_session_id } else { '' }
-    if (-not [string]::IsNullOrWhiteSpace($resumeRaw)) {
-        if ($resumeRaw.Trim() -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
-            $violations.Add('Invalid resume_session_id format (must be a strict UUID).')
+    if ($null -ne $job.staged_files -and $job.staged_files -isnot [array]) { throw 'Expected staged file array.' }
+    $stagedRoot = Join-Path $StagedDirRoot $JobId
+    if ($job.staged_dir -or @($job.staged_files | Where-Object { $null -ne $_ }).Count) {
+        if ($job.staged_dir -isnot [string] -or $job.staged_dir -ine $stagedRoot) {
+            throw 'The staged directory must match the claimed job identifier.'
         }
+        Assert-NoReparsePath $stagedRoot
     }
-    $prompt = [string]$JobObj.prompt
-    if (-not $prompt) {
-        $violations.Add('Prompt is empty.')
-    } else {
-        $promptBytes = $Utf8NoBom.GetBytes($prompt)
-        if (-not (Test-PureAsciiBytes -Bytes $promptBytes)) {
-            $violations.Add('Prompt contains non-ASCII or disallowed control bytes.')
-        }
+    $capturedFiles = Join-Path $Capture 'payload'
+    $null = [IO.Directory]::CreateDirectory($capturedFiles)
+    $remaining = $MaxPayloadBytes - $Utf8NoBom.GetByteCount($job.prompt)
+    if ($remaining -lt 0) { throw 'Job payload exceeds the byte limit.' }
+    foreach ($relative in $job.staged_files) {
+        if ($relative -isnot [string]) { throw 'Expected a relative staged file name.' }
+        $source = Resolve-TransferPath $stagedRoot $relative
+        $destination = Resolve-TransferPath $capturedFiles $relative
+        $sample = [BridgeFileBoundary]::Read($source, $remaining)
+        $remaining -= $sample.Bytes.Length
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+        $stream = [IO.File]::Open($destination, 'CreateNew', 'Write', 'None')
+        try { $stream.Write($sample.Bytes, 0, $sample.Bytes.Length) } finally { $stream.Dispose() }
     }
+    $job | Add-Member -NotePropertyName staged_dir -NotePropertyValue $capturedFiles -Force
+    $capturedJob = Join-Path $Capture 'job.json'
+    Write-AtomicJson -Path $capturedJob -Object $job
+    Assert-TrustedPath $GatePyPath
+    $null = Invoke-TrustedPython $PythonExe $ScriptBinDir @($GatePyPath, '--installed-config', $ConfigPath, '--check-job', $capturedJob)
+    return $job
+}
 
-    $totalBytes = if ($prompt) { $Utf8NoBom.GetByteCount($prompt) } else { 0 }
-    $stagedDir = [string]$JobObj.staged_dir
-    $stagedFiles = @()
-    if ($JobObj.staged_files) { $stagedFiles = @($JobObj.staged_files) }
-
-    if ($stagedFiles.Count -gt 0) {
-        $expectedStaging = [System.IO.Path]::GetFullPath((Join-Path $StagedDirRoot $fileJobId)).TrimEnd('\')
-        if (-not $stagedDir -or [System.IO.Path]::GetFullPath($stagedDir).TrimEnd('\') -ine $expectedStaging) {
-            $violations.Add('The staged directory must be inside jobs\staged and match the queue filename.')
-        } elseif (-not (Test-Path -LiteralPath $stagedDir -PathType Container)) {
-            $violations.Add('The job staging directory was not found.')
-        } else {
-            $stagedRootFull = [System.IO.Path]::GetFullPath($stagedDir).TrimEnd('\') + '\'
-            foreach ($rel in $stagedFiles) {
-                $relStr = [string]$rel
-                if (-not (Test-PureAsciiBytes -Bytes ($Utf8NoBom.GetBytes($relStr)))) {
-                    $violations.Add("Staged relative path contains non-ASCII bytes: $relStr")
-                    continue
-                }
-                if ($relStr -match '(^|[\\/])\.\.([\\/]|$)' -or [System.IO.Path]::IsPathRooted($relStr)) {
-                    $violations.Add("Illegal path traversal or rooted path: $relStr")
-                    continue
-                }
-                $fullPath = [System.IO.Path]::GetFullPath((Join-Path $stagedDir $relStr))
-                if (-not $fullPath.StartsWith($stagedRootFull, [StringComparison]::OrdinalIgnoreCase)) {
-                    $violations.Add("Staged file escapes staged_dir: $relStr")
-                    continue
-                }
-                if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
-                    $violations.Add("Staged file missing: $relStr")
-                    continue
-                }
-                $item = Get-Item -LiteralPath $fullPath -Force
-                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    $violations.Add("Symlink/reparse point rejected: $relStr")
-                    continue
-                }
-                $bytes = [System.IO.File]::ReadAllBytes($fullPath)
-                $totalBytes += $bytes.Length
-                if ($totalBytes -gt $MaxPayloadBytes) {
-                    $violations.Add("Total payload exceeds $MaxPayloadBytes bytes.")
-                    break
-                }
-                if (-not (Test-PureAsciiBytes -Bytes $bytes)) {
-                    $violations.Add("Staged file contains non-ASCII or binary bytes: $relStr")
-                }
+function Send-GuestFile {
+    param($Session, [string]$Path, [byte[]]$Bytes)
+    Invoke-DirectCommand -Session $Session -TimeoutMs 15000 -ArgumentList @($Path, [Convert]::ToBase64String($Bytes)) -ScriptBlock {
+        param([string]$Destination, [string]$Content)
+        function Assert-TransferChain {
+            param([string]$Path)
+            while ($Path) {
+                try {
+                    $node = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+                    if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest transfer reparse point.' }
+                } catch [System.Management.Automation.ItemNotFoundException] {}
+                $Path = [IO.Path]::GetDirectoryName($Path)
             }
         }
-    }
-
-    # Avoid opening rejected staging paths in the Python verifier.
-    if ($violations.Count -gt 0) { return $violations.ToArray() }
-
-    # Re-verify via Python gate.py --check-job (FAIL-CLOSED)
-    $pyExe = Get-PythonPath
-    if (-not $pyExe) {
-        $violations.Add('Fail-closed: Python executable not found for gate.py verification.')
-    } elseif (-not (Test-Path -LiteralPath $GatePyPath -PathType Leaf)) {
-        $violations.Add("Fail-closed: gate.py not found at $GatePyPath.")
-    } else {
+        Assert-TransferChain $Destination
+        $parent = [IO.Path]::GetDirectoryName($Destination)
+        $null = [IO.Directory]::CreateDirectory($parent)
+        Assert-TransferChain $Destination
+        $tmp = Join-Path $parent ([guid]::NewGuid().ToString('N') + '.tmp')
+        $bytes = [Convert]::FromBase64String($Content)
+        $stream = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
         try {
-            $saveEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $gateOut = & $pyExe -I -S -B $GatePyPath '--config' $ConfigPath '--check-job' $RunningJobPath 2>&1
-                $gateCode = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $saveEap
-            }
-            if ($gateCode -ne 0) {
-                $msg = ($gateOut | Out-String).Trim()
-                if (-not $msg) { $msg = "gate.py --check-job exited with code $gateCode" }
-                $violations.Add("gate.py rejected job: $msg")
-            }
-        } catch {
-            $violations.Add("gate.py check execution failed: $($_.Exception.Message)")
-        }
-    }
-
-    return @($violations)
+            if ([IO.File]::Exists($Destination)) { [IO.File]::Replace($tmp, $Destination, [NullString]::Value) }
+            else { [IO.File]::Move($tmp, $Destination) }
+        } finally { [IO.File]::Delete($tmp) }
+    } | Out-Null
 }
 
 function Sync-GuestRunScript {
     param([System.Management.Automation.Runspaces.PSSession]$Session)
-    if (-not (Test-Path -LiteralPath $GuestRunSrc -PathType Leaf)) {
-        throw "Host Guest-RunClaude.ps1 not found at $GuestRunSrc"
-    }
-    $localItem = Get-Item -LiteralPath $GuestRunSrc
-    $needCopy = Invoke-Command -Session $Session -ArgumentList $GuestWorkRoot, $localItem.Length, $localItem.LastWriteTimeUtc.Ticks -ScriptBlock {
-        param([string]$WorkRoot, [long]$ExpectedLen, [long]$ExpectedTicks)
-        $binDir = Join-Path $WorkRoot 'bin'
-        if (-not (Test-Path -LiteralPath $binDir)) {
-            New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-        }
-        $dst = Join-Path $binDir 'Guest-RunClaude.ps1'
-        if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { return $true }
-        $fi = Get-Item -LiteralPath $dst
-        return ($fi.Length -ne $ExpectedLen -or $fi.LastWriteTimeUtc.Ticks -lt $ExpectedTicks)
-    }
-    if ($needCopy) {
-        $destination = [System.IO.Path]::Combine($GuestWorkRoot, 'bin\Guest-RunClaude.ps1')
-        Copy-Item -LiteralPath $GuestRunSrc -Destination $destination -ToSession $Session -Force
-    }
+    Assert-TrustedPath $GuestRunSrc
+    $source = [BridgeFileBoundary]::Read($GuestRunSrc, 1048576)
+    Send-GuestFile -Session $Session -Path (Join-Path $GuestWorkRoot 'bin\Guest-RunClaude.ps1') -Bytes $source.Bytes
 }
 
 function Stop-GuestClaudeOrphans {
     param([pscredential]$Credential)
-    $ks = $null
+    $session = $null
     try {
         $vm = Get-BridgeVM
-        $ks = New-PSSession -VMId $vm.Id -Credential $Credential -ErrorAction Stop
-        Invoke-Command -Session $ks -ScriptBlock {
-            $ErrorActionPreference = 'Continue'
+        if ($vm.State -ne 'Running') { return }
+        $session = Open-DirectSession -VmId $vm.Id -Credential $Credential
+        Invoke-DirectCommand -Session $session -ScriptBlock {
             Get-CimInstance -ClassName Win32_Process -Filter "Name = 'claude.exe'" |
-                Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
-                    & taskkill.exe /F /PID $_.ProcessId /T 2>$null | Out-Null
-                }
+                ForEach-Object { & taskkill.exe /F /PID $_.ProcessId /T 2>$null | Out-Null }
         } | Out-Null
-        Write-DaemonLog -Message 'Executed orphan claude.exe cleanup inside Guest.' -Level 'WARN'
     } catch {
-        Write-DaemonLog -Message "Failed to run orphan claude.exe cleanup inside Guest: $($_.Exception.Message)" -Level 'ERROR'
+        Write-DaemonLog -Message 'Guest process cleanup was unavailable.' -Level 'WARN'
     } finally {
-        if ($ks) { Remove-PSSession -Session $ks -ErrorAction SilentlyContinue }
+        if ($session) { Close-DirectSession $session }
     }
+}
+
+function Get-GuestTransfer {
+    param($Session, [string]$RunDir)
+    return Invoke-DirectCommand -Session $Session -TimeoutMs 30000 -ArgumentList @($RunDir, $fileBoundarySource, $MaxOutputBytes) -ScriptBlock {
+        param([string]$Root, [string]$BoundarySource, [int]$Limit)
+        if (-not ('BridgeFileBoundary' -as [type])) {
+            Add-Type -TypeDefinition $BoundarySource -Language CSharp
+        }
+        function Assert-ExportChain {
+            param([string]$Path)
+            while ($Path) {
+                $node = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+                if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest output reparse point.' }
+                $Path = [IO.Path]::GetDirectoryName($Path)
+            }
+        }
+
+        $resultPath = Join-Path $Root 'result.json'
+        Assert-ExportChain $resultPath
+        $result = [BridgeFileBoundary]::Read($resultPath, 4MB)
+        [pscustomobject]@{ Kind = 'result'; Relative = ''; Content = [Convert]::ToBase64String($result.Bytes) }
+        $outputRoot = Join-Path $Root 'outputs'
+        Assert-ExportChain $outputRoot
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($outputRoot)
+        $count = 0
+        while ($pending.Count) {
+            $directory = $pending.Pop()
+            Assert-ExportChain $directory
+            foreach ($node in Get-ChildItem -LiteralPath $directory -Force) {
+                if (++$count -gt 4096) { throw 'Guest output entry limit exceeded.' }
+                if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest output reparse point.' }
+                if ($node.PSIsContainer) {
+                    $pending.Push($node.FullName)
+                    continue
+                }
+                Assert-ExportChain $node.FullName
+                $sample = [BridgeFileBoundary]::Read($node.FullName, $Limit)
+                $Limit -= $sample.Bytes.Length
+                [pscustomobject]@{
+                    Kind = 'file'
+                    Relative = $node.FullName.Substring($outputRoot.Length + 1)
+                    Content = [Convert]::ToBase64String($sample.Bytes)
+                }
+            }
+        }
+    }
+}
+
+function Publish-GuestTransfer {
+    param([object[]]$Frames, [string]$JobId)
+    $root = Join-Path (Join-Path $CompletedDir $JobId) 'outputs'
+    $names = @{}
+    $files = @{}
+    $directories = @{}
+    $result = $null
+    $remaining = $MaxOutputBytes
+    if ($Frames.Count -gt 4097) { throw 'Guest output entry limit exceeded.' }
+    foreach ($frame in $Frames) {
+        if ($frame.Content -isnot [string]) { throw 'Invalid guest transfer frame.' }
+        if ($frame.Kind -ceq 'result') {
+            if ($null -ne $result -or $frame.Content.Length -gt 5592410) { throw 'Invalid guest result frame.' }
+            $bytes = [Convert]::FromBase64String($frame.Content)
+            $result = $Utf8NoBom.GetString($bytes).TrimStart([char]0xfeff) | ConvertFrom-Json
+            if ($result -isnot [pscustomobject] -or $result.job_id -cne $JobId -or
+                $result.state -cnotin @('completed','timeout','rate_limited','auth_required','account_restricted','policy_blocked','error')) {
+                throw 'Invalid guest job result.'
+            }
+            continue
+        }
+        if ($frame.Kind -cne 'file' -or $frame.Relative -isnot [string] -or
+            $frame.Content.Length -gt 4 * [Math]::Ceiling($remaining / 3.0)) { throw 'Invalid guest output frame.' }
+        $destination = Resolve-TransferPath $root $frame.Relative
+        if ($files.ContainsKey($destination) -or $directories.ContainsKey($destination)) { throw 'Duplicate or conflicting guest output path.' }
+        $bytes = [Convert]::FromBase64String($frame.Content)
+        $remaining -= $bytes.Length
+        if ($remaining -lt 0) { throw 'Guest output byte limit exceeded.' }
+        $files[$destination] = $bytes
+        $name = $destination
+        while ($name -ine $root) {
+            if ($names.ContainsKey($name) -and $names[$name] -cne $name) { throw 'Guest output case alias.' }
+            $names[$name] = $name
+            $parent = [IO.Path]::GetDirectoryName($name)
+            if ([IO.File]::Exists($parent) -or $files.ContainsKey($parent)) { throw 'Guest output path has a file/directory conflict.' }
+            $directories[$parent] = $true
+            $name = $parent
+        }
+        if ([IO.Directory]::Exists($destination)) { throw 'Guest output path has a file/directory conflict.' }
+    }
+    if ($null -eq $result) { throw 'Guest result was missing.' }
+    $relativeFiles = @(foreach ($destination in $files.Keys | Sort-Object) {
+        Assert-NoReparsePath $destination
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+        Assert-NoReparsePath $destination
+        $stream = [IO.File]::Open($destination, 'CreateNew', 'Write', 'None')
+        try {
+            $bytes = [byte[]]$files[$destination]
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        $destination.Substring($root.Length + 1).Replace('\', '/')
+    })
+    return @{ Result = $result; Changed = $relativeFiles }
 }
 
 $script:LastGuestProbeUtc = [DateTime]::MinValue
 $script:LastGuestUsageUtc = [DateTime]::MinValue
 $script:LastManualUsageRefreshUtc = [DateTime]::MinValue
+$script:QuotaRefreshAck = $null
 $script:AuthInvalidated = $false
 $script:AuthInvalidatedCredTicks = [int64]0
 $script:LastKnownCredTicks = [int64]0
@@ -573,7 +601,9 @@ function Probe-GuestHealth {
     param(
         [pscredential]$Credential,
         [System.Management.Automation.Runspaces.PSSession]$ExistingSession = $null,
-        [switch]$SkipExitIpProbe
+        [switch]$SkipExitIpProbe,
+        [switch]$PostJob,
+        [switch]$AllowReauth
     )
     $info = @{
         guest_claude_installed = $script:CachedGuestInfo.guest_claude_installed
@@ -587,10 +617,15 @@ function Probe-GuestHealth {
     try {
         if ($ownsSession) {
             $vm = Get-BridgeVM
-            $ps = New-PSSession -VMId $vm.Id -Credential $Credential -ErrorAction Stop
+            if ($vm.State -ne 'Running') { return $info }
+            $ps = Open-DirectSession -VmId $vm.Id -Credential $Credential -TimeoutMs 5000
         }
-        $res = Invoke-Command -Session $ps -ArgumentList ([bool]$SkipExitIpProbe), $GuestProfileDir, $GuestWorkRoot -ScriptBlock {
-            param([bool]$SkipExit, [string]$ProfileDir, [string]$WorkRoot)
+        $reauthAfter = if ($AllowReauth -and $script:AuthInvalidated -and -not $PostJob) {
+            $script:AuthInvalidatedCredTicks
+        } else { [long]::MaxValue }
+        $probeInputs = @([bool]$SkipExitIpProbe, $GuestProfileDir, $GuestWorkRoot, $reauthAfter)
+        $res = Invoke-DirectCommand -Session $ps -TimeoutMs 8000 -ArgumentList $probeInputs -ScriptBlock {
+            param([bool]$SkipExit, [string]$ProfileDir, [string]$WorkRoot, [long]$ReauthAfter)
             $ErrorActionPreference = 'Continue'
             $claudeExe = (Join-Path $ProfileDir '.local\bin\claude.exe')
             $installed = Test-Path -LiteralPath $claudeExe -PathType Leaf
@@ -600,6 +635,27 @@ function Probe-GuestHealth {
             $loggedIn = $credFile -is [System.IO.FileInfo] -and $credFile.Length -gt 0 -and
                 ($credFile.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0
             $credMtimeTicks = if ($loggedIn) { [int64]$credFile.LastWriteTimeUtc.Ticks } else { [int64]0 }
+            $reauthenticated = $false
+            if ($installed -and $loggedIn -and $credMtimeTicks -gt $ReauthAfter) {
+                $process = $null
+                try {
+                    $start = [Diagnostics.ProcessStartInfo]::new($claudeExe, 'auth status')
+                    $start.UseShellExecute = $false
+                    $start.RedirectStandardOutput = $true
+                    $start.CreateNoWindow = $true
+                    $process = [Diagnostics.Process]::Start($start)
+                    $output = $process.StandardOutput.ReadToEndAsync()
+                    if ($process.WaitForExit(2000) -and $output.Wait(200) -and $process.ExitCode -eq 0) {
+                        $auth = $output.Result | ConvertFrom-Json
+                        $reauthenticated = $auth.loggedIn -is [bool] -and $auth.loggedIn
+                    }
+                } catch {} finally {
+                    if ($process) {
+                        if (-not $process.HasExited) { $process.Kill() }
+                        $process.Dispose()
+                    }
+                }
+            }
 
             function Get-QuotaField {
                 param($Object, [string[]]$Names)
@@ -865,6 +921,7 @@ function Probe-GuestHealth {
                 installed      = $installed
                 loggedIn       = $loggedIn
                 credMtimeTicks = $credMtimeTicks
+                reauthenticated = $reauthenticated
                 officialUsage  = $officialUsage
                 preserveUsage  = $quotaRead.failed -and -not $quotaRead.parsed
                 exitIp         = $exitIp
@@ -876,7 +933,8 @@ function Probe-GuestHealth {
         $script:LastKnownCredTicks = $credTicks
         $effectiveLoggedIn = [bool]$res.loggedIn
         if ($script:AuthInvalidated) {
-            if ($credTicks -gt $script:AuthInvalidatedCredTicks) {
+            if ($AllowReauth -and -not $PostJob -and $res.reauthenticated -eq $true -and
+                $credTicks -gt $script:AuthInvalidatedCredTicks) {
                 $script:AuthInvalidated = $false
             } else {
                 $effectiveLoggedIn = $false
@@ -899,7 +957,7 @@ function Probe-GuestHealth {
             $info.guest_exit_ip = $null
         }
     } finally {
-        if ($ownsSession -and $ps) { Remove-PSSession -Session $ps -ErrorAction SilentlyContinue }
+        if ($ownsSession -and $ps) { Close-DirectSession $ps }
     }
     return $info
 }
@@ -910,8 +968,8 @@ function Update-Heartbeat {
         [string]$LastError = $null,
         [pscredential]$Credential = $null,
         [switch]$ForceGuestProbe,
-        [switch]$ForceUsageProbe,
-        [switch]$RequireStatusWrite
+        [switch]$AfterJob,
+        $RefreshRequest
     )
     $vmState = 'Unknown'
     try {
@@ -926,16 +984,25 @@ function Update-Heartbeat {
     $effectiveError = $LastError
 
     if ($vmState -eq 'Running' -and $Credential) {
-        $age = ([DateTime]::UtcNow - $script:LastGuestProbeUtc).TotalSeconds
-        $usageAge = ([DateTime]::UtcNow - $script:LastGuestUsageUtc).TotalSeconds
-        if ($ForceGuestProbe -or $age -ge $GuestProbeIntervalSec -or (-not $ForceUsageProbe -and -not $script:CachedGuestInfo.guest_exit_ip -and $age -ge 60)) {
-            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential
-            $nowUtc = [DateTime]::UtcNow
+        $nowUtc = [DateTime]::UtcNow
+        $age = ($nowUtc - $script:LastGuestProbeUtc).TotalSeconds
+        $usageAge = ($nowUtc - $script:LastGuestUsageUtc).TotalSeconds
+        $manual = $null -ne $RefreshRequest
+        if ($manual) {
+            $script:LastManualUsageRefreshUtc = $nowUtc
+            $script:LastGuestUsageUtc = $nowUtc
+            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -SkipExitIpProbe -AllowReauth
+            $script:QuotaRefreshAck = @{
+                requested_at = $RefreshRequest.Stamp
+                state = if ($script:CachedGuestInfo.probe_error) { 'failed' } else { 'sampled' }
+            }
+        } elseif ($ForceGuestProbe -or $age -ge $GuestProbeIntervalSec) {
             $script:LastGuestProbeUtc = $nowUtc
             $script:LastGuestUsageUtc = $nowUtc
-        } elseif ($ForceUsageProbe -or $usageAge -ge $GuestUsageIntervalSec) {
-            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -SkipExitIpProbe
-            $script:LastGuestUsageUtc = [DateTime]::UtcNow
+            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -AllowReauth:(-not $AfterJob)
+        } elseif (($AfterJob -and -not $script:PostJobUsageProbed) -or $usageAge -ge $GuestUsageIntervalSec) {
+            $script:LastGuestUsageUtc = $nowUtc
+            $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -SkipExitIpProbe -PostJob:$AfterJob -AllowReauth:(-not $AfterJob)
         }
         $exitIp = $script:CachedGuestInfo.guest_exit_ip
         if (-not $effectiveError) { $effectiveError = $script:CachedGuestInfo.probe_error }
@@ -970,13 +1037,14 @@ function Update-Heartbeat {
             completed = $qCompleted
         }
         official_usage         = $script:CachedGuestInfo.official_usage
+        quota_refresh_ack      = $script:QuotaRefreshAck
         last_error             = $effectiveError
     }
     try {
         Write-AtomicJson -Path $StatusPath -Object $payload -Depth 6
     } catch {
         Write-DaemonLog -Message "Failed to write status.json: $($_.Exception.Message)" -Level 'ERROR'
-        if ($RequireStatusWrite) { throw }
+        if ($RefreshRequest) { throw }
     }
 }
 
@@ -992,8 +1060,10 @@ function Write-JobResult {
         [string]$ErrorMessage,
         $RawCliMeta
     )
+    if (-not (Test-QueueId $JobId)) { throw 'Invalid result job identifier.' }
     $jobOutDir = Join-Path $CompletedDir $JobId
     $outputsDir = Join-Path $jobOutDir 'outputs'
+    Assert-NoReparsePath $outputsDir
     if (-not (Test-Path -LiteralPath $outputsDir)) {
         New-Item -ItemType Directory -Path $outputsDir -Force | Out-Null
     }
@@ -1026,11 +1096,12 @@ function Recover-OrphanedRunningJobs {
         $orphans = @(Get-ChildItem -LiteralPath $RunningDir -Filter '*.json' -File -ErrorAction SilentlyContinue)
         foreach ($of in $orphans) {
             $orphanId = [System.IO.Path]::GetFileNameWithoutExtension($of.Name)
-            if ($orphanId -notmatch $JobIdPattern -or
+            if (-not (Test-QueueId $orphanId) -or
                 ($of.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             $orphanModel = $DefaultModel
             try {
-                $obj = Get-Content -LiteralPath $of.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+                Assert-NoReparsePath $of.FullName
+                $obj = $Utf8NoBom.GetString([BridgeFileBoundary]::Read($of.FullName, 12MB).Bytes) | ConvertFrom-Json
                 if ($obj -and $obj.PSObject.Properties.Name -contains 'model' -and $obj.model) {
                     $orphanModel = [string]$obj.model
                 }
@@ -1040,7 +1111,8 @@ function Recover-OrphanedRunningJobs {
                 -ErrorMessage 'Recovered orphaned running job after daemon restart.' -RawCliMeta $null
             Remove-Item -LiteralPath $of.FullName -Force -ErrorAction SilentlyContinue
             $orphanPrompt = Join-Path $RunningDir "$orphanId.prompt.txt"
-            if (Test-Path -LiteralPath $orphanPrompt) {
+            if ($orphanId -cmatch $ProducedJobIdPattern -and (Test-Path -LiteralPath $orphanPrompt)) {
+                Assert-NoReparsePath $orphanPrompt
                 Remove-Item -LiteralPath $orphanPrompt -Force -ErrorAction SilentlyContinue
             }
             Write-DaemonLog -Message "Recovered orphaned running job '$orphanId' as state='error'." -Level 'WARN'
@@ -1051,121 +1123,62 @@ function Recover-OrphanedRunningJobs {
 }
 
 function Invoke-QueuedJob {
-    param(
-        [System.IO.FileInfo]$QueuedFile,
-        [pscredential]$Credential
-    )
-    $jobId = [System.IO.Path]::GetFileNameWithoutExtension($QueuedFile.Name)
-    if ($jobId -notmatch $JobIdPattern -or
-        ($QueuedFile.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    param([IO.FileInfo]$QueuedFile, [pscredential]$Credential)
+    $script:PostJobNeedsUsage = $false
+    $script:PostJobUsageProbed = $false
+    $jobId = [IO.Path]::GetFileNameWithoutExtension($QueuedFile.Name)
+    if (-not (Test-QueueId $jobId) -or $QueuedFile.Name -cne "$jobId.json" -or
+        ($QueuedFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         return 'Rejected a queue entry with an invalid filename or reparse point.'
     }
+    Assert-NoReparsePath $QueuedFile.FullName
     $runningPath = Join-Path $RunningDir $QueuedFile.Name
-    try {
-        [System.IO.File]::Move($QueuedFile.FullName, $runningPath)
-    } catch {
-        # Already claimed or removed
-        return $null
-    }
+    Assert-NoReparsePath $runningPath
+    try { [IO.File]::Move($QueuedFile.FullName, $runningPath) }
+    catch [IO.IOException] { return }
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $jobObj = $null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     $session = $null
-    $tempPromptPath = $null
+    $capture = $null
     $guestRunDir = $null
-    $lastErr = $null
-
+    $model = $DefaultModel
     try {
-        $jobObj = Get-Content -LiteralPath $runningPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $mode        = if ($jobObj.mode) { [string]$jobObj.mode } else { 'ask' }
-        $projectSlug = if ($jobObj.project_slug) { [string]$jobObj.project_slug } else { 'default' }
-        $model       = if ($jobObj.model) { [string]$jobObj.model } else { $DefaultModel }
-        $resumeId    = if ($jobObj.resume_session_id) { [string]$jobObj.resume_session_id } else { '' }
-        $maxTurns    = if ($jobObj.max_turns) { [int]$jobObj.max_turns } else { 10 }
-        $allowBash   = [bool]$jobObj.allow_bash
-        $timeoutSec  = if ($jobObj.timeout_sec) { [int]$jobObj.timeout_sec } else { 420 }
-        if ($timeoutSec -lt 30) { $timeoutSec = 30 }
-        if ($timeoutSec -gt 1800) { $timeoutSec = 1800 }
-
-        Write-DaemonLog -Message "Claimed job $jobId (mode=$mode, project=$projectSlug, model=$model, timeout=${timeoutSec}s)."
-
-        # Defense-in-depth Airlock verification before VMBus copy
-        $violations = @(Test-JobAirlockDefenseInDepth -RunningJobPath $runningPath -JobObj $jobObj)
-        if ($violations.Count -gt 0) {
-            $errMsg = 'Airlock rejected job before VMBus transfer: ' + ($violations -join '; ')
-            Write-DaemonLog -Message "$jobId rejected: $errMsg" -Level 'WARN'
-            Write-JobResult -JobId $jobId -State 'rejected' -Model $model -SessionId $null `
-                -ResponseText '' -ChangedFiles @() -DurationMs $sw.ElapsedMilliseconds `
-                -ErrorMessage $errMsg -RawCliMeta $null
-            return $errMsg
+        $capture = New-ProtectedCapture
+        try { $job = Get-VerifiedJob $runningPath $jobId $capture }
+        catch {
+            $message = 'Airlock rejected the claimed job or its staged files.'
+            Write-JobResult -JobId $jobId -State rejected -Model $model -ErrorMessage $message -DurationMs $sw.ElapsedMilliseconds
+            return $message
         }
+        $mode = if ($job.mode) { [string]$job.mode } else { 'ask' }
+        $slug = [string]$job.project_slug
+        $model = if ($job.model) { [string]$job.model } else { $DefaultModel }
+        $turns = if ($job.max_turns) { [int]$job.max_turns } else { 10 }
+        $timeout = if ($job.timeout_sec) { [int]$job.timeout_sec } else { 420 }
 
-        # Verify Gateway & VM, and probe Guest health immediately before executing job
         $null = Ensure-GatewayHealthy
         $session = Ensure-VMRunningAndSession -Credential $Credential
         $script:CachedGuestInfo = Probe-GuestHealth -Credential $Credential -ExistingSession $session
-        $nowJobProbe = [DateTime]::UtcNow
-        $script:LastGuestProbeUtc = $nowJobProbe
-        $script:LastGuestUsageUtc = $nowJobProbe
+        $script:LastGuestProbeUtc = $script:LastGuestUsageUtc = [DateTime]::UtcNow
         if ($ExpectedExitIP -and $script:CachedGuestInfo.guest_exit_ip -ne $ExpectedExitIP) {
-            throw "Pre-job Guest exit IP check failed (got '$($script:CachedGuestInfo.guest_exit_ip)', expected '$ExpectedExitIP'; $($script:CachedGuestInfo.probe_error))."
+            throw 'Pre-job guest exit verification failed.'
         }
         Sync-GuestRunScript -Session $session
-
-        $guestWorkspace = [System.IO.Path]::Combine($GuestWorkRoot, "workspace\$projectSlug")
-        $guestRunDir    = [System.IO.Path]::Combine($GuestWorkRoot, "runs\$jobId")
-        $guestOutputs   = "$guestRunDir\outputs"
-        $guestPrompt    = "$guestRunDir\prompt.txt"
-        $guestResult    = "$guestRunDir\result.json"
-
-        Invoke-Command -Session $session -ArgumentList $guestWorkspace, $guestRunDir, $guestOutputs -ScriptBlock {
-            param($ws, $rd, $od)
-            foreach ($p in @($ws, $rd, $od)) {
-                if (-not (Test-Path -LiteralPath $p)) {
-                    New-Item -ItemType Directory -Path $p -Force | Out-Null
-                }
-            }
-        } | Out-Null
-
-        # Copy prompt.txt to Guest
-        $tempPromptPath = Join-Path $RunningDir "$jobId.prompt.txt"
-        [System.IO.File]::WriteAllText($tempPromptPath, [string]$jobObj.prompt, $Utf8NoBom)
-        Copy-Item -LiteralPath $tempPromptPath -Destination $guestPrompt -ToSession $session -Force
-
-        # Copy staged files into Guest workspace
-        $stagedDir = [string]$jobObj.staged_dir
-        $stagedFiles = if ($jobObj.staged_files) { @($jobObj.staged_files) } else { @() }
-        if ($stagedFiles.Count -gt 0 -and $stagedDir) {
-            $relDirs = @($stagedFiles | ForEach-Object {
-                $d = Split-Path -Parent ([string]$_)
-                if ($d) { $d.Replace('/', '\') }
-            } | Where-Object { $_ } | Select-Object -Unique)
-
-            if ($relDirs.Count -gt 0) {
-                Invoke-Command -Session $session -ArgumentList $guestWorkspace, (,$relDirs) -ScriptBlock {
-                    param($ws, $dirs)
-                    foreach ($d in $dirs) {
-                        $target = Join-Path $ws $d
-                        if (-not (Test-Path -LiteralPath $target)) {
-                            New-Item -ItemType Directory -Path $target -Force | Out-Null
-                        }
-                    }
-                } | Out-Null
-            }
-
-            foreach ($rel in $stagedFiles) {
-                $relWin = ([string]$rel).Replace('/', '\')
-                $srcFile = Join-Path $stagedDir $relWin
-                $dstFile = Join-Path $guestWorkspace $relWin
-                Copy-Item -LiteralPath $srcFile -Destination $dstFile -ToSession $session -Force
-            }
+        $guestWorkspace = Join-Path $GuestWorkRoot "workspace\$slug"
+        $guestRunDir = Join-Path $GuestWorkRoot "runs\$jobId"
+        $guestPrompt = Join-Path $guestRunDir 'prompt.txt'
+        Send-GuestFile -Session $session -Path $guestPrompt -Bytes ($Utf8NoBom.GetBytes($job.prompt))
+        foreach ($relative in $job.staged_files) {
+            $source = Resolve-TransferPath $job.staged_dir $relative
+            $bytes = [BridgeFileBoundary]::Read($source, $MaxPayloadBytes).Bytes
+            $destination = Join-Path $guestWorkspace ($relative.Replace('/', '\'))
+            Send-GuestFile -Session $session -Path $destination -Bytes $bytes
         }
-
-        # Invoke Guest-RunClaude.ps1 asynchronously with outer host timeout
-        $psJob = Invoke-Command -Session $session -AsJob -ArgumentList @(
-            $jobId, $mode, $projectSlug, $guestPrompt, $model, $resumeId, $maxTurns, $allowBash, $timeoutSec,
-            $ExpectedExitIP, $GuestProfileDir, $GuestWorkRoot
-        ) -ScriptBlock {
+        $script:PostJobNeedsUsage = $true
+        $remote = @($jobId, $mode, $slug, $guestPrompt, $model, [string]$job.resume_session_id, $turns,
+            [bool]$job.allow_bash, $timeout, $ExpectedExitIP, $GuestProfileDir, $GuestWorkRoot)
+        try {
+            Invoke-DirectCommand -Session $session -TimeoutMs (($timeout + 30) * 1000) -ArgumentList $remote -ScriptBlock {
             param(
                 [string]$JobId,
                 [string]$Mode,
@@ -1196,155 +1209,120 @@ function Invoke-QueuedJob {
             }
             if ($ResumeSessionId) { $invokeParams['ResumeSessionId'] = $ResumeSessionId }
             if ($AllowBash)       { $invokeParams['AllowBash'] = $true }
-            & (Join-Path $GuestWorkRoot 'bin\Guest-RunClaude.ps1') @invokeParams
-        }
-
-        $outerTimeout = $timeoutSec + 30
-        $completedJob = Wait-Job -Job $psJob -Timeout $outerTimeout
-        if (-not $completedJob) {
-            Write-DaemonLog -Message "Job $jobId exceeded outer host timeout (${outerTimeout}s); killing Guest claude.exe." -Level 'ERROR'
-            Stop-Job -Job $psJob -ErrorAction SilentlyContinue
-            Remove-Job -Job $psJob -Force -ErrorAction SilentlyContinue
-            Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+            & (Join-Path $GuestWorkRoot 'bin\Guest-RunClaude.ps1') @invokeParams | Out-Null
+            } | Out-Null
+        } catch [TimeoutException] {
+            Close-DirectSession $session
             $session = $null
             Stop-GuestClaudeOrphans -Credential $Credential
-            $errMsg = "Job timed out after ${timeoutSec}s (host watchdog ${outerTimeout}s); terminated orphan claude.exe in Guest."
-            Write-JobResult -JobId $jobId -State 'timeout' -Model $model -SessionId $null `
-                -ResponseText '' -ChangedFiles @() -DurationMs $sw.ElapsedMilliseconds `
-                -ErrorMessage $errMsg -RawCliMeta $null
-            return $errMsg
+            $message = "Job timed out after $timeout seconds."
+            Write-JobResult -JobId $jobId -State timeout -Model $model -ErrorMessage $message -DurationMs $sw.ElapsedMilliseconds
+            return $message
         }
-
-        $jobErrs = @()
-        try {
-            $null = Receive-Job -Job $psJob -ErrorAction SilentlyContinue -ErrorVariable jobErrs
-        } finally {
-            Remove-Job -Job $psJob -Force -ErrorAction SilentlyContinue
+        if ($session.State -ne 'Opened') {
+            Close-DirectSession $session
+            $session = Open-DirectSession -VmId $VmId -Credential $Credential
         }
-
-        # Check if session is still open; reopen if needed to retrieve outputs/result
-        if (-not $session -or $session.State -ne 'Opened') {
-            Stop-GuestClaudeOrphans -Credential $Credential
-            $session = Ensure-VMRunningAndSession -Credential $Credential
+        $frames = @(Get-GuestTransfer -Session $session -RunDir $guestRunDir)
+        $export = Publish-GuestTransfer -Frames $frames -JobId $jobId
+        $result = $export.Result
+        if ($result.state -eq 'auth_required') {
+            $script:AuthInvalidated = $true
+            $script:AuthInvalidatedCredTicks = $script:LastKnownCredTicks
+            $script:CachedGuestInfo.guest_claude_logged_in = $false
         }
-
-        $jobCompletedDir = Join-Path $CompletedDir $jobId
-        $hostOutputsDir  = Join-Path $jobCompletedDir 'outputs'
-        if (-not (Test-Path -LiteralPath $hostOutputsDir)) {
-            New-Item -ItemType Directory -Path $hostOutputsDir -Force | Out-Null
-        }
-
-        # Copy changed/new output files back from Guest
-        $guestOutList = @(Invoke-Command -Session $session -ArgumentList $guestOutputs -ScriptBlock {
-            param($od)
-            if (-not (Test-Path -LiteralPath $od)) { return @() }
-            $base = $od.TrimEnd('\') + '\'
-            Get-ChildItem -LiteralPath $od -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-                $_.FullName.Substring($base.Length)
-            }
-        })
-
-        foreach ($relOut in $guestOutList) {
-            if (-not $relOut) { continue }
-            $srcGuestFile = Join-Path $guestOutputs $relOut
-            $dstHostFile  = Join-Path $hostOutputsDir $relOut
-            $dstParent    = Split-Path -Parent $dstHostFile
-            if (-not (Test-Path -LiteralPath $dstParent)) {
-                New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
-            }
-            Copy-Item -LiteralPath $srcGuestFile -Destination $dstHostFile -FromSession $session -Force
-        }
-
-        # Retrieve Guest result.json
-        $hasGuestResult = Invoke-Command -Session $session -ArgumentList $guestResult -ScriptBlock {
-            param($p) Test-Path -LiteralPath $p -PathType Leaf
-        }
-
-        if ($hasGuestResult) {
-            $tmpHostResult = Join-Path $jobCompletedDir 'result.guest.tmp.json'
-            Copy-Item -LiteralPath $guestResult -Destination $tmpHostResult -FromSession $session -Force
-            $parsed = Get-Content -LiteralPath $tmpHostResult -Raw -Encoding UTF8 | ConvertFrom-Json
-            Remove-Item -LiteralPath $tmpHostResult -Force -ErrorAction SilentlyContinue
-
-            if ($session -and $session.State -eq 'Opened') {
-                try {
-                    $freshInfo = Probe-GuestHealth -Credential $Credential -ExistingSession $session -SkipExitIpProbe
-                    if ($freshInfo.probe_error) {
-                        Write-DaemonLog -Message "Post-job quota probe failed for ${jobId}: $($freshInfo.probe_error)" -Level 'WARN'
-                    } else {
-                        $script:CachedGuestInfo = $freshInfo
-                        $script:LastGuestUsageUtc = [DateTime]::UtcNow
-                    }
-                } catch {
-                    Write-DaemonLog -Message "Post-job quota probe failed for ${jobId}: $($_.Exception.Message)" -Level 'WARN'
-                }
-            }
-
-            $rState   = if ($parsed.state) { [string]$parsed.state } else { 'completed' }
-            $rModel   = if ($parsed.model) { [string]$parsed.model } else { $model }
-            $rSessId  = if ($parsed.session_id) { [string]$parsed.session_id } else { $null }
-            $rResp    = if ($null -ne $parsed.response_text) { [string]$parsed.response_text } else { '' }
-            $rChanged = if ($parsed.changed_files) { @($parsed.changed_files | ForEach-Object { [string]$_ }) } else { @($guestOutList | ForEach-Object { ([string]$_).Replace('\', '/') }) }
-            $rDur     = if ($parsed.duration_ms) { [long]$parsed.duration_ms } else { $sw.ElapsedMilliseconds }
-            $rErr     = if ($parsed.error) { [string]$parsed.error } else { $null }
-            $rMeta    = $parsed.raw_cli_meta
-
-            if ($rState -eq 'auth_required') {
-                $script:AuthInvalidated = $true
+        if ($session.State -eq 'Opened') {
+            $script:PostJobUsageProbed = $true
+            $script:LastGuestUsageUtc = [DateTime]::UtcNow
+            $fresh = Probe-GuestHealth -Credential $Credential -ExistingSession $session -SkipExitIpProbe -PostJob
+            if (-not $fresh.probe_error) { $script:CachedGuestInfo = $fresh }
+            if ($result.state -eq 'auth_required') {
                 $script:AuthInvalidatedCredTicks = $script:LastKnownCredTicks
                 $script:CachedGuestInfo.guest_claude_logged_in = $false
-            } elseif ($rState -eq 'completed') {
-                $script:AuthInvalidated = $false
-                $script:CachedGuestInfo.guest_claude_logged_in = $true
             }
-
-            Write-JobResult -JobId $jobId -State $rState -Model $rModel -SessionId $rSessId `
-                -ResponseText $rResp -ChangedFiles $rChanged -DurationMs $rDur `
-                -ErrorMessage $rErr -RawCliMeta $rMeta
-            Write-DaemonLog -Message "Completed job $jobId (state=$rState, changed=$($rChanged.Count), duration_ms=$rDur)."
-            return $rErr
-        } else {
-            $errDetail = if ($jobErrs.Count -gt 0) { ($jobErrs | ForEach-Object { $_.ToString() }) -join '; ' } else { 'Guest-RunClaude.ps1 did not produce result.json.' }
-            Write-DaemonLog -Message "Job $jobId missing Guest result.json: $errDetail" -Level 'ERROR'
-            Write-JobResult -JobId $jobId -State 'error' -Model $model -SessionId $null `
-                -ResponseText '' -ChangedFiles @() -DurationMs $sw.ElapsedMilliseconds `
-                -ErrorMessage $errDetail -RawCliMeta $null
-            return $errDetail
         }
+        $terminal = @{
+            JobId = $jobId; State = $result.state; Model = $model; SessionId = $result.session_id
+            ResponseText = $result.response_text; ChangedFiles = $export.Changed
+            DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = $result.error; RawCliMeta = $result.raw_cli_meta
+        }
+        Write-JobResult @terminal
+        return $result.error
     } catch {
-        $lastErr = $_.Exception.Message
-        Write-DaemonLog -Message "Job $jobId failed with exception: $lastErr" -Level 'ERROR'
-        if ($session -and $session.State -ne 'Opened') {
-            Stop-GuestClaudeOrphans -Credential $Credential
-        }
-        $fallbackModel = if ($jobObj -and $jobObj.model) { [string]$jobObj.model } else { $DefaultModel }
-        Write-JobResult -JobId $jobId -State 'error' -Model $fallbackModel -SessionId $null `
-            -ResponseText '' -ChangedFiles @() -DurationMs $sw.ElapsedMilliseconds `
-            -ErrorMessage $lastErr -RawCliMeta $null
-        return $lastErr
+        Write-DaemonLog -Message "Job $jobId failed: $($_.Exception.Message)" -Level 'ERROR'
+        $message = 'The bridge could not complete or validate the guest job.'
+        Write-JobResult -JobId $jobId -State error -Model $model -ErrorMessage $message -DurationMs $sw.ElapsedMilliseconds
+        return $message
     } finally {
-        if ($session -and $guestRunDir) {
+        if ($session) {
             try {
-                if ($session.State -eq 'Opened') {
-                    Invoke-Command -Session $session -ArgumentList $guestRunDir -ScriptBlock {
-                        param($rd)
-                        if (Test-Path -LiteralPath $rd) {
-                            Remove-Item -LiteralPath $rd -Recurse -Force -ErrorAction SilentlyContinue
+                if ($guestRunDir -and $session.State -eq 'Opened' -and $jobId -cmatch $ProducedJobIdPattern) {
+                    Invoke-DirectCommand -Session $session -ArgumentList @($guestRunDir) -ScriptBlock {
+                        param([string]$Directory)
+                        function Clear-RunEntries {
+                            param([string]$Path)
+                            $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+                            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest run reparse point.' }
+                            if ($item.PSIsContainer) {
+                                foreach ($child in Get-ChildItem -LiteralPath $Path -Force) { Clear-RunEntries $child.FullName }
+                                [IO.Directory]::Delete($Path)
+                            } else { [IO.File]::Delete($Path) }
                         }
+                        $parent = [IO.Path]::GetDirectoryName($Directory)
+                        while ($parent) {
+                            $item = Get-Item -LiteralPath $parent -Force -ErrorAction Stop
+                            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Guest run reparse point.' }
+                            $parent = [IO.Path]::GetDirectoryName($parent)
+                        }
+                        Clear-RunEntries $Directory
                     } | Out-Null
                 }
-            } catch {}
+            } catch {} finally { Close-DirectSession $session }
         }
-        if ($session) {
-            Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-        }
-        if ($tempPromptPath -and (Test-Path -LiteralPath $tempPromptPath)) {
-            Remove-Item -LiteralPath $tempPromptPath -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path -LiteralPath $runningPath) {
-            Remove-Item -LiteralPath $runningPath -Force -ErrorAction SilentlyContinue
-        }
+        if ($capture) { Remove-ProtectedCapture $capture }
+        # The descriptor is a single validated protocol file in the protected running directory.
+        [IO.File]::Delete($runningPath)
     }
+}
+
+function Get-QuotaRefreshRequest {
+    Assert-NoReparsePath $QuotaRefreshReqPath
+    if (-not [IO.File]::Exists($QuotaRefreshReqPath)) { return }
+    $captured = [BridgeFileBoundary]::Read($QuotaRefreshReqPath, 4096)
+    $json = $Utf8NoBom.GetString($captured.Bytes).TrimStart([char]0xfeff) | ConvertFrom-Json
+    $requestedAt = [DateTimeOffset]::MinValue
+    if ($json.requested_at -isnot [string] -or
+        -not [DateTimeOffset]::TryParse($json.requested_at, [ref]$requestedAt)) { return }
+    return @{ Stamp = $json.requested_at; Time = $requestedAt; Sample = $captured }
+}
+
+function Remove-QuotaRefreshRequest {
+    param($Consumed)
+    $current = Get-QuotaRefreshRequest
+    if ($current -and $current.Stamp -ceq $Consumed.Stamp -and $current.Sample.Ticks -eq $Consumed.Sample.Ticks) {
+        # The delete handle checks the timestamp and the exact previously read JSON.
+        $null = [BridgeFileBoundary]::RemoveMatching($QuotaRefreshReqPath, $Consumed.Sample.Bytes, $Consumed.Sample.Ticks)
+    }
+}
+
+function Invoke-RequestedUsageProbe {
+    param([pscredential]$Credential, [string]$LastError)
+    $request = Get-QuotaRefreshRequest
+    if (-not $request) { return $false }
+    $now = [DateTimeOffset]::UtcNow
+    if ($request.Time -lt $now.AddSeconds(-30) -or $request.Time -gt $now.AddSeconds(5)) {
+        Remove-QuotaRefreshRequest $request
+        return $false
+    }
+    if (-not $Credential -or (Get-BridgeVM).State -ne 'Running') {
+        $script:QuotaRefreshAck = @{ requested_at = $request.Stamp; state = 'deferred' }
+        return $false
+    }
+    if (([DateTime]::UtcNow - $script:LastManualUsageRefreshUtc).TotalSeconds -lt 5) { return $false }
+    Update-Heartbeat -Credential $Credential -LastError $LastError -RefreshRequest $request
+    if ($script:QuotaRefreshAck.requested_at -cne $request.Stamp) { return $false }
+    try { Remove-QuotaRefreshRequest $request } catch {}
+    return $true
 }
 
 # Single-instance mutex
@@ -1370,7 +1348,6 @@ try {
 
     Update-Heartbeat -DaemonState 'running' -LastError $lastError -Credential $cred -ForceGuestProbe
     $lastHeartbeat = [DateTime]::UtcNow
-    $warnedAboutQuotaTrigger = $false
 
     while ($true) {
         if (-not $cred) {
@@ -1383,32 +1360,12 @@ try {
             }
         }
 
-        $trigger = Get-ChildItem -LiteralPath $StateDir -Filter 'quota_refresh_request.json' -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -eq 'quota_refresh_request.json' } | Select-Object -First 1
-        if ($trigger -and ($trigger.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            if (-not $warnedAboutQuotaTrigger) {
-                Write-DaemonLog -Message 'Rejected reparse point at quota_refresh_request.json.' -Level 'WARN'
-                $warnedAboutQuotaTrigger = $true
+        try {
+            if (Invoke-RequestedUsageProbe -Credential $cred -LastError $lastError) {
+                $lastHeartbeat = [DateTime]::UtcNow
             }
-        } else {
-            $warnedAboutQuotaTrigger = $false
-            if ($trigger -is [System.IO.FileInfo] -and $cred) {
-                $triggerTicks = $trigger.LastWriteTimeUtc.Ticks
-                $forceUsage = ([DateTime]::UtcNow - $script:LastManualUsageRefreshUtc).TotalSeconds -ge 5
-                try {
-                    Update-Heartbeat -DaemonState 'running' -LastError $lastError -Credential $cred -ForceUsageProbe:$forceUsage -RequireStatusWrite
-                    $lastHeartbeat = [DateTime]::UtcNow
-                    $current = Get-Item -LiteralPath $QuotaRefreshReqPath -Force -ErrorAction SilentlyContinue
-                    if ($current -is [System.IO.FileInfo] -and
-                        ($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
-                        $current.LastWriteTimeUtc.Ticks -eq $triggerTicks) {
-                        Remove-Item -LiteralPath $QuotaRefreshReqPath -Force -ErrorAction SilentlyContinue
-                    }
-                } catch {
-                    # Keep the trigger pending if the heartbeat could not be written.
-                }
-                if ($forceUsage) { $script:LastManualUsageRefreshUtc = [DateTime]::UtcNow }
-            }
+        } catch {
+            # Invalid, inaccessible or newly replaced requests leave the heartbeat unchanged.
         }
 
         $queued = @(Get-ChildItem -LiteralPath $QueuedDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
@@ -1416,7 +1373,7 @@ try {
             foreach ($qf in $queued) {
                 $jobErr = Invoke-QueuedJob -QueuedFile $qf -Credential $cred
                 $lastError = $jobErr
-                Update-Heartbeat -DaemonState 'running' -LastError $lastError -Credential $cred
+                Update-Heartbeat -DaemonState 'running' -LastError $lastError -Credential $cred -AfterJob:$script:PostJobNeedsUsage
                 $lastHeartbeat = [DateTime]::UtcNow
             }
         }

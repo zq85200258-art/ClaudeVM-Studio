@@ -83,7 +83,7 @@ class BackendAPI:
 
     @endpoint
     def get_config(self, payload: dict | None = None):
-        config, _, _ = self._backend.store.current()
+        config, _, _ = self._backend.store.current(include_sampling=False)
         return config
 
     @endpoint

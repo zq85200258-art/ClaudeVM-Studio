@@ -6,14 +6,22 @@ from ..common import BackendError, count
 from .windows import powershell
 
 
-GET_VM = """
-$target = @{}
-if ($env:STUDIO_COMPUTER) { $target.ComputerName = $env:STUDIO_COMPUTER }
+GET_VM = r"""
+$moduleRoot = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules\Hyper-V'
+$manifest = Join-Path $moduleRoot 'Hyper-V.psd1'
+if (-not [IO.File]::Exists($manifest)) {
+    $manifest = Get-ChildItem -LiteralPath $moduleRoot -Directory |
+        Where-Object { $_.Name -match '^[0-9]+(?:\.[0-9]+){1,3}$' } |
+        Sort-Object { [version]$_.Name } -Descending |
+        ForEach-Object { Join-Path $_.FullName 'Hyper-V.psd1' } |
+        Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
+}
+if (-not $manifest) { throw 'System Hyper-V module unavailable' }
+Import-Module -Name $manifest -ErrorAction Stop
 if ($env:STUDIO_VM_ID) {
-    $vm = Get-VM -Id ([Guid]$env:STUDIO_VM_ID) @target
+    $vm = Get-VM -Id ([Guid]$env:STUDIO_VM_ID)
 } else {
-    $vm = Get-VM -Name $env:STUDIO_VM_NAME @target |
-        Where-Object { $_.Name -eq $env:STUDIO_VM_NAME }
+    $vm = Get-VM | Where-Object { $_.Name -eq $env:STUDIO_VM_NAME }
 }
 if (@($vm).Count -ne 1 -or $null -eq $vm) { throw 'VM unavailable' }
 """

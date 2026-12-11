@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_JSON_BYTES = 4 * 1024 * 1024
-_DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
+_DEVICE_NAME = re.compile(r"CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[0-9¹²³]", re.IGNORECASE)
 
 
 class BackendError(Exception):
@@ -48,15 +48,31 @@ def timestamp_or_none(value) -> str | None:
     return iso_utc(parsed) if parsed is not None else None
 
 
+def is_device_name(name: str) -> bool:
+    return _DEVICE_NAME.fullmatch(name.split(".", 1)[0].rstrip(" ")) is not None
+
+
 def is_unsafe_path_str(value: str) -> bool:
-    if "\0" in value or value.replace("/", "\\").startswith("\\\\"):
+    if any(ord(char) < 32 for char in value) or value.replace("/", "\\").startswith("\\\\"):
         return True
-    # Ignore an initial drive designator, but reject alternate data streams.
-    tail = value[2:] if re.match(r"^[A-Za-z]:", value) else value
-    return ":" in tail or any(
-        _DEVICE_NAME.fullmatch(part.split(".", 1)[0].rstrip(" "))
-        for part in re.split(r"[/\\]", tail)
-    )
+    drive = re.match(r"^[A-Za-z]:", value)
+    if drive and value[2:3] not in ("/", "\\"):
+        return True
+    tail = value[2:] if drive else value
+    return ":" in tail or any(is_device_name(part) for part in re.split(r"[/\\]", tail))
+
+
+def scheduler_task_parts(name: str) -> tuple[str, str]:
+    if not isinstance(name, str):
+        raise ValueError("Expected a task name.")
+    parts = name.removeprefix("\\").split("\\")
+    if any(
+        not part or part != part.strip() or part.endswith(".")
+        or re.search(r'[\x00-\x1f\x7f/*?\[\]:"<>|]', part)
+        for part in parts
+    ):
+        raise ValueError("Expected an exact task path.")
+    return "\\".join(("", *parts[:-1], "")), parts[-1]
 
 
 def is_reparse(path: Path) -> bool:
@@ -79,13 +95,13 @@ def reject_reparse_chain(path: Path, stop_at: Path | None = None, *, allow_unrea
             raise ValueError("Reparse paths are forbidden.")
         try:
             info = component.lstat()
-        except PermissionError:
+        except FileNotFoundError:
+            continue
+        except OSError:
             if allow_unreadable:
-                break
+                continue
             raise
-        except (FileNotFoundError, NotADirectoryError):
-            info = None
-        if (getattr(info, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError("Reparse paths are forbidden.")
 
 

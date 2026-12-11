@@ -66,6 +66,13 @@
       "stop_command": []
     }
   ],
+  "sampling": {
+    "fast_visible_sec": 4,
+    "fast_hidden_sec": 20,
+    "medium_visible_sec": 15,
+    "medium_hidden_sec": 45,
+    "deep_interval_sec": 0
+  },
   "ui": {
     "theme": "light",
     "color_style": "apple",

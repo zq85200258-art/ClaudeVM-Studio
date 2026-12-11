@@ -5,11 +5,15 @@ import stat
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from backend.common import MAX_JSON_BYTES, ROOT, BackendError, atomic_json, read_json, read_telemetry, reject_reparse_chain
-from backend.config_store import ConfigStore, command, validate_profile
+from backend.common import (
+    MAX_JSON_BYTES, ROOT, BackendError, atomic_json, is_unsafe_path_str, read_json,
+    read_telemetry, reject_reparse_chain,
+)
+from backend.config_store import SAMPLING_DEFAULTS, ConfigStore, command, identifier, profile_id, trace_url, validate_profile
 
 
 class ConfigStoreTests(unittest.TestCase):
@@ -46,6 +50,86 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(self.example.read_bytes(), self.before)
         self.assertEqual(list(self.root.glob("*.tmp")), [])
         self.assertEqual(ConfigStore(root=self.root).current()[0], updated)
+
+    def test_sampling_merges_legacy_and_partial_profiles_and_round_trips(self):
+        defaults = read_json(self.example)
+        defaults.pop("sampling")
+        atomic_json(self.example, defaults)
+        atomic_json(self.local, {"profile_name": "Legacy profile"})
+        store = ConfigStore(root=self.root)
+        self.assertEqual(store.current()[0]["sampling"], SAMPLING_DEFAULTS)
+        self.assertEqual(read_json(self.local), {"profile_name": "Legacy profile"})
+
+        atomic_json(self.local, {"sampling": {"fast_hidden_sec": 30}})
+        store = ConfigStore(root=self.root)
+        self.assertEqual(store.current()[0]["sampling"], {**SAMPLING_DEFAULTS, "fast_hidden_sec": 30})
+        updated = store.save({"sampling": {"deep_interval_sec": 300}})
+        self.assertEqual(updated["sampling"], {**SAMPLING_DEFAULTS, "fast_hidden_sec": 30, "deep_interval_sec": 300})
+        self.assertEqual(store.current()[0], updated)
+        self.assertEqual(read_json(self.local), updated)
+        self.assertEqual(ConfigStore(root=self.root).current()[0], updated)
+        for invalid in (True, -1, 1, 299, 3601):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(store.validate({"sampling": {"deep_interval_sec": invalid}})["valid"])
+
+    def test_profile_id_is_ascii_bounded_and_rejects_reserved_names(self):
+        for value in ("a", "0", "profile-2", "x" * 64):
+            with self.subTest(value=value):
+                self.assertTrue(profile_id(value))
+        for value in (None, "", "x" * 65, "-a", "a-", "A", "a_b", "a.b", "é", "a\n", "aux", "com0", "lpt0"):
+            with self.subTest(value=value):
+                self.assertFalse(profile_id(value))
+        self.assertTrue(identifier("Legacy.ID_2"))
+
+    def test_trace_url_validates_the_raw_host_port_and_path(self):
+        for value in ("", "https://trace.example.invalid", "HTTPS://Trace.Example.Invalid:443/v1/a._~-"):
+            with self.subTest(value=value):
+                self.assertTrue(trace_url(value))
+        for value in (
+            " https://trace.example.invalid", "https://trace.example.invalid\n",
+            "https://tra\tce.example.invalid", "https://trace.example.invalid/\u007f",
+            "https://tracé.example.invalid", "https://-trace.example.invalid",
+            "https://trace..example.invalid", "https://trace.example.invalid:",
+            "https://trace.example.invalid:0", "https://trace.example.invalid:65536",
+            "https://operator@trace.example.invalid", "https://trace.example.invalid/?",
+            "https://trace.example.invalid/#", "https://trace.example.invalid/a%2fb",
+            "https://trace.example.invalid/$(fixture)", "https://trace.example.invalid/a;b",
+            "https://192.168.0.1", "https://0300.0250.0.1", "https://0xc0a80001",
+            "https://3232235521", "https://[::ffff:192.168.0.1]",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(trace_url(value))
+
+    def test_path_rejects_drive_relative_streams_and_device_aliases(self):
+        for value in (r"C:rel", r"C:", "CONIN$", "CONOUT$.txt", "COM0. log", "dir/LPT0 .xml",
+                      r"C:\fixtures\status.json:stream", "status.json::$DATA"):
+            with self.subTest(value=value):
+                self.assertTrue(is_unsafe_path_str(value))
+        for value in (r"C:\fixtures\status.json", "state/COM10.json", "state/report.json"):
+            self.assertFalse(is_unsafe_path_str(value))
+
+    def test_reparse_chain_fails_closed_or_checks_deeper_read_only_components(self):
+        parent = self.root / "denied"
+        leaf = parent / "junction"
+        checked = []
+        original_lstat = Path.lstat
+
+        def lstat(candidate):
+            checked.append(candidate)
+            if candidate == parent:
+                raise PermissionError
+            if candidate == leaf:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+            return original_lstat(candidate)
+
+        with patch("backend.common.is_reparse", return_value=False), patch.object(Path, "lstat", lstat):
+            with self.assertRaises(PermissionError):
+                reject_reparse_chain(leaf, stop_at=parent)
+            self.assertEqual(checked, [parent])
+            checked.clear()
+            with self.assertRaisesRegex(ValueError, "Reparse"):
+                reject_reparse_chain(leaf, stop_at=parent, allow_unreadable=True)
+            self.assertEqual(checked, [parent, leaf])
 
     def test_forbidden_plaintext_keys_are_recursive_and_redacted(self):
         store = ConfigStore(root=self.root)

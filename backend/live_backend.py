@@ -1,11 +1,12 @@
 """Live state, with slow probes isolated from snapshot and layout calls."""
 
 from copy import deepcopy
+from random import uniform
 from threading import Event, Lock, RLock, Thread
 from time import monotonic, sleep
 
 from .adapters.bridge import BridgeAdapter
-from .adapters.egress import EgressAdapter, tcp_open
+from .adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellation, network_snapshot, tcp_open
 from .adapters.hyperv import HyperVAdapter
 from .adapters.services import ServiceAdapter
 from .adapters.windows import restart_task
@@ -27,18 +28,49 @@ class LiveBackend:
         self._blocks = {key: Lock() for key in ("vm", "network", "bridge", "companion_services")}
         self._stopped = Event()
         self._wake = Event()
+        self._medium_wake = Event()
+        self._visible = True
+        self._route_generation = 0
+        self._route_ports = None
+        self._trace_slot = Lock()
+        self._trace = None
+        self._trace_status = ""
+        self._trace_result = None
+        self._trace_at = None
+        self._trace_due = None
+        self._restarting = False
         self._config, self._path, self._demo = store.current()
+        self._deep_pending = not self._demo and bool(self._config["network"]["trace_url"])
+        self._bridge_adapter = BridgeAdapter(self._config["bridge"], self._path.parent)
         self._revisions = dict.fromkeys(self._blocks, 0)
         self._snapshot = snapshot_for(self._config, self._path.name, "live")
         self._rdp = None
         self._rdp_seq = 0
         self._worker = Thread(target=self._work, name="studio-refresh", daemon=True)
+        self._medium_worker = Thread(target=self._work_medium, name="studio-inspect", daemon=True)
         self._worker.start()
+        self._medium_worker.start()
 
     def close(self):
-        self._stopped.set()
+        with self._state_lock:
+            self._stopped.set()
+            self._invalidate_route()
         self._wake.set()
+        self._medium_wake.set()
+        deadline = monotonic() + 2
         self._worker.join(timeout=2.0)
+        self._medium_worker.join(timeout=max(0, deadline - monotonic()))
+
+    def set_visible(self, visible):
+        if self._visible != visible:
+            self._visible = visible
+            self._wake.set()
+            self._medium_wake.set()
+
+    def _sampling_delay(self, speed):
+        config, _, _, _ = self._current()
+        visibility = "visible" if self._visible else "hidden"
+        return config["sampling"][f"{speed}_{visibility}_sec"]
 
     def snapshot(self):
         with self._state_lock:
@@ -76,43 +108,71 @@ class LiveBackend:
             return status.copy()
 
     def _work(self):
-        refresh = (
-            ("vm", self._refresh_vm),
-            ("network", self._refresh_network),
-            ("bridge", self._refresh_bridge),
-            ("companion_services", self._refresh_services),
-        )
         while not self._stopped.is_set():
             self._wake.clear()
-            for section, operation in refresh:
-                if self._stopped.is_set():
-                    return
-                if not self._blocks[section].acquire(blocking=False):
-                    continue
+            with self._state_lock:
+                config, base, demo = self._config, self._path.parent, self._demo
+                revisions = self._revisions.copy()
+                route = self._route_generation
+                adapter = self._bridge_adapter
+            if not demo:
+                if self._blocks["bridge"].acquire(blocking=False):
+                    try:
+                        result = adapter.snapshot()
+                        if not self._stopped.is_set():
+                            self._publish("bridge", result, revisions["bridge"])
+                    except Exception:
+                        pass
+                    finally:
+                        self._blocks["bridge"].release()
                 try:
-                    config, base, revision, demo = self._current(section)
-                    if not demo:
-                        self._publish(section, operation(config, base), revision)
+                    self._sample_network(EgressAdapter(config["network"], base), route, revisions["network"])
                 except Exception:
-                    # A failed probe must leave the last good snapshot available.
-                    continue
-                finally:
-                    self._blocks[section].release()
-            config, _, _, _ = self._current()
-            self._wake.wait(config["ui"]["poll_interval_ms"] / 1000)
+                    pass
+            self._wake.wait(self._sampling_delay("fast"))
+
+    def _work_medium(self):
+        while not self._stopped.is_set():
+            self._medium_wake.clear()
+            with self._state_lock:
+                config, base, demo = self._config, self._path.parent, self._demo
+                revisions = self._revisions.copy()
+                auto = self._deep_pending or (self._trace_due is not None and monotonic() >= self._trace_due)
+            if not demo:
+                if auto:
+                    try:
+                        self._run_trace(automatic=True)
+                    except Exception:
+                        pass
+                for section, inspect in (("vm", self._refresh_vm), ("companion_services", self._refresh_services)):
+                    if self._stopped.is_set():
+                        return
+                    block = self._blocks[section]
+                    if section == "vm":
+                        if block.locked():
+                            continue
+                    elif not block.acquire(blocking=False):
+                        continue
+                    try:
+                        result = inspect(config, base)
+                        if not self._stopped.is_set() and (section != "vm" or not block.locked()):
+                            self._publish(section, result, revisions[section])
+                    except Exception:
+                        pass
+                    finally:
+                        if section != "vm":
+                            block.release()
+            delay = self._sampling_delay("medium")
+            with self._state_lock:
+                if self._trace_due is not None:
+                    delay = min(delay, max(0, self._trace_due - monotonic()))
+            self._medium_wake.wait(delay)
 
     def _refresh_vm(self, config, _base):
-        vm = HyperVAdapter(config["vm"]).inspect()
-        if self._desktop and not self._stopped.is_set():
-            self._publish_rdp(self.dock.status())
-        return vm
+        return HyperVAdapter(config["vm"]).inspect()
 
-    def _refresh_network(self, config, base):
-        return EgressAdapter(config["network"], base).probe(self._stopped.is_set)
-
-    @staticmethod
-    def _refresh_bridge(config, base):
-        return BridgeAdapter(config["bridge"], base).snapshot()
+    def _refresh_bridge(self, config, base):
+        return self._bridge_adapter.snapshot()
 
     def _refresh_services(self, config, base):
         with self._state_lock:
@@ -141,13 +201,14 @@ class LiveBackend:
                         self._publish_rdp({"connection_state": -1, "status_text": "RDP disconnect failed", "resolution": ""})
             fresh = snapshot_for(config, path.name, "live")
             with self._state_lock:
+                binding_changed = demo != self._demo or path.parent != self._path.parent
                 for section in self._blocks:
-                    changed = config[section] != self._config[section]
+                    changed = binding_changed or config[section] != self._config[section]
                     if changed:
                         self._revisions[section] += 1
                     if not changed or (section == "bridge" and preserve_bridge):
                         fresh[section] = self._snapshot[section]
-                if not vm_target_changed:
+                if not vm_target_changed and not binding_changed:
                     fresh["vm"] = {
                         **self._snapshot["vm"],
                         "policies": {
@@ -157,10 +218,21 @@ class LiveBackend:
                     }
                 if self._rdp is not None:
                     fresh["vm"] = with_rdp(fresh["vm"], self._rdp)
+                if binding_changed or config["bridge"] != self._config["bridge"]:
+                    self._bridge_adapter = BridgeAdapter(config["bridge"], path.parent)
+                route_changed = binding_changed or config["network"] != self._config["network"]
+                schedule_changed = config["sampling"] != self._config["sampling"]
                 self._config, self._path, self._demo = config, path, demo
+                if route_changed:
+                    self._invalidate_route()
+                    self._route_ports = None
+                    self._deep_pending = not demo and bool(config["network"]["trace_url"])
+                elif schedule_changed and config["network"]["trace_url"]:
+                    self._schedule_trace()
                 self._snapshot = fresh
             self._wake.set()
-            return config
+            self._medium_wake.set()
+            return {key: value for key, value in config.items() if key != "sampling"}
 
     def vm_connect(self):
         with self._action_lock, self._blocks["vm"]:
@@ -229,24 +301,126 @@ class LiveBackend:
     def window_fullscreen(self, enabled, *, dark=False):
         return self.dock.set_fullscreen(enabled, dark=dark)
 
+    def _invalidate_route(self):
+        self._route_generation += 1
+        if self._trace is not None:
+            self._trace.cancel()
+        self._trace_result = None
+        self._trace_at = None
+        self._trace_status = ""
+        self._deep_pending = False
+        self._trace_due = None
+
+    @staticmethod
+    def _route_state(sample):
+        return {port["id"]: port["open"] for port in sample["ports"] if port["id"] in ("socks", "vm_relay")}
+
+    def _schedule_trace(self):
+        interval = self._config["sampling"]["deep_interval_sec"]
+        self._trace_due = monotonic() + uniform(0.8, 1.2) * interval if interval else None
+
+    def _sample_network(self, adapter, generation, revision):
+        sample = adapter.sample_local()
+        with self._state_lock:
+            if (
+                self._stopped.is_set() or self._restarting or generation != self._route_generation
+                or revision != self._revisions["network"]
+            ):
+                return
+            ports = self._route_state(sample)
+            before = self._route_ports
+            self._route_ports = ports
+            changed = before is not None and ports != before
+            if changed and any(before.get(key) and not state for key, state in ports.items()):
+                self._invalidate_route()
+            if adapter.config["trace_url"] and changed and any(state and not before.get(key) for key, state in ports.items()):
+                if self._trace is None or self._trace():
+                    self._deep_pending = True
+                    self._medium_wake.set()
+            if not adapter.config["trace_url"]:
+                current = self._snapshot["network"]
+                if not sample["last_checked_at"] and not adapter.config["gateway_status_path"] and not changed:
+                    if current["last_checked_at"] and current["ports"] == sample["ports"]:
+                        sample = current
+            else:
+                if self._trace_at is not None and monotonic() - self._trace_at > STATUS_MAX_AGE_SEC:
+                    self._trace_status = "deep_expired"
+                    self._trace_result = None
+                proof = self._trace_result
+                if proof is not None:
+                    fields = ("actual_exit_ip", "actual_country", "colo", "last_checked_at", "latency_ms", "exit_verified")
+                    sample.update({field: proof[field] for field in fields})
+                    if sample["ports"] and not all(port["open"] for port in sample["ports"]):
+                        sample["gateway_state"] = "degraded"
+                    else:
+                        sample["gateway_state"] = proof["gateway_state"]
+                elif self._trace_status in ("deep_failed", "deep_expired"):
+                    sample["exit_verified"] = False
+                    if sample["gateway_state"] == "online":
+                        sample["gateway_state"] = "degraded"
+            self._snapshot["network"] = sample
+
+    def _run_trace(self, *, automatic=False, after_restart=False):
+        acquired = self._trace_slot.acquire(False) if automatic else self._trace_slot.acquire(timeout=6)
+        if not acquired:
+            if automatic:
+                return None
+            raise BackendError("GATEWAY_TIMEOUT", "The previous gateway check is still stopping.")
+        try:
+            with self._state_lock:
+                if automatic and not (
+                    self._deep_pending or (self._trace_due is not None and monotonic() >= self._trace_due)
+                ):
+                    return None
+                if self._demo:
+                    raise BackendError("CONFIG_INVALID", "Save a local profile before using live adapters.")
+                if self._stopped.is_set() or (self._restarting and not after_restart):
+                    return deepcopy(self._snapshot["network"])
+                adapter = EgressAdapter(self._config["network"], self._path.parent)
+                token = TraceCancellation()
+                self._trace = token
+                generation = self._route_generation
+                self._deep_pending = False
+                self._schedule_trace()
+            result = adapter.probe(cancelled=token)
+            with self._state_lock:
+                if token() or generation != self._route_generation:
+                    return deepcopy(self._snapshot["network"])
+                if adapter.config["trace_url"]:
+                    self._trace_status = "" if result["actual_exit_ip"] else "deep_failed"
+                    self._trace_at = monotonic() if result["actual_exit_ip"] else None
+                    self._trace_result = result if result["actual_exit_ip"] else None
+                if self._route_ports is None:
+                    self._route_ports = self._route_state(result)
+                self._snapshot["network"] = result
+                return deepcopy(result)
+        finally:
+            with self._state_lock:
+                self._trace = None
+                if self._deep_pending:
+                    self._medium_wake.set()
+            self._trace_slot.release()
+
     def network_verify(self):
-        with self._blocks["network"]:
-            config, base, revision, _ = self._current("network", require_local=True)
-            result = self._refresh_network(config, base)
-            self._publish("network", result, revision)
-            return result
+        return self._run_trace()
 
     def network_restart_gateway(self):
         with self._action_lock, self._blocks["network"]:
-            config, base, revision, _ = self._current("network", require_local=True)
+            config, base, _, _ = self._current("network", require_local=True)
             adapter = EgressAdapter(config["network"], base)
+            with self._state_lock:
+                self._restarting = True
+                self._invalidate_route()
+                self._route_ports = None
+                self._snapshot["network"] = network_snapshot(adapter.config)
             try:
                 adapter.restart()
+                return self._run_trace(after_restart=True)
             finally:
+                with self._state_lock:
+                    self._restarting = False
+                    self._route_generation += 1
                 self._wake.set()
-            result = adapter.probe(self._stopped.is_set)
-            self._publish("network", result, revision)
-            return result
 
     def service_action(self, service_id, action):
         with self._action_lock, self._blocks["companion_services"]:
@@ -262,7 +436,7 @@ class LiveBackend:
     def _bridge_action(self, operation):
         with self._action_lock, self._blocks["bridge"]:
             config, base, revision, _ = self._current("bridge", require_local=True)
-            adapter = BridgeAdapter(config["bridge"], base)
+            adapter = self._bridge_adapter
             operation(adapter)
             result = adapter.snapshot()
             self._publish("bridge", result, revision)
@@ -279,8 +453,11 @@ class LiveBackend:
 
     def bridge_refresh_quota(self):
         with self._blocks["bridge"]:
-            config, base, revision, _ = self._current("bridge", require_local=True)
-            result = BridgeAdapter(config["bridge"], base).refresh_quota()
+            with self._state_lock:
+                if self._demo:
+                    raise BackendError("CONFIG_INVALID", "Save a local profile before using live adapters.")
+                adapter, revision = self._bridge_adapter, self._revisions["bridge"]
+            result = adapter.refresh_quota()
             self._publish("bridge", result, revision)
             return result
 

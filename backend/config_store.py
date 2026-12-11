@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from .common import (
-    ROOT, BackendError, atomic_json, is_unsafe_path_str, read_json, reject_reparse_chain,
+    ROOT, BackendError, atomic_json, is_device_name, is_unsafe_path_str, read_json,
+    reject_reparse_chain, scheduler_task_parts,
 )
 
 
@@ -23,6 +24,8 @@ COMMAND_FIELDS = ("inspect_command", "start_command", "stop_command")
 BRIDGE_FILES = ("status_file", "call_history_file", "circuit_breaker_file", "sessions_file")
 PRIVATE_RDP_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 ID = re.compile(r"[\w.-]{1,100}", re.ASCII)
+PROFILE_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", re.ASCII)
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 SENSITIVE_ARGUMENT = re.compile(
     r"://[^/\s@:]+:[^/\s@]*@"
     r"|^(?:[-/]+)?(?:[\w-]*[-_])?(?:password|passwd|secret|token|api[-_]?key|"
@@ -81,6 +84,27 @@ def nonempty(value):
 
 def identifier(value):
     return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def profile_id(value):
+    return (
+        isinstance(value, str) and PROFILE_ID.fullmatch(value) is not None
+        and not is_device_name(value)
+    )
+
+
+def task_name(value):
+    if value == "":
+        return True
+    try:
+        scheduler_task_parts(value)
+    except ValueError:
+        return False
+    return True
+
+
+def exact_vm_name(value):
+    return string(value) and not re.search(r"[\x7f*?\[\]]", value) and value == value.strip()
 
 
 def boolean(value):
@@ -143,25 +167,29 @@ def rdp_host(value):
 
 
 def trace_url(value):
+    if value == "":
+        return True
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https://(?:\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::[0-9]+)?(?:/[A-Za-z0-9/._~-]*)?",
+        value,
+        re.ASCII | re.IGNORECASE,
+    ):
+        return False
     try:
-        if value == "":
-            return True
-        if not nonempty(value) or "\\" in value:
-            return False
         url = urlsplit(value)
-        if (
-            url.scheme != "https" or not url.hostname or url.username is not None
-            or url.query or url.fragment or url.port == 0
-        ):
+        if url.port == 0:
             return False
-        host = url.hostname.rstrip(".")
-        if not host or host == "localhost" or host.endswith(".local") or "%" in host:
+        host = url.hostname
+        bare_host = host.removesuffix(".")
+        if bare_host == "localhost" or bare_host.endswith(".local"):
             return False
         try:
             address = ipaddress.ip_address(host)
         except ValueError:
-            # Reject alternate numeric IPv4 spellings as well.
-            return re.fullmatch(r"(?:(?:0x[0-9a-f]+|[0-9]+)\.)*(?:0x[0-9a-f]+|[0-9]+)", host) is None
+            return (
+                len(bare_host) <= 253 and all(DNS_LABEL.fullmatch(label) for label in bare_host.split("."))
+                and re.fullmatch(r"(?:(?:0x[0-9a-f]+|[0-9]+)\.)*(?:0x[0-9a-f]+|[0-9]+)", bare_host) is None
+            )
         if address.version == 6 and address.ipv4_mapped is not None:
             address = address.ipv4_mapped
         return address.is_global and not address.is_multicast
@@ -192,11 +220,18 @@ SERVICE = {
 OPTIONAL_UI = {
     "color_style", "glass_opacity", "blur_px", "glow_intensity", "rim_intensity",
 }
+SAMPLING_DEFAULTS = {
+    "fast_visible_sec": 4,
+    "fast_hidden_sec": 20,
+    "medium_visible_sec": 15,
+    "medium_hidden_sec": 45,
+    "deep_interval_sec": 0,
+}
 SCHEMA = {
     "schema_version": choice("1.1"),
     "profile_name": nonempty,
     "vm": {
-        "provider": choice("hyperv"), "vm_name": string, "vm_id": vm_id,
+        "provider": choice("hyperv"), "vm_name": exact_vm_name, "vm_id": vm_id,
         "computer_name": local_computer, "credential_ref": credential_path,
         "rdp": {
             "host": rdp_host, "port": PORT, "redirect_clipboard": boolean,
@@ -207,7 +242,7 @@ SCHEMA = {
         "memory_presets_mb": [PRESET],
     },
     "network": {
-        "gateway_name": nonempty, "gateway_task_name": string, "gateway_status_path": local_path,
+        "gateway_name": nonempty, "gateway_task_name": task_name, "gateway_status_path": local_path,
         "probe_ports": [PORT_CONFIG], "expected_exit_ip": ip_address,
         "expected_country": lambda value: isinstance(value, str) and (
             not value or re.fullmatch(r"[A-Za-z]{2}", value) is not None
@@ -215,7 +250,7 @@ SCHEMA = {
         "trace_url": trace_url,
     },
     "bridge": {
-        "enabled": boolean, "root_dir": local_path, "daemon_task_name": string,
+        "enabled": boolean, "root_dir": local_path, "daemon_task_name": task_name,
         **dict.fromkeys(BRIDGE_FILES, bridge_file),
         "default_model": nonempty,
         "plan": {
@@ -224,6 +259,10 @@ SCHEMA = {
         },
     },
     "companion_services": [SERVICE],
+    "sampling": {
+        **{key: integer(1, 3600) for key in SAMPLING_DEFAULTS if key != "deep_interval_sec"},
+        "deep_interval_sec": lambda value: type(value) is int and (value == 0 or 300 <= value <= 3600),
+    },
     "ui": {
         "theme": choice("auto", "light", "dark"), "language": nonempty,
         "poll_interval_ms": integer(1000, 3_600_000),
@@ -258,6 +297,7 @@ def field_errors(value, schema, path="config"):
 def validate_profile(value: dict, base: Path | None = None) -> list[str]:
     if contains_secrets(value):
         return ["Plaintext secret fields are forbidden. Use credential_ref for RDP credentials."]
+    value = merge({"sampling": SAMPLING_DEFAULTS}, value)
     errors = list(field_errors(value, SCHEMA))
     if errors:
         return errors
@@ -311,15 +351,21 @@ class ConfigStore:
             override = {} if self._source == self._example else read_json(self._source)
             if not isinstance(defaults, dict) or not isinstance(override, dict):
                 raise ValueError
-            self._config = merge(defaults, redact_secrets(override))
+            self._config = merge(merge({"sampling": SAMPLING_DEFAULTS}, defaults), redact_secrets(override))
             if validate_profile(self._config, self._source.parent):
                 raise ValueError
         except (OSError, ValueError, RecursionError):
             raise BackendError("CONFIG_INVALID", "The configuration file could not be loaded or is invalid.") from None
 
-    def current(self) -> tuple[dict, Path, bool]:
+    def current(self, *, include_sampling=True) -> tuple[dict, Path, bool]:
         with self._lock:
-            return deepcopy(self._config), self._source, self._source == self._example
+            return self._copy_config(include_sampling), self._source, self._source == self._example
+
+    def _copy_config(self, include_sampling):
+        config = deepcopy(self._config)
+        if not include_sampling:
+            del config["sampling"]
+        return config
 
     def validate(self, payload: dict) -> dict:
         with self._lock:
@@ -334,7 +380,7 @@ class ConfigStore:
                     errors.append("Executable commands must be edited manually in config.local.json.")
         return {"valid": not errors, "errors": errors, "warnings": []}
 
-    def save(self, patch: dict) -> dict:
+    def save(self, patch: dict, *, include_sampling=True) -> dict:
         with self._lock:
             result = self.validate(patch)
             if not result["valid"]:
@@ -351,4 +397,4 @@ class ConfigStore:
                     raise BackendError("CONFIG_WRITE_FAILED", "The configuration could not be saved.") from exc
                 self._source = destination
             self._config = candidate
-            return deepcopy(candidate)
+            return self._copy_config(include_sampling)

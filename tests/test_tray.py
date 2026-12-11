@@ -129,6 +129,10 @@ class Hook:
         self.handlers.append(handler)
         return self
 
+    def __isub__(self, handler):
+        self.handlers.remove(handler)
+        return self
+
     def fire(self, *args):
         for handler in self.handlers:
             handler(*args)
@@ -143,7 +147,10 @@ class StudioTrayTests(unittest.TestCase):
         self.tray = StudioTray(self.backend)
         self.addCleanup(self.tray.dispose)
 
-        self.form = Mock(IsDisposed=False, WindowState="Normal", FormClosing=Hook(), FormClosed=Hook())
+        self.form = Mock(
+            IsDisposed=False, Visible=True, WindowState="Normal",
+            FormClosing=Hook(), FormClosed=Hook(), Resize=Hook(), Activated=Hook(),
+        )
         self.icon = Mock(MouseClick=Hook())
         self.timer = Mock(Tick=Hook())
         self.menu_items = []
@@ -164,7 +171,9 @@ class StudioTrayTests(unittest.TestCase):
             Font=Mock(return_value=self.bold_font), FontStyle=SimpleNamespace(Bold="Bold"),
             Icon=Mock(), SystemIcons=SimpleNamespace(Application=object()),
         )
-        self.window = SimpleNamespace(native=self.form, events=SimpleNamespace(before_show=Hook(), closed=Hook()))
+        self.window = SimpleNamespace(
+            native=self.form, events=SimpleNamespace(before_show=Hook(), closed=Hook()), evaluate_js=Mock(),
+        )
         with patch("backend.tray.os.name", "nt"), patch.dict(sys.modules, {
             "System.Windows.Forms": forms,
             "System.Drawing": drawing,
@@ -222,6 +231,26 @@ class StudioTrayTests(unittest.TestCase):
         self.form.WindowState = "Minimized"
         self.menu_items[5].Click.fire(None, None)
         self.assertEqual(self.form.WindowState, "Normal")
+
+    def test_visibility_events_only_notify_backend_on_ui_thread(self):
+        self.backend.reset_mock()
+        self.form.WindowState = "Minimized"
+        self.form.Resize.fire(self.form, None)
+        self.backend.set_visible.assert_called_once_with(False)
+
+        self.backend.reset_mock()
+        self.form.WindowState = "Normal"
+        self.form.Activated.fire(self.form, None)
+        self.backend.set_visible.assert_called_once_with(True)
+
+        self.backend.set_visible.reset_mock()
+        self.close("UserClosing")
+        self.icon.MouseClick.fire(self.icon, SimpleNamespace(Button="Left"))
+        self.assertEqual([call.args for call in self.backend.set_visible.call_args_list], [(False,), (True,)])
+        self.window.evaluate_js.assert_not_called()
+        self.tray.dispose()
+        self.assertEqual(self.form.Resize.handlers, [])
+        self.assertEqual(self.form.Activated.handlers, [])
 
     def test_menu_and_timer_read_latest_snapshot(self):
         self.assertTrue(self.icon.Visible)

@@ -194,6 +194,10 @@ class StudioTray:
             timer.Start()
 
             form.FormClosed += lambda _s, _a: self.dispose()
+            for event in ("Resize", "Activated"):
+                if hasattr(form, event):
+                    hook = getattr(form, event)
+                    hook += self._on_visibility_changed
             form.FormClosing += lambda _s, args: self._on_form_closing(args, CloseReason, ToolTipIcon)
         except Exception:
             self.dispose()
@@ -211,6 +215,16 @@ class StudioTray:
             if icon.Text != tooltip:
                 icon.Text = tooltip
 
+    def _set_visible(self, visible):
+        notify = getattr(self._backend, "set_visible", None)
+        if callable(notify):
+            notify(visible)
+
+    def _on_visibility_changed(self, _sender, _args):
+        form = self._form
+        if form is not None and not self._exiting:
+            self._set_visible(form.Visible and form.WindowState != self._window_state.Minimized)
+
     def _on_form_closing(self, args, close_reason, tooltip_icon):
         form = self._form
         if form is None or self._exiting or args.CloseReason != close_reason.UserClosing:
@@ -223,6 +237,7 @@ class StudioTray:
                 dock.set_fullscreen(False)
         self._was_maximized = form.WindowState == self._window_state.Maximized
         form.Hide()
+        self._set_visible(False)
         if not self._shown_hide_tip:
             self._shown_hide_tip = True
             with suppress(Exception):
@@ -244,6 +259,7 @@ class StudioTray:
         self._was_maximized = False
         form.Activate()
         form.BringToFront()
+        self._set_visible(True)
 
     def _run_background_action(self, name):
         with self._lock:
@@ -282,9 +298,14 @@ class StudioTray:
             restore_font, self._restore_font = self._restore_font, None
             ico_handle, self._ico_handle = self._ico_handle, None
             self._status_items.clear()
-            self._form = None
+            form, self._form = self._form, None
             self._window = None
 
+        if form is not None:
+            for event in ("Resize", "Activated"):
+                with suppress(Exception):
+                    hook = getattr(form, event)
+                    hook -= self._on_visibility_changed
         if timer is not None:
             with suppress(Exception):
                 timer.Stop()
