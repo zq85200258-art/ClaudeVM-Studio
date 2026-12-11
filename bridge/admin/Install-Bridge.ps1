@@ -63,7 +63,9 @@ function Assert-TrustedPath {
     $commonData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
     $current = [IO.Path]::GetFullPath($Path)
     $leaf = -not $AncestorOnly
+    $childProtected = $false
     while ($current) {
+        $parent = [IO.Path]::GetDirectoryName($current)
         $acl = Get-Acl -LiteralPath $current
         $trusted = @($adminSid.Value, $systemSid.Value)
         if (-not $leaf) { $trusted += $servicingSid }
@@ -91,7 +93,7 @@ function Assert-TrustedPath {
             $sid = $rule.IdentityReference.Value
             if ($rule.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
             $inheritOnly = $rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly
-            if ($inheritOnly -and -not $leaf -and $sid -eq 'S-1-3-0') { continue }
+            if ($inheritOnly -and -not $leaf -and ($sid -eq 'S-1-3-0' -or (-not $parent -and $childProtected))) { continue }
             $bits = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rule.FileSystemRights.value__), 0)
             if ($inheritOnly) {
                 if ($sid -eq $ingress -and -not $rule.IsInherited -and $rule.PropagationFlags -eq 'InheritOnly' -and
@@ -104,8 +106,9 @@ function Assert-TrustedPath {
                 throw "Untrusted path write or replacement rights: $current"
             }
         }
+        if ($acl.AreAccessRulesProtected) { $childProtected = $true }
         $leaf = $false
-        $current = [IO.Path]::GetDirectoryName($current)
+        $current = $parent
     }
 }
 
@@ -699,6 +702,21 @@ function Build-GuestJobHelper {
     }
 }
 
+function Get-LegacyV1TaskBridgeRoot {
+    param([string]$Arguments, [string]$ExpectedActionArgs)
+    if (-not $Arguments) { return $null }
+    if ($Arguments -ieq $ExpectedActionArgs) { return '' }
+    $pattern = '\A' + [regex]::Escape($ExpectedActionArgs) + '\s+-BridgeRoot\s+"([^"\r\n*?]+)"\z'
+    $match = [regex]::Match($Arguments, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $match.Success) { return $null }
+    $candidateRoot = $match.Groups[1].Value
+    if ($candidateRoot -match '^[A-Za-z]:[^\\/]') { return $null }
+    try {
+        Assert-LocalPath $candidateRoot
+        return (Get-CanonicalLocalPath $candidateRoot).TrimEnd('\')
+    } catch { return $null }
+}
+
 function Assert-InstanceAvailable {
     param([string]$DataRoot, [string]$ClientKey)
     $taskName = $taskKey.TaskPath + $taskKey.TaskName
@@ -706,11 +724,17 @@ function Assert-InstanceAvailable {
         $sameTask = ($task.TaskPath + $task.TaskName) -ieq $taskName
         $actions = @($task.Actions)
         if ($sameTask) {
-            if ($actions.Count -ne 1 -or $actions[0].Execute -ine $powerShell -or
-                $actions[0].WorkingDirectory -ine $lockedBin -or
-                $actions[0].Arguments -notin @($actionArgs, $legacyActionArgs) -or -not [IO.File]::Exists($deployedConfig)) {
+            $validAction = $actions.Count -eq 1 -and $actions[0].Execute -ieq $powerShell -and
+                $actions[0].WorkingDirectory -ieq $lockedBin
+            $validV2 = $validAction -and $actions[0].Arguments -in @($actionArgs, $legacyActionArgs) -and
+                [IO.File]::Exists($deployedConfig)
+            $v1Root = if ($validAction -and -not [IO.File]::Exists($deployedConfig) -and [IO.File]::Exists($daemonScript)) {
+                Get-LegacyV1TaskBridgeRoot $actions[0].Arguments $actionArgs
+            } else { $null }
+            if (-not $validV2 -and $null -eq $v1Root) {
                 throw 'The scheduled task name is already registered to another installation.'
             }
+            if ($v1Root) { Assert-BridgeLayout $lockedDir $sourceRoot $v1Root }
             continue
         }
         $otherActions = @($actions | Where-Object { $_.Arguments -match '(?i)\\Host-VMBusDaemon\.ps1"' })
@@ -721,12 +745,22 @@ function Assert-InstanceAvailable {
             $otherPath = Join-Path $otherBin $configName
             $otherArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $otherDaemon
             $otherLegacyArgs = $otherArgs + (' -ConfigPath "{0}"' -f $otherPath)
-            if ($action.Arguments -notin @($otherArgs, $otherLegacyArgs)) { continue }
-            Assert-TrustedPath $otherPath
-            $other = Read-ConfigObject $otherPath
-            $otherRoot = (Get-CanonicalLocalPath $other.host.bridge_root).TrimEnd('\')
-            $otherLocked = (Get-CanonicalLocalPath $other.host.locked_dir).TrimEnd('\')
-            $otherKey = if ($other.host.mcp_server_name) { $other.host.mcp_server_name } else { 'claude-vm' }
+            if ($action.Arguments -in @($otherArgs, $otherLegacyArgs) -and [IO.File]::Exists($otherPath)) {
+                Assert-TrustedPath $otherPath
+                $other = Read-ConfigObject $otherPath
+                $otherRoot = (Get-CanonicalLocalPath $other.host.bridge_root).TrimEnd('\')
+                $otherLocked = (Get-CanonicalLocalPath $other.host.locked_dir).TrimEnd('\')
+                $otherKey = if ($other.host.mcp_server_name) { $other.host.mcp_server_name } else { 'claude-vm' }
+                $otherCredXml = $other.host.credential_xml
+            } else {
+                if ([IO.File]::Exists($otherPath) -or -not [IO.File]::Exists($otherDaemon)) { continue }
+                $otherV1Root = Get-LegacyV1TaskBridgeRoot $action.Arguments $otherArgs
+                if ($null -eq $otherV1Root) { continue }
+                $otherLocked = (Get-CanonicalLocalPath (Split-Path -Parent $otherBin)).TrimEnd('\')
+                $otherRoot = if ($otherV1Root) { $otherV1Root } else { $otherLocked }
+                $otherKey = 'claude-vm'
+                $otherCredXml = ''
+            }
             foreach ($pair in @(
                 @{ First = $DataRoot; Second = $otherRoot }, @{ First = $DataRoot; Second = $otherLocked },
                 @{ First = $lockedDir; Second = $otherRoot }, @{ First = $lockedDir; Second = $otherLocked }
@@ -738,8 +772,8 @@ function Assert-InstanceAvailable {
             if ($credentialXml -ieq $otherLocked -or (Test-Descendant $credentialXml $otherLocked)) {
                 throw 'The credential export cannot reside in another bridge locked directory.'
             }
-            if ($credentialXml -and $other.host.credential_xml -and
-                $credentialXml -ieq (Get-CanonicalLocalPath $other.host.credential_xml)) {
+            if ($credentialXml -and $otherCredXml -and
+                $credentialXml -ieq (Get-CanonicalLocalPath $otherCredXml)) {
                 throw 'Each bridge requires its own credential export path.'
             }
         }
@@ -1327,6 +1361,17 @@ try {
             }
             $oldRoot = (Get-CanonicalLocalPath $installed.host.bridge_root).TrimEnd('\')
             Assert-BridgeLayout $lockedDir $sourceRoot $oldRoot
+        } elseif ([IO.File]::Exists($daemonScript)) {
+            $existingTask = Get-ScheduledTask @taskKey -ErrorAction SilentlyContinue
+            $existingActions = if ($existingTask) { @($existingTask.Actions) } else { @() }
+            if ($existingActions.Count -eq 1 -and $existingActions[0].Execute -ieq $powerShell -and
+                $existingActions[0].WorkingDirectory -ieq $lockedBin) {
+                $v1Root = Get-LegacyV1TaskBridgeRoot $existingActions[0].Arguments $actionArgs
+                if ($v1Root) {
+                    $oldRoot = $v1Root
+                    Assert-BridgeLayout $lockedDir $sourceRoot $oldRoot
+                }
+            }
         }
         if ($McpServerName) { $config.host.mcp_server_name = $McpServerName }
         elseif ($installed.host.mcp_server_name -and -not $overrides.host.mcp_server_name) {

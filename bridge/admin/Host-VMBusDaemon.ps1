@@ -51,7 +51,9 @@ function Assert-TrustedPath {
     $commonData = [IO.Path]::GetFullPath([Environment]::GetFolderPath('CommonApplicationData')).TrimEnd('\')
     $current = [IO.Path]::GetFullPath($Path)
     $leaf = -not $AncestorOnly
+    $childProtected = $false
     while ($current) {
+        $parent = [IO.Path]::GetDirectoryName($current)
         $acl = Get-Acl -LiteralPath $current
         $trusted = @($adminSid.Value, $systemSid.Value)
         if (-not $leaf) { $trusted += $servicingSid }
@@ -79,7 +81,7 @@ function Assert-TrustedPath {
             $sid = $rule.IdentityReference.Value
             if ($rule.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
             $inheritOnly = $rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly
-            if ($inheritOnly -and -not $leaf -and $sid -eq 'S-1-3-0') { continue }
+            if ($inheritOnly -and -not $leaf -and ($sid -eq 'S-1-3-0' -or (-not $parent -and $childProtected))) { continue }
             $bits = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rule.FileSystemRights.value__), 0)
             if ($inheritOnly) {
                 if ($sid -eq $ingress -and -not $rule.IsInherited -and $rule.PropagationFlags -eq 'InheritOnly' -and
@@ -92,8 +94,9 @@ function Assert-TrustedPath {
                 throw "Untrusted path write or replacement rights: $current"
             }
         }
+        if ($acl.AreAccessRulesProtected) { $childProtected = $true }
         $leaf = $false
-        $current = [IO.Path]::GetDirectoryName($current)
+        $current = $parent
     }
 }
 

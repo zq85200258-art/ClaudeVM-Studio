@@ -766,8 +766,8 @@ foreach ($scriptName in @('Install-Bridge.ps1', 'Host-VMBusDaemon.ps1')) {
     $otherAncestor = Join-Path $driveRoot 'CustomRoot'
     $otherLeaf = Join-Path $otherAncestor 'FixtureBridge\daemon.ps1'
 
-    $sddlDrive = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)'
-    $sddlStockProgramData = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)(A;CI;0x100116;;;BU)'
+    $sddlDrive = 'O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464G:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:PAI(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+    $sddlStockProgramData = 'O:SYG:SYD:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)'
     $sddlLocked = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 
     $script:aclMap = @{}
@@ -790,13 +790,20 @@ foreach ($scriptName in @('Install-Bridge.ps1', 'Host-VMBusDaemon.ps1')) {
         return (New-SddlAcl $sddlLocked)
     }
 
-    # 1. Stock Windows 11 C:\ProgramData ancestor (BUILTIN\Users:(CI)(WD,AD,WEA,WA) + CREATOR OWNER S-1-3-0) passes
+    # 1. Stock Windows 11 C:\ (TrustedInstaller owner + AU:(AD) + AU:(OICIIO)(M)) + C:\ProgramData (D:PAI) passes
     $script:aclMap = @{
         ($driveRoot.TrimEnd('\')) = (New-SddlAcl $sddlDrive)
         $commonData               = (New-SddlAcl $sddlStockProgramData)
     }
     Assert-TrustedPath $lockedLeaf
     Assert-TrustedPath $commonData -AncestorOnly
+    Assert-Throws { Assert-TrustedPath $driveRoot -AncestorOnly } '*Untrusted inheritable path write rights*'
+    $unprotectedDir = Join-Path $driveRoot 'UnprotectedRoot'
+    $script:aclMap[$unprotectedDir] = (New-SddlAcl 'O:BAG:BAD:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    Assert-Throws { Assert-TrustedPath $unprotectedDir -AncestorOnly } '*Untrusted inheritable path write rights*'
+    $script:aclMap[($driveRoot.TrimEnd('\'))] = (New-SddlAcl 'O:SYG:SYD:PAI(A;;0x1301bf;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    Assert-Throws { Assert-TrustedPath $lockedLeaf } '*Untrusted path write or replacement rights*'
+    $script:aclMap[($driveRoot.TrimEnd('\'))] = (New-SddlAcl $sddlDrive)
 
     # Same BUILTIN\Users:(CI)(WD,AD,WEA,WA) on a non-ProgramData ancestor or ProgramData checked as leaf is rejected
     $script:aclMap[$otherAncestor.TrimEnd('\')] = (New-SddlAcl $sddlStockProgramData)
@@ -1024,4 +1031,65 @@ foreach ($rejectedPrincipal in @('OTHERBOX\operator', 'SANDBOX-01\intruder', 'in
     ([pscredential]::new($rejectedPrincipal, $secret)) | Export-Clixml -LiteralPath $credentialXml
     Assert-Throws { . $credEnroll } '*exported guest credential principal differs*'
 }
+""")
+
+    def test_v1_bridge_root_task_recognized_only_before_v2_config_exists(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Assert-LocalPath', 'Assert-NoReparsePath',
+    'Test-Descendant', 'Assert-BridgeLayout', 'Get-LegacyV1TaskBridgeRoot', 'Assert-InstanceAvailable'))
+function Get-CanonicalLocalPath { param($Path) [IO.Path]::GetFullPath($Path) }
+$sourceRoot = Join-Path $root 'release'
+$lockedDir = Join-Path $root 'locked'
+$lockedBin = Join-Path $lockedDir 'bin'
+$v1DataRoot = Join-Path $root 'legacy-v1-root'
+$v2DataRoot = Join-Path $root 'locked-data'
+$credentialXml = Join-Path $lockedDir 'guest-cred.xml'
+foreach ($d in @($sourceRoot, $lockedBin, $v1DataRoot, $v2DataRoot)) { $null = [IO.Directory]::CreateDirectory($d) }
+$configName = 'bridge.config.local.json'
+$powerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$daemonScript = Join-Path $lockedBin 'Host-VMBusDaemon.ps1'
+$deployedConfig = Join-Path $lockedBin $configName
+[IO.File]::WriteAllText($daemonScript, '# v1 daemon')
+$actionArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $daemonScript
+$legacyActionArgs = $actionArgs + (' -ConfigPath "{0}"' -f $deployedConfig)
+$v1Args = $actionArgs + (' -BridgeRoot "{0}"' -f $v1DataRoot)
+$taskKey = @{ TaskPath = '\'; TaskName = 'ClaudeVM-Bridge' }
+
+Assert-Fixture ((Get-LegacyV1TaskBridgeRoot $v1Args $actionArgs) -ieq $v1DataRoot) 'v1 -BridgeRoot was not extracted'
+Assert-Fixture ((Get-LegacyV1TaskBridgeRoot $actionArgs $actionArgs) -ceq '') 'Bare v1 daemon action was rejected'
+Assert-Fixture ($null -eq (Get-LegacyV1TaskBridgeRoot ($actionArgs + ' -BridgeRoot "C:relative"') $actionArgs)) 'Drive-relative -BridgeRoot was accepted'
+Assert-Fixture ($null -eq (Get-LegacyV1TaskBridgeRoot ($v1Args + ' -Extra') $actionArgs)) 'Extra task arguments were accepted'
+
+$script:tasks = @(
+    [pscustomobject]@{
+        TaskPath = '\'; TaskName = 'ClaudeVM-Bridge'
+        Actions = @([pscustomobject]@{ Execute = $powerShell; WorkingDirectory = $lockedBin; Arguments = $v1Args })
+    }
+)
+function Get-ScheduledTask { $script:tasks }
+
+# 1. In-place v1 -> v2 upgrade succeeds before deployedConfig exists
+Assert-InstanceAvailable $v2DataRoot 'claude-vm'
+
+# 2. Once v2 deployedConfig exists, -BridgeRoot task signature is rejected
+[IO.File]::WriteAllText($deployedConfig, '{}')
+Assert-Throws { Assert-InstanceAvailable $v2DataRoot 'claude-vm' } '*already registered to another installation*'
+[IO.File]::Delete($deployedConfig)
+
+# 3. A second bridge cannot collide with an existing v1 bridge task's root, locked dir, or default MCP name
+$otherLocked = Join-Path $root 'other-v1-locked'
+$otherBin = Join-Path $otherLocked 'bin'
+$null = [IO.Directory]::CreateDirectory($otherBin)
+$otherDaemon = Join-Path $otherBin 'Host-VMBusDaemon.ps1'
+[IO.File]::WriteAllText($otherDaemon, '# other v1')
+$otherV1Args = ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -BridgeRoot "{1}"' -f $otherDaemon, $v1DataRoot)
+$script:tasks = @(
+    [pscustomobject]@{
+        TaskPath = '\'; TaskName = 'Other-V1-Bridge'
+        Actions = @([pscustomobject]@{ Execute = $powerShell; WorkingDirectory = $otherBin; Arguments = $otherV1Args })
+    }
+)
+Assert-Throws { Assert-InstanceAvailable $v2DataRoot 'claude-vm' } '*MCP server name is already assigned*'
+Assert-Throws { Assert-InstanceAvailable $v1DataRoot 'claude-vm-2' } '*Bridge roots and locked directories must be distinct*'
+Assert-InstanceAvailable $v2DataRoot 'claude-vm-2'
 """)
