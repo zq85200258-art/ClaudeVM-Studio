@@ -12,7 +12,7 @@ from time import monotonic, perf_counter, sleep, time
 from urllib.parse import urlsplit
 
 from ..common import BackendError, as_dict, is_unsafe_path_str, iso_utc, parse_time, read_telemetry
-from ..config_store import trace_url as valid_trace_url
+from ..config_store import canonical_host, canonical_ip, trace_url as valid_trace_url
 from .windows import restart_task
 
 STATUS_MAX_AGE_SEC = 600
@@ -80,8 +80,7 @@ def _register(sock, cancelled):
 
 def socks_connect(proxy, host, port, *, deadline=None, cancelled=lambda: False):
     deadline = monotonic() + 4 if deadline is None else deadline
-    raw_proxy = proxy["host"]
-    address = ipaddress.ip_address("127.0.0.1" if raw_proxy.lower() == "localhost" else raw_proxy)
+    address = ipaddress.ip_address(canonical_host(proxy["host"]))
     sock = socket.socket(socket.AF_INET if address.version == 4 else socket.AF_INET6, socket.SOCK_STREAM)
     try:
         _register(sock, cancelled)
@@ -283,7 +282,7 @@ class EgressAdapter:
     @staticmethod
     def _same_ip(actual, expected):
         try:
-            return ipaddress.ip_address(actual) == ipaddress.ip_address(expected)
+            return bool(actual and expected) and canonical_ip(actual) == canonical_ip(expected)
         except ValueError:
             return False
 

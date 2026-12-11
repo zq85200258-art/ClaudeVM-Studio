@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import {
   ClipboardCheck,
   ClipboardX,
@@ -25,6 +25,8 @@ interface DesktopViewProps {
   transport: TransportKind;
   pendingAction: string | null;
   overlayOpen?: boolean;
+  nativeOverlayHolds: RefObject<Set<symbol>>;
+  snapshotEpoch: string;
   fullscreen?: boolean;
   fullscreenTransitioning?: boolean;
   onToggleFullscreen: (next: boolean) => void;
@@ -37,6 +39,24 @@ const RDP_LAYOUT_EPOCH = Math.max(1, Math.floor(Date.now()));
 let nextRdpLayoutSeq = 0;
 let activeDesktopMountId = 0;
 
+export function hideNativeDesktop(snapshotEpoch: string, requireAck = false) {
+  return bridgeClient.updateRdpLayout({
+    visible: false,
+    hidden: true,
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+    viewport_width: window.innerWidth,
+    viewport_height: window.innerHeight,
+    corner_radius: 0,
+    epoch: RDP_LAYOUT_EPOCH,
+    seq: ++nextRdpLayoutSeq,
+    expected_snapshot_epoch: snapshotEpoch,
+    require_hidden_ack: requireAck,
+  });
+}
+
 export function DesktopView({
   snapshot,
   now,
@@ -44,6 +64,8 @@ export function DesktopView({
   transport,
   pendingAction,
   overlayOpen = false,
+  nativeOverlayHolds,
+  snapshotEpoch,
   fullscreen = false,
   fullscreenTransitioning = false,
   onToggleFullscreen,
@@ -77,25 +99,9 @@ export function DesktopView({
     return () => {
       mountedRef.current = false;
       if (activeDesktopMountId !== myMountId) return;
-      const seq = (nextRdpLayoutSeq += 1);
-      lastPushedSeqRef.current = seq;
-      void bridgeClient
-        .updateRdpLayout({
-          visible: false,
-          hidden: true,
-          x: 0,
-          y: 0,
-          width: 0,
-          height: 0,
-          viewport_width: window.innerWidth,
-          viewport_height: window.innerHeight,
-          corner_radius: 0,
-          epoch: RDP_LAYOUT_EPOCH,
-          seq,
-        })
-        .catch(() => {});
+      void hideNativeDesktop(snapshotEpoch).catch(() => {});
     };
-  }, []);
+  }, [snapshotEpoch]);
 
   useLayoutEffect(() => {
     const el = stageRef.current;
@@ -111,7 +117,8 @@ export function DesktopView({
       const inset = fullscreen ? 0 : 1;
       const width = Math.max(0, rect.width - inset * 2);
       const height = Math.max(0, rect.height - inset * 2);
-      const shouldShow = visible && nativeVisible && mountedRef.current && connected && !overlayOpen && !document.hidden;
+      const shouldShow = visible && nativeVisible && mountedRef.current && connected && !overlayOpen
+        && nativeOverlayHolds.current.size === 0 && !document.hidden;
       const seq = (nextRdpLayoutSeq += 1);
       lastPushedSeqRef.current = seq;
       inFlightRef.current += 1;
@@ -127,6 +134,7 @@ export function DesktopView({
           viewport_height: window.innerHeight,
           corner_radius: fullscreen ? 0 : 21,
           epoch: RDP_LAYOUT_EPOCH,
+          expected_snapshot_epoch: snapshotEpoch,
           seq,
         })
         .then((res) => {
@@ -192,7 +200,7 @@ export function DesktopView({
       document.removeEventListener('visibilitychange', onVisibility);
       shell?.removeEventListener('transitionend', onTransitionEnd);
     };
-  }, [connected, overlayOpen, fullscreen, fullscreenTransitioning, nativeVisible]);
+  }, [connected, overlayOpen, fullscreen, fullscreenTransitioning, nativeVisible, nativeOverlayHolds, snapshotEpoch]);
 
   const statusText = translateRdpStatus(snapshot.vm.rdp_state);
   const liveRdpAttached = connected && transport === 'pywebview' && snapshot.mode === 'live';

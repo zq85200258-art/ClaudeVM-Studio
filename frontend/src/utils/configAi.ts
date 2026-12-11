@@ -34,6 +34,16 @@ function hasNonEmptyValue(v: unknown): boolean {
 const IPV4_RE =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
+function isExitIp(value: string): boolean {
+  if (IPV4_RE.test(value)) return true;
+  if (!value.includes(':') || !/^[0-9a-f:.]+$/i.test(value)) return false;
+  try {
+    return new URL('https://[' + value + ']/').hostname.startsWith('[');
+  } catch {
+    return false;
+  }
+}
+
 export function buildAiConfigPrompt(current: EditableConfig): string {
   const skeleton = {
     schema_version: '1.1',
@@ -55,7 +65,7 @@ export function buildAiConfigPrompt(current: EditableConfig): string {
       gateway_name: '<网关显示名，如 VM-Gateway>',
       gateway_task_name: '<Windows 计划任务名，可选>',
       gateway_status_path: '<网关 status.json 本地路径，可选>',
-      expected_exit_ip: '<预期落地公网 IPv4，如 203.0.113.10>',
+      expected_exit_ip: '<预期出口 IPv4 或 IPv6，如 203.0.113.10>',
       expected_country: 'US',
       trace_url: '',
       probe_ports: [
@@ -94,7 +104,7 @@ export function buildAiConfigPrompt(current: EditableConfig): string {
   };
 
   return [
-    '请帮我生成 ClaudeVM Studio 的本地配置文件（config.local.json，schema v1.1）。',
+    '请帮我生成 ClaudeVM Studio 当前工作区的配置（1.1 格式）。',
     '如果你有本机只读权限，请先探测我的 Hyper-V 虚拟机名、本地网关端口/计划任务、预期出口 IP 和桥接目录；如果没有权限，请根据我接下来的描述填写。',
     '',
     '【硬性要求】',
@@ -150,6 +160,12 @@ function scanSecretKeys(node: unknown, path: string, found: string[]): void {
   }
 }
 
+export function hasPlaintextConfigFields(value: unknown): boolean {
+  const fields: string[] = [];
+  scanSecretKeys(value, '', fields);
+  return fields.length > 0;
+}
+
 export function validateAiConfigText(raw: string): ConfigValidationResult {
   if (!raw.trim()) {
     return { valid: false, errors: ['请先粘贴 AI 生成的 JSON 内容，或导入 .json 文件。'], warnings: [] };
@@ -190,11 +206,11 @@ export function validateAiConfigText(raw: string): ConfigValidationResult {
     if (net.expected_exit_ip !== undefined && net.expected_exit_ip !== '') {
       if (typeof net.expected_exit_ip !== 'string') {
         errors.push('network.expected_exit_ip 必须是字符串。');
-      } else if (!IPV4_RE.test(net.expected_exit_ip.trim())) {
+      } else if (!isExitIp(net.expected_exit_ip.trim())) {
         if (net.expected_exit_ip.includes('<')) {
-          errors.push('network.expected_exit_ip 仍是占位符，请填写真实 IPv4 或留空。');
+          errors.push('network.expected_exit_ip 仍是占位符，请填写 IPv4、IPv6 或留空。');
         } else {
-          errors.push(`network.expected_exit_ip 不是合法 IPv4：${net.expected_exit_ip}`);
+          errors.push(`network.expected_exit_ip 不是合法 IPv4 或 IPv6：${net.expected_exit_ip}`);
         }
       }
     }

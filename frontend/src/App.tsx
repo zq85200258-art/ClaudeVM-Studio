@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { NativePopoverContext } from './components/GlassPopover';
 import { GlassSidebar } from './components/GlassSidebar';
 import { GlassToast, type ToastNotice } from './components/GlassToast';
 import { TopStatusBar } from './components/TopStatusBar';
 import { bridgeClient, SNAPSHOT_SECTIONS, snapshotCursor, type SnapshotResponse } from './services/bridge';
 import type {
   AppearanceSettings,
+  CatalogAction,
+  ProfileCatalog,
   EditableConfig,
   NavTab,
   PlanSettingsPayload,
@@ -19,7 +22,7 @@ import {
 } from './utils/appearance';
 import { attachGlassPointerHighlight, SPRING_SURFACE } from './utils/springs';
 import { BridgeView } from './views/BridgeView';
-import { DesktopView } from './views/DesktopView';
+import { DesktopView, hideNativeDesktop } from './views/DesktopView';
 import { NetworkView } from './views/NetworkView';
 import { SettingsView } from './views/SettingsView';
 
@@ -36,6 +39,9 @@ export function App() {
   const [snapshotRecord, setSnapshotRecord] = useState<SnapshotResponse<RevisionedSnapshot> | null>(null);
   const snapshot = snapshotRecord?.data ?? null;
   const transport = snapshotRecord?.transport ?? 'mock';
+  const [catalog, setCatalog] = useState<ProfileCatalog | null>(null);
+  const [nativeOverlayOpen, setNativeOverlayOpen] = useState(false);
+  const nativeOverlayHolds = useRef(new Set<symbol>());
   const [config, setConfig] = useState<EditableConfig | null>(null);
   const [now, setNow] = useState(Date.now);
   const [nativeVisible, setNativeVisible] = useState(true);
@@ -47,6 +53,7 @@ export function App() {
     active: null, pending: null,
   });
   const configRequestRef = useRef(0);
+  const catalogRequestRef = useRef(0);
   const mountedRef = useRef(false);
   const nativeVisibleRef = useRef(true);
   const toastTimerRef = useRef<number | null>(null);
@@ -120,6 +127,50 @@ export function App() {
     return () => clearToastTimer();
   }, [clearToastTimer]);
 
+  const acquireNativePopover = useCallback(() => {
+    const binding = committedRef.current;
+    if (!binding || binding.transport !== 'pywebview' || binding.data.mode !== 'live') {
+      return { ready: Promise.resolve(true), release: () => {} };
+    }
+    const token = Symbol();
+    const epoch = binding.data.snapshot_epoch;
+    nativeOverlayHolds.current.add(token);
+    setNativeOverlayOpen(true);
+    return {
+      ready: hideNativeDesktop(epoch, true).then((result) => (
+        result.hidden_ack === true && committedRef.current?.data.snapshot_epoch === epoch
+      )).catch((error: unknown) => {
+        if (committedRef.current?.data.snapshot_epoch === epoch) {
+          showNotice(error instanceof Error ? error.message : '远程桌面未确认隐藏', 'danger');
+        }
+        return false;
+      }),
+      release: () => {
+        if (nativeOverlayHolds.current.delete(token) && nativeOverlayHolds.current.size === 0) {
+          setNativeOverlayOpen(false);
+        }
+      },
+    };
+  }, [showNotice]);
+
+  const refreshCatalog = useCallback(async () => {
+    const binding = committedRef.current;
+    const request = ++catalogRequestRef.current;
+    if (!binding) return;
+    try {
+      const next = await bridgeClient.getProfileCatalog();
+      if (request === catalogRequestRef.current && mountedRef.current
+        && binding.generation === bridgeClient.getTransportGeneration()
+        && binding.data.snapshot_epoch === committedRef.current?.data.snapshot_epoch) {
+        setCatalog(next);
+      }
+    } catch (err) {
+      if (request === catalogRequestRef.current && mountedRef.current) {
+        showNotice(err instanceof Error ? err.message : '读取工作区失败', 'danger');
+      }
+    }
+  }, [showNotice]);
+
   const refreshConfig = useCallback(async () => {
     const binding = committedRef.current;
     if (!binding) return;
@@ -167,12 +218,23 @@ export function App() {
       setSnapshotRecord(commit);
       if (!sameBinding) {
         setConfig(null);
+        setCatalog(null);
+        setDesktopFullscreen(false);
+        setFullscreenTransitioning(false);
+        fullscreenTransitioningRef.current = false;
+        pendingFullscreenExitRef.current = false;
+        setPendingAction(null);
+        setAppearanceOpen(false);
+        setShutdownOpen(false);
+        nativeOverlayHolds.current.clear();
+        setNativeOverlayOpen(false);
         void refreshConfig();
+        void refreshCatalog();
       }
     } catch (err) {
       if (mountedRef.current) showNotice(err instanceof Error ? err.message : '读取状态失败', 'danger');
     }
-  }, [refreshConfig, showNotice]);
+  }, [refreshCatalog, refreshConfig, showNotice]);
 
   const refresh = useCallback((): Promise<void> => {
     const queue = refreshQueueRef.current;
@@ -245,9 +307,11 @@ export function App() {
       payload?: Record<string, unknown>,
       okMessage?: string
     ) => {
+      const epoch = committedRef.current?.data.snapshot_epoch;
       setPendingAction(actionKey);
       try {
         const res = await bridgeClient.callAction(methodName, payload);
+        if (epoch !== committedRef.current?.data.snapshot_epoch) return;
         if (!res.ok) {
           showNotice(res.error?.message || `操作失败：${methodName}`, 'danger');
         } else if (okMessage) {
@@ -255,36 +319,61 @@ export function App() {
         }
         await refresh();
       } finally {
-        setPendingAction(null);
+        if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
     [refresh, showNotice]
   );
 
   const handleSaveConfig = useCallback(
-    async (patch: Partial<EditableConfig>, message: string) => {
+    async (patch: Partial<EditableConfig>, message: string, epoch: string) => {
+      if (epoch !== committedRef.current?.data.snapshot_epoch) return false;
       setPendingAction('save_config');
       try {
-        const res = await bridgeClient.saveConfig(patch);
+        const res = await bridgeClient.saveConfig(patch, epoch);
         if (!res.ok) {
           showNotice(res.error?.message || '保存配置失败', 'danger');
-          return;
+          if (res.error?.code === 'PROFILE_CHANGED') await refresh();
+          return false;
         }
         await refresh();
         await refreshConfig();
+        await refreshCatalog();
         showNotice(message, 'ok');
+        return true;
       } finally {
-        setPendingAction(null);
+        if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
-    [refresh, refreshConfig, showNotice]
+    [refresh, refreshCatalog, refreshConfig, showNotice]
   );
+
+  const handleCatalogAction = useCallback(async (
+    action: CatalogAction, payload: Record<string, unknown>, revision: number,
+  ) => {
+    const epoch = committedRef.current?.data.snapshot_epoch;
+    setPendingAction(action);
+    try {
+      const result = await bridgeClient.callAction(action, { ...payload, catalog_revision: revision });
+      await refresh();
+      await refreshCatalog();
+      if (!result.ok) {
+        showNotice(result.error?.message || '更新工作区失败', 'danger');
+        return false;
+      }
+      return true;
+    } finally {
+      if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
+    }
+  }, [refresh, refreshCatalog, showNotice]);
 
   const handleUpdatePlanSettings = useCallback(
     async (payload: PlanSettingsPayload) => {
+      const epoch = committedRef.current?.data.snapshot_epoch;
       setPendingAction('bridge_update_plan_settings');
       try {
         const res = await bridgeClient.updatePlanSettings(payload);
+        if (epoch !== committedRef.current?.data.snapshot_epoch) return;
         if (!res.ok) {
           showNotice(res.error?.message || '更新桥接设置失败', 'danger');
           if (res.error?.code === 'CONFIG_CONFLICT') await refresh();
@@ -301,7 +390,7 @@ export function App() {
           'ok'
         );
       } finally {
-        setPendingAction(null);
+        if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
     [refresh, refreshConfig, showNotice]
@@ -323,6 +412,8 @@ export function App() {
 
   const handleSetFullscreen = useCallback(
     async (next: boolean) => {
+      const epoch = committedRef.current?.data.snapshot_epoch;
+      if (!epoch) return;
       if (fullscreenTransitioningRef.current) {
         if (!next) pendingFullscreenExitRef.current = true;
         return;
@@ -336,9 +427,10 @@ export function App() {
       // so the host swaps once and React commits the final layout in lockstep.
       fullscreenTransitioningRef.current = true;
       setFullscreenTransitioning(true);
-      let applied = next;
+      let applied = false;
       try {
-        const res = await bridgeClient.setWindowFullscreen(next, appearance.theme === 'dark');
+        const res = await bridgeClient.setWindowFullscreen(next, appearance.theme === 'dark', epoch);
+        if (epoch !== committedRef.current?.data.snapshot_epoch) return;
         if (!res.ok) {
           showNotice(res.error?.message || '切换全屏失败', 'danger');
           return;
@@ -346,9 +438,11 @@ export function App() {
         applied = typeof res.data?.fullscreen === 'boolean' ? res.data.fullscreen : next;
         setDesktopFullscreen(applied);
       } finally {
-        fullscreenTransitioningRef.current = false;
-        setFullscreenTransitioning(false);
-        if (applied && (pendingFullscreenExitRef.current || activeTabRef.current !== 'desktop')) {
+        if (epoch === committedRef.current?.data.snapshot_epoch) {
+          fullscreenTransitioningRef.current = false;
+          setFullscreenTransitioning(false);
+        }
+        if (epoch === committedRef.current?.data.snapshot_epoch && applied && (pendingFullscreenExitRef.current || activeTabRef.current !== 'desktop')) {
           pendingFullscreenExitRef.current = false;
           void handleSetFullscreen(false);
         }
@@ -413,11 +507,11 @@ export function App() {
     snapshot.mode === 'live';
 
   const isDesktopFullscreen = desktopFullscreen && activeTab === 'desktop';
-  const topOverlayOpen = !isDesktopFullscreen && (appearanceOpen || shutdownOpen);
   const sidebarOffsetPx = isDesktopFullscreen ? 0 : sidebarCollapsed ? 92 : 258;
 
   return (
     <MotionConfig reducedMotion="user">
+      <NativePopoverContext.Provider value={acquireNativePopover}>
       <div className="ambient-canvas" aria-hidden="true">
         <div className="ambient-orb orb-1" />
         <div className="ambient-orb orb-2" />
@@ -438,6 +532,11 @@ export function App() {
             onSelectTab={handleSelectTab}
             snapshot={snapshot}
             transport={transport}
+            catalog={catalog}
+            switching={pendingAction !== null}
+            onSwitch={(id) => {
+              if (catalog) void handleCatalogAction('switch_profile', { profile_id: id }, catalog.catalog_revision);
+            }}
           />
         )}
 
@@ -501,7 +600,9 @@ export function App() {
                     nativeVisible={nativeVisible}
                     transport={transport}
                     pendingAction={pendingAction}
-                    overlayOpen={topOverlayOpen}
+                    snapshotEpoch={snapshot.snapshot_epoch}
+                    overlayOpen={nativeOverlayOpen}
+                    nativeOverlayHolds={nativeOverlayHolds}
                     fullscreen={isDesktopFullscreen}
                     fullscreenTransitioning={fullscreenTransitioning}
                     onToggleFullscreen={(next) => void handleSetFullscreen(next)}
@@ -512,6 +613,9 @@ export function App() {
 
                 {activeTab === 'network' && (
                   <NetworkView
+                    key={snapshot.snapshot_epoch}
+                    snapshotEpoch={snapshot.snapshot_epoch}
+                    catalog={catalog}
                     snapshot={snapshot}
                     config={config}
                     pendingAction={pendingAction}
@@ -553,7 +657,10 @@ export function App() {
 
                 {activeTab === 'settings' && (
                   <SettingsView
+                    key={snapshot.snapshot_epoch}
                     snapshot={snapshot}
+                    catalog={catalog}
+                    onCatalogAction={handleCatalogAction}
                     appearance={appearance}
                     transport={transport}
                     pendingAction={pendingAction}
@@ -592,6 +699,7 @@ export function App() {
         onPause={pauseNotice}
         onResume={resumeNotice}
       />
+      </NativePopoverContext.Provider>
     </MotionConfig>
   );
 }

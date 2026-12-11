@@ -253,6 +253,38 @@ export interface EditableConfig {
   };
 }
 
+export interface ProfileIdentity {
+  vm_id: string;
+  static_mac: string;
+  guest_computer_name: string;
+  guest_username: string;
+  expected_timezone_id: string;
+}
+
+export interface ProfileSummary {
+  id: string;
+  profile_name: string;
+  account_label: string;
+}
+
+export interface ProfileDefinition extends ProfileSummary {
+  vm: EditableConfig['vm'];
+  network: EditableConfig['network'];
+  bridge: EditableConfig['bridge'] & { locked_dir: string };
+  identity: ProfileIdentity;
+}
+
+export interface ProfileCatalog {
+  schema_version: '1.1' | '2.0';
+  active_profile_id: string;
+  catalog_revision: number;
+  profiles: ProfileSummary[];
+  warnings: string[];
+  profile?: ProfileDefinition;
+}
+
+export type CatalogAction = 'profile_create' | 'profile_update' | 'profile_remove' | 'switch_profile';
+
 export interface ConfigValidationResult {
   valid: boolean;
   errors: string[];
@@ -314,10 +346,13 @@ export interface RdpLayoutPayload {
   corner_radius: number;
   epoch?: number;
   seq?: number;
+  expected_snapshot_epoch?: string;
+  require_hidden_ack?: boolean;
 }
 
 export interface RdpLayoutResult {
   attached: boolean;
+  hidden_ack?: boolean;
   connection_state: number;
   status_text: string;
   resolution: string;

@@ -8,7 +8,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import type { CockpitSnapshot, NavTab, TransportKind } from '../types/api';
+import type { CockpitSnapshot, NavTab, ProfileCatalog, TransportKind } from '../types/api';
 import { SPRING_PILL } from '../utils/springs';
 
 interface GlassSidebarProps {
@@ -18,6 +18,9 @@ interface GlassSidebarProps {
   onSelectTab: (tab: NavTab) => void;
   snapshot: CockpitSnapshot;
   transport: TransportKind;
+  catalog: ProfileCatalog | null;
+  switching: boolean;
+  onSwitch: (id: string) => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Monitor }> = [
@@ -34,6 +37,9 @@ export function GlassSidebar({
   onSelectTab,
   snapshot,
   transport,
+  catalog,
+  switching,
+  onSwitch,
 }: GlassSidebarProps) {
   const ramGb = (snapshot.vm.memory_assigned_mb / 1024).toFixed(1);
   const maxGb = (snapshot.vm.memory_max_mb / 1024).toFixed(0);
@@ -63,6 +69,23 @@ export function GlassSidebar({
           {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
         </button>
       </div>
+
+      {catalog?.schema_version === '2.0' && (
+        <select
+          className="profile-selector"
+          aria-label="当前工作区"
+          title="切换工作区"
+          value={catalog.active_profile_id}
+          disabled={switching || catalog.profiles.length < 2}
+          onChange={(event) => onSwitch(event.target.value)}
+        >
+          {catalog.profiles.map((profile) => (
+            <option key={profile.id} value={profile.id}>
+              {collapsed ? profile.id : profile.profile_name}
+            </option>
+          ))}
+        </select>
+      )}
 
       <nav className="nav-list" aria-label="主导航">
         {NAV_ITEMS.map((item) => {

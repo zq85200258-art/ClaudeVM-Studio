@@ -190,7 +190,8 @@ class StudioTrayTests(unittest.TestCase):
         self.backend.dock.is_fullscreen.side_effect = [True, False]
         self.form.WindowState = "Normal"
 
-        def leave_fullscreen(enabled):
+        def leave_fullscreen(enabled, *, animate):
+            self.assertFalse(animate)
             self.assertFalse(enabled)
             self.form.Hide.assert_not_called()
             self.form.WindowState = "Maximized"
@@ -199,7 +200,7 @@ class StudioTrayTests(unittest.TestCase):
         self.assertTrue(self.close("UserClosing"))
         self.assertTrue(self.tray._was_maximized)
         self.assertTrue(self.close("UserClosing"))
-        self.backend.dock.set_fullscreen.assert_called_once_with(False)
+        self.backend.dock.set_fullscreen.assert_called_with(False, animate=False)
         self.assertEqual(self.form.Hide.call_count, 2)
         self.icon.ShowBalloonTip.assert_called_once()
 

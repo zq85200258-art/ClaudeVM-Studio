@@ -7,7 +7,7 @@ from .adapters.bridge import bridge_snapshot
 from .adapters.egress import network_snapshot
 from .adapters.hyperv import vm_snapshot
 from .adapters.services import service_snapshot
-from .common import parse_time
+from .common import BackendError, parse_time
 
 
 SECTIONS = ("mode", "profile_name", "vm", "network", "bridge", "companion_services", "config_summary")
@@ -43,6 +43,10 @@ class SnapshotState:
         self.epoch = uuid4().hex
         self.rev = 0
         self.revisions = dict.fromkeys(SECTIONS, 0)
+
+    def require_epoch(self, expected):
+        if expected != self.epoch:
+            raise BackendError("PROFILE_CHANGED", "The active profile changed. Refresh and try again.")
 
     def commit(self, **values):
         changed = False

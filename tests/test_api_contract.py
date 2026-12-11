@@ -33,6 +33,31 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], code)
         self.assertTrue(result["timestamp"].endswith("Z"))
 
+    def test_profile_actions_keep_config_projection_and_fence_old_snapshot(self):
+        initial = self.success(self.api.get_snapshot())
+        first = self.success(self.api.profile_list())
+        self.assertEqual(first["schema_version"], "1.1")
+        self.assertEqual(first["catalog_revision"], 0)
+        self.assertEqual(self.api.profile_create({"profile_id": "con", "catalog_revision": 0, "profile": {}})
+                         ["error"]["code"], "INVALID_PAYLOAD")
+        catalog = self.success(self.api.profile_create({
+            "profile_id": "second", "catalog_revision": 0,
+            "profile": {"profile_name": "Second", "vm": {"rdp": {"port": 13390}}, "network": {"probe_ports": []}},
+        }))
+        self.assertEqual(catalog["schema_version"], "2.0")
+        self.assertEqual(set(catalog["profiles"][0]), {"id", "profile_name", "account_label"})
+        epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        self.assertNotEqual(initial["snapshot_epoch"], epoch)
+        self.assertTrue(self.api.vm_connect()["ok"])
+        switched = self.success(self.api.switch_profile({"profile_id": "second", "catalog_revision": 1}))
+        self.assertEqual(switched["vm"]["rdp_state"], "disconnected")
+        self.assertEqual(self.success(self.api.get_config())["schema_version"], "1.1")
+        self.assertEqual(self.api.save_config({"expected_snapshot_epoch": epoch})["error"]["code"], "PROFILE_CHANGED")
+        self.assertEqual(self.api.window_fullscreen({"fullscreen": True})["error"]["code"], "PROFILE_CHANGED")
+        self.assertTrue(self.api.window_fullscreen({"fullscreen": True, "expected_snapshot_epoch": switched["snapshot_epoch"]})["ok"])
+        self.assertEqual(self.api.profile_remove({"profile_id": "second", "catalog_revision": 1})["error"]["code"], "CONFIG_INVALID")
+        self.assertTrue(self.api.profile_remove({"profile_id": "default", "catalog_revision": 1})["ok"])
+
     def test_public_api_and_payload_signatures(self):
         public = {name for name in dir(self.api) if not name.startswith("_")}
         self.assertEqual(public, ACTIONS | {"get_snapshot", "get_snapshot_delta", "get_config"})

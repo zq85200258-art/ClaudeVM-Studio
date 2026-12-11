@@ -1,7 +1,10 @@
+import { hasPlaintextConfigFields } from '../utils/configAi';
 import type {
   ApiEnvelope,
   CockpitSnapshot,
   EditableConfig,
+  ProfileCatalog,
+  ProfileDefinition,
   PlanSettingsPayload,
   RdpLayoutPayload,
   RdpLayoutResult,
@@ -266,6 +269,9 @@ function requireData<T>(envelope: ApiEnvelope<T>, message: string): T {
 
 class StudioBridgeClient {
   private mockConfig: EditableConfig = createInitialMockConfig();
+  private mockProfiles = new Map<string, ProfileDefinition>();
+  private mockActiveProfile = 'default';
+  private mockCatalogRevision = 0;
   private mockState: CockpitSnapshot = createInitialMock(this.mockConfig);
   private mockCursor: SnapshotCursor = {
     snapshot_epoch: `mock-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -385,8 +391,13 @@ class StudioBridgeClient {
     return structuredClone(this.mockConfig);
   }
 
-  async saveConfig(patch: Partial<EditableConfig>): Promise<ApiEnvelope<EditableConfig>> {
-    return this.callAction<EditableConfig>('save_config', patch as Record<string, unknown>);
+  async saveConfig(patch: Partial<EditableConfig>, epoch: string): Promise<ApiEnvelope<EditableConfig>> {
+    return this.callAction<EditableConfig>('save_config', { ...patch, expected_snapshot_epoch: epoch });
+  }
+
+  async getProfileCatalog(profileId?: string): Promise<ProfileCatalog> {
+    const payload = profileId ? { profile_id: profileId } : {};
+    return requireData(await this.callAction<ProfileCatalog>('profile_list', payload), '读取工作区失败');
   }
 
   async updatePlanSettings(payload: PlanSettingsPayload): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
@@ -419,10 +430,11 @@ class StudioBridgeClient {
     }
   }
 
-  async setWindowFullscreen(fullscreen: boolean, dark?: boolean): Promise<ApiEnvelope<{ fullscreen: boolean }>> {
+  async setWindowFullscreen(fullscreen: boolean, dark: boolean, epoch: string): Promise<ApiEnvelope<{ fullscreen: boolean }>> {
     return this.callAction<{ fullscreen: boolean }>('window_fullscreen', {
       fullscreen,
-      ...(typeof dark === 'boolean' ? { dark } : {}),
+      dark,
+      expected_snapshot_epoch: epoch,
     });
   }
 
@@ -431,7 +443,11 @@ class StudioBridgeClient {
       'update_rdp_layout',
       payload as unknown as Record<string, unknown>
     );
-    if (env.ok && env.data) return env.data;
+    if (env.ok && env.data) return this.transport === 'mock' && payload.require_hidden_ack
+      ? { ...env.data, hidden_ack: true } : env.data;
+    if (payload.require_hidden_ack || this.transport !== 'mock') {
+      throw new Error(env.error?.message || '远程桌面布局更新失败');
+    }
     return {
       attached: this.mockState.vm.rdp_state === 'connected',
       connection_state: this.mockState.vm.rdp_state === 'connected' ? 1 : 0,
@@ -602,6 +618,60 @@ class StudioBridgeClient {
     this.mockState.config_summary.config_path = 'config.local.json（Mock 内存已保存）';
   }
 
+  private projectedMockProfile(): ProfileDefinition {
+    const { profile_name, vm, network, bridge } = structuredClone(this.mockConfig);
+    const previous = this.mockProfiles.get(this.mockActiveProfile);
+    return {
+      id: this.mockActiveProfile, profile_name, vm, network, bridge: { ...bridge, locked_dir: previous?.bridge.locked_dir ?? '' },
+      account_label: previous?.account_label ?? '',
+      identity: previous?.identity ?? { vm_id: vm.vm_id, static_mac: '', guest_computer_name: '',
+        guest_username: '', expected_timezone_id: '' },
+    };
+  }
+
+  private selectMockProfile(profile: ProfileDefinition): void {
+    const { profile_name, vm, network, bridge: { locked_dir: _, ...bridge } } = structuredClone(profile);
+    this.mockConfig = { ...this.mockConfig, profile_name, vm, network, bridge };
+    this.mockState = createInitialMock(this.mockConfig);
+    this.mockState.vm.rdp_state = 'disconnected';
+    this.mockState.vm.rdp_resolution = '';
+    this.mockState.vm.rdp_status_text = '待连接';
+    Object.assign(this.mockState.vm, { state: 'Off', uptime_sec: 0, uptime_started_at: null,
+      memory_assigned_mb: 0, memory_demand_mb: 0 });
+    Object.assign(this.mockState.network, { gateway_state: 'unknown', actual_exit_ip: '', actual_country: '',
+      colo: '', exit_verified: false, latency_ms: 0, last_checked_at: '',
+      ports: this.mockConfig.network.probe_ports.map((port) => ({ ...port, open: false })) });
+    this.mockState.bridge.sessions = [];
+    this.mockCursor = {
+      snapshot_epoch: globalThis.crypto?.randomUUID?.() ?? String(Date.now()),
+      snapshot_rev: 0,
+      revisions: Object.fromEntries(SNAPSHOT_SECTIONS.map((section) => [section, 0])) as SnapshotCursor['revisions'],
+    };
+    this.mockSemantics = this.mockSectionValues();
+  }
+
+  private mockCatalog(detail?: ProfileDefinition): ProfileCatalog {
+    const profiles = this.mockCatalogRevision ? [...this.mockProfiles.values()] : [this.projectedMockProfile()];
+    return {
+      schema_version: this.mockCatalogRevision ? '2.0' : '1.1',
+      active_profile_id: this.mockActiveProfile,
+      catalog_revision: this.mockCatalogRevision,
+      profiles: profiles.map(({ id, profile_name, account_label }) => ({ id, profile_name, account_label })),
+      warnings: [],
+      ...(detail ? { profile: detail } : {}),
+    };
+  }
+
+  private mockBinding(profile: ProfileDefinition): string {
+    const { vm, network, bridge, identity, account_label } = structuredClone(profile);
+    const { memory_presets_mb: _, rdp: { host, port }, ...target } = vm;
+    const { plan: __, default_model: ___, default_effort: ____, ...binding } = bridge;
+    const { gateway_name: _____, probe_ports, ...route } = network;
+    return JSON.stringify({ vm: { ...target, rdp: { host, port } },
+      network: { ...route, probe_ports: probe_ports.map(({ id, host: listener, port: number }) => [id, listener, number]) },
+      bridge: binding, identity, account_label });
+  }
+
   private handleMockAction<T>(name: string, payload: Record<string, unknown>): ApiEnvelope<T> {
     const ok = <D,>(data: D): ApiEnvelope<T> => ({
       ok: true,
@@ -610,10 +680,112 @@ class StudioBridgeClient {
       timestamp: nowIso(),
     });
 
+    const fail = (code: string, message: string): ApiEnvelope<T> => ({
+      ok: false, data: null, error: { code, message }, timestamp: nowIso(),
+    });
+
+    if (this.mockCatalogRevision && ['save_config', 'window_fullscreen', 'update_rdp_layout'].includes(name)
+      && payload.expected_snapshot_epoch !== this.mockCursor.snapshot_epoch) {
+      return fail('PROFILE_CHANGED', '当前工作区已切换，请刷新后重试');
+    }
+
     switch (name) {
-      case 'save_config':
-        this.applyConfigToMockSnapshot(payload as Partial<EditableConfig>);
-        return ok(structuredClone(this.mockConfig));
+      case 'profile_list': {
+        const key = payload.profile_id;
+        const profile = key === this.mockActiveProfile ? this.projectedMockProfile() : this.mockProfiles.get(String(key));
+        if (key !== undefined && !profile) return fail('NOT_FOUND', '工作区不存在');
+        return ok(this.mockCatalog(key === undefined ? undefined : profile));
+      }
+      case 'profile_create':
+      case 'profile_update':
+      case 'profile_remove':
+      case 'switch_profile': {
+        if (payload.catalog_revision !== this.mockCatalogRevision) return fail('PROFILE_CHANGED', '工作区目录已变化');
+        const id = String(payload.profile_id ?? '');
+        const migrate = name === 'profile_create' && payload.migrate === true;
+        if (!migrate && (!/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(id)
+          || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(id))) return fail('INVALID_PAYLOAD', '工作区 ID 无效');
+        this.mockProfiles.set(this.mockActiveProfile, this.projectedMockProfile());
+        const previous = this.mockProfiles.get(id);
+        if (name === 'switch_profile') {
+          if (!previous) return fail('NOT_FOUND', '工作区不存在');
+          if (id !== this.mockActiveProfile) {
+            this.mockActiveProfile = id;
+            this.selectMockProfile(previous);
+          }
+          return ok(this.fullMockSnapshot());
+        }
+        if (migrate) {
+          if (!this.mockCatalogRevision) {
+            this.mockCatalogRevision = 1;
+            this.selectMockProfile(this.projectedMockProfile());
+          }
+          return ok(this.mockCatalog());
+        }
+        if (name === 'profile_remove') {
+          if (id === this.mockActiveProfile || !previous) return fail('CONFIG_INVALID', '请选择非当前工作区');
+          this.mockProfiles.delete(id);
+          this.mockCatalogRevision += 1;
+          return ok(this.mockCatalog());
+        }
+        if ((name === 'profile_create' && previous) || (name === 'profile_update' && !previous)) {
+          return fail('CONFIG_INVALID', '检查工作区 ID');
+        }
+        const patch = payload.profile as Partial<ProfileDefinition>;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return fail('INVALID_PAYLOAD', '请输入配置对象');
+        if (hasPlaintextConfigFields(patch)) return fail('CONFIG_INVALID', '请使用凭据文件引用');
+        if (name === 'profile_update' && !this.mockCatalogRevision) return fail('CONFIG_INVALID', '请先启用多工作区');
+        const initial = createInitialMockConfig();
+        const base = previous ?? { ...this.projectedMockProfile(), id, profile_name: id, account_label: '',
+          vm: { ...initial.vm, vm_name: '', vm_id: '', credential_ref: '' }, network: initial.network,
+          bridge: { ...initial.bridge, enabled: false, locked_dir: '' },
+          identity: { vm_id: '', guest_username: '', guest_computer_name: '', static_mac: '', expected_timezone_id: '' } };
+        const updated: ProfileDefinition = {
+          ...base, ...patch, id: base.id,
+          vm: { ...base.vm, ...patch.vm, rdp: { ...base.vm.rdp, ...patch.vm?.rdp } },
+          network: { ...base.network, ...patch.network },
+          bridge: { ...base.bridge, ...patch.bridge, plan: { ...base.bridge.plan, ...patch.bridge?.plan } },
+          identity: { ...base.identity, ...patch.identity },
+        };
+        if (typeof updated.profile_name !== 'string' || !updated.profile_name.trim()) {
+          return fail('CONFIG_INVALID', '请输入工作区名称');
+        }
+        const identityChanged = previous && (
+          JSON.stringify(previous.identity) !== JSON.stringify(updated.identity)
+          || previous.vm.vm_id !== updated.vm.vm_id || previous.vm.vm_name !== updated.vm.vm_name
+        );
+        if (identityChanged && !payload.confirm_binding) return fail('CONFIRM_BINDING_REQUIRED', '请确认身份绑定变更');
+        if (identityChanged && id === this.mockActiveProfile && this.mockState.vm.rdp_state === 'connected') {
+          return fail('CONFIG_INVALID', '请先断开当前远程桌面');
+        }
+        const bindingChanged = !previous || this.mockBinding(previous) !== this.mockBinding(updated);
+        if (bindingChanged) this.mockCatalogRevision += 1;
+        this.mockProfiles.set(id, updated);
+        if (id === this.mockActiveProfile) {
+          if (bindingChanged) this.selectMockProfile(updated);
+          else {
+            const { locked_dir: _, ...bridge } = updated.bridge;
+            this.applyConfigToMockSnapshot({ profile_name: updated.profile_name, vm: updated.vm,
+              network: updated.network, bridge });
+          }
+        }
+        return ok(this.mockCatalog());
+      }
+      case 'save_config': {
+        if (hasPlaintextConfigFields(payload)) return fail('CONFIG_INVALID', '请使用凭据文件引用');
+        const { expected_snapshot_epoch: _, ...patch } = payload;
+        const previous = this.projectedMockProfile();
+        this.applyConfigToMockSnapshot(patch as Partial<EditableConfig>);
+        if (this.mockCatalogRevision) {
+          const updated = this.projectedMockProfile();
+          this.mockProfiles.set(updated.id, updated);
+          if (this.mockBinding(previous) !== this.mockBinding(updated)) {
+            this.mockCatalogRevision += 1;
+            this.selectMockProfile(updated);
+          }
+        }
+        return ok(this.mockConfig);
+      }
 
       case 'bridge_update_plan_settings': {
         const plan = payload as unknown as PlanSettingsPayload;
@@ -690,7 +862,10 @@ class StudioBridgeClient {
       case 'network_verify':
       case 'network_restart_gateway':
         this.mockState.network.gateway_state = 'online';
-        this.mockState.network.exit_verified = true;
+        this.mockState.network.actual_exit_ip = this.mockConfig.network.expected_exit_ip;
+        this.mockState.network.actual_country = this.mockConfig.network.expected_country.toUpperCase();
+        this.mockState.network.exit_verified = Boolean(this.mockState.network.actual_exit_ip);
+        this.mockState.network.ports = this.mockState.network.ports.map((port) => ({ ...port, open: true }));
         this.mockState.network.latency_ms = 30 + Math.floor(Math.random() * 19);
         this.mockState.network.last_checked_at = nowIso();
         return ok(this.mockState.network);

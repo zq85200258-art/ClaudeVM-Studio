@@ -26,6 +26,7 @@ class MockBackend:
         self._heartbeat = time() - 2
         self._call_history = [time() - age for age in (120, 600, 3600, 21600, 86400)]
         self.dock = RdpDock()
+        self._layout_epoch = None
         self._layout_seq = 0
         self._state = None
 
@@ -60,13 +61,14 @@ class MockBackend:
         )
         result["vm"] = with_rdp(vm, self._rdp)
         network = result["network"]
-        network.update(
-            gateway_state="online", actual_exit_ip=network["expected_exit_ip"],
-            actual_country=network["expected_country"], exit_verified=bool(network["expected_exit_ip"]),
-            latency_ms=36, last_checked_at=self._checked,
-        )
-        for port in network["ports"]:
-            port["open"] = True
+        if self._checked:
+            network.update(
+                gateway_state="online", actual_exit_ip=network["expected_exit_ip"],
+                actual_country=network["expected_country"], exit_verified=bool(network["expected_exit_ip"]),
+                latency_ms=36, last_checked_at=self._checked,
+            )
+            for port in network["ports"]:
+                port["open"] = True
         result["bridge"] = bridge_snapshot(
             {**config["bridge"], "config_path": ""},
             {
@@ -89,10 +91,52 @@ class MockBackend:
             summary="Healthy" if running else "Stopped", checked=checked,
         )
 
+    def get_config(self):
+        with self._lock:
+            return self.store.current(include_sampling=False)[0]
+
+    def _require_epoch(self, expected):
+        if self.store.is_catalog:
+            self.snapshot()
+            self._state.require_epoch(expected)
+
+    def catalog_action(self, operation, revision, **options):
+        with self._lock:
+            def before_commit(candidate, previous):
+                if (operation == "update" and self._rdp["connection_state"] in (1, 2)
+                        and (candidate["identity"] != previous["identity"]
+                             or any(candidate["vm"][field] != previous["vm"][field]
+                                    for field in ("provider", "vm_id", "vm_name", "computer_name")))):
+                    raise BackendError("CONFIG_INVALID", "Disconnect the desktop before changing its VM identity.")
+                self._reset_binding()
+
+            self.store.catalog_edit(operation, revision, before_commit=before_commit, **options)
+            return self.snapshot() if operation == "switch" else self.store.profile_list()
+
+    def _reset_binding(self):
+        self.dock.quiesce()
+        self._rdp = disconnected_layout()
+        self._layout_epoch = None
+        self._layout_seq = 0
+        self._memory = None
+        self._started = self._heartbeat = None
+        self._checked = ""
+        self._sessions = {}
+        self._breaker = {"tripped": False, "reason": "", "until": None}
+        self._call_history = []
+        self._state = None
+
     def save_config(self, patch):
         with self._lock:
+            patch = dict(patch)
+            self._require_epoch(patch.pop("expected_snapshot_epoch", None))
+            return self._save_config(patch)
+
+    def _save_config(self, patch):
+        with self._lock:
             previous, _, _ = self.store.current()
-            config = self.store.save(patch, include_sampling=False)
+            config = self.store.save(patch, include_sampling=False,
+                                     before_commit=lambda *_: self._reset_binding())
             previous_services = {s["id"]: s for s in previous["companion_services"]}
             self._service_states = {
                 s["id"]: self._service_states[s["id"]]
@@ -145,29 +189,43 @@ class MockBackend:
 
     def vm_toggle_clipboard(self, enabled):
         with self._lock:
-            self.save_config({"vm": {"rdp": {"redirect_clipboard": enabled}}})
+            self._save_config({"vm": {"rdp": {"redirect_clipboard": enabled}}})
             return self.snapshot()["vm"]["policies"]
 
     def update_rdp_layout(self, layout):
         with self._lock:
+            self._require_epoch(layout.get("expected_snapshot_epoch"))
             seq = layout.get("seq")
             if seq is not None:
-                if seq <= self._layout_seq:
+                epoch = layout.get("epoch")
+                newer = epoch is not None and (self._layout_epoch is None or epoch > self._layout_epoch)
+                older = epoch is not None and self._layout_epoch is not None and epoch < self._layout_epoch
+                if older or (not newer and seq <= self._layout_seq):
+                    if layout.get("require_hidden_ack"):
+                        raise BackendError("NATIVE_RDP_FAILED", "The native hide request is stale.")
                     return self._rdp.copy()
+                if newer:
+                    self._layout_epoch = epoch
                 self._layout_seq = seq
             visible = self._rdp["attached"] and layout["visible"] and not layout["hidden"]
             if visible and layout["width"] and layout["height"]:
                 self._rdp["resolution"] = f'{round(layout["width"])}x{round(layout["height"])}'
             self.snapshot()
             status = self._rdp.copy()
-        self.dock.update_layout(layout)
-        return status
+            native = self.dock.update_layout(layout)
+            if layout.get("require_hidden_ack"):
+                if not native.get("hidden_ack"):
+                    raise BackendError("NATIVE_RDP_FAILED", "The native desktop did not acknowledge the hide.")
+                status["hidden_ack"] = True
+            return status
 
     def set_visible(self, _visible):
         pass
 
-    def window_fullscreen(self, enabled, *, dark=False):
-        return self.dock.set_fullscreen(enabled, dark=dark)
+    def window_fullscreen(self, enabled, *, dark=False, animate=True, expected_snapshot_epoch=None):
+        with self._lock:
+            self._require_epoch(expected_snapshot_epoch)
+            return self.dock.set_fullscreen(enabled, dark=dark, animate=animate)
 
     def network_verify(self):
         with self._lock:
@@ -214,5 +272,5 @@ class MockBackend:
             patch = {"plan": plan} if plan else {}
             if effort is not None:
                 patch["default_effort"] = effort
-            self.save_config({"bridge": patch})
+            self._save_config({"bridge": patch})
             return self.snapshot()["bridge"]

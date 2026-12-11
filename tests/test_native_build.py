@@ -67,7 +67,16 @@ class NativeBuildTests(unittest.TestCase):
         self.assertNotIn("DriveCollection", opened)
         dispose = self.block("protected override void Dispose(bool disposing)", "public int ConnectionState")
         self.assertIn("try { Disconnect(); } catch", dispose)
-        self.assertIn('session.ClearTextPassword = "";', dispose)
+        self.assertIn("ClearPassword();", dispose)
+        self.assertIn('session.ClearTextPassword = "";', self.code)
+        self.assertLess(opened.index("_client.Connect();"), opened.index("ClearPassword();"))
+        detach = self.block("public async Task<bool> DetachAndDispose", "protected override void Dispose")
+        self.assertLess(detach.index("Hide();"), detach.index("_client.Disconnect();"))
+        self.assertIn("await Task.Delay(15);", detach)
+        self.assertIn("deadline.ElapsedMilliseconds <= timeoutMs", detach)
+        cleanup = detach.split("finally", 1)[1]
+        for step in ("Parent.Controls.Remove(this)", "_ax.Dispose()", "Dispose();"):
+            self.assertIn(step, cleanup)
         erase = self.block("protected override void WndProc(ref Message m)\n        {\n            if (m.Msg == NativeWin32.WM_ERASEBKGND)\n            {\n                try", "protected override void OnHandleCreated")
         self.assertLess(erase.index("catch (COMException)"), erase.index("base.WndProc"))
 

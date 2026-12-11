@@ -8,12 +8,14 @@ from concurrent.futures import CancelledError, Future, TimeoutError as FutureTim
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Lock, get_ident
-from time import monotonic
+from time import monotonic, sleep
 
 from .adapters.windows import powershell
 from .common import ROOT, BackendError, is_unsafe_path_str, reject_reparse_chain
 
 RESIZE_SETTLE_SEC = 0.28
+UI_TIMEOUT_SEC = 2.0
+DETACH_TIMEOUT_MS = 800
 APP_USER_MODEL_ID = "ClaudeVM.Studio"
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_DEFAULT = 0
@@ -171,6 +173,8 @@ def apply_window_fullscreen(
     def toggle():
         if getattr(form, "IsDisposed", False) or not getattr(form, "IsHandleCreated", True):
             return False
+        if not animate and helper is not None and hasattr(helper, "CancelActiveTransition"):
+            helper.CancelActiveTransition(int(form.Handle.ToInt64()))
         currently = bool(saved_state.get("active", False))
         if enabled == currently:
             return currently
@@ -336,6 +340,12 @@ class RdpDock:
         self._cached_hwnd_id = None
         self._close_hooked = False
         self._status_lock = Lock()
+        self._gate_lock = Lock()
+        self._gate_generation = 0
+        self._gate_closed = False
+        self._tainted = False
+        self._taint_hidden_generation = None
+        self._detach_task = None
         self._status_seq = 0
         self._layout_seq = 0
         self._layout_epoch = None
@@ -432,6 +442,9 @@ class RdpDock:
                 self._cleanup_handle()
                 self._host = None
         self._window = None
+        self._cancel_queued()
+
+    def _cancel_queued(self):
         while True:
             try:
                 _, pending = self._ui_calls.get_nowait()
@@ -449,6 +462,7 @@ class RdpDock:
         # COM can pump Windows messages while a call is in progress.
         self._draining_ui = True
         try:
+            self._hide_tainted()
             for _ in range(16):
                 try:
                     operation, pending = self._ui_calls.get_nowait()
@@ -465,7 +479,8 @@ class RdpDock:
     def is_fullscreen(self) -> bool:
         return bool(self._fullscreen_state.get("active", False))
 
-    def set_fullscreen(self, enabled: bool, *, dark: bool = False, bar_height: float = 38.0) -> dict:
+    def set_fullscreen(self, enabled: bool, *, dark: bool = False, bar_height: float = 38.0,
+                       animate: bool = True) -> dict:
         def toggle(form):
             previous = self.is_fullscreen()
             active = apply_window_fullscreen(
@@ -478,8 +493,11 @@ class RdpDock:
                 layout_snapshot=self._layout,
                 last_radius_px=self._last_radius or 0,
                 dark_theme=bool(dark),
+                animate=animate,
             )
-            if active != previous:
+            if not animate:
+                self._transition_deadline = 0.0
+            elif active != previous:
                 self._immediate_resize = True
                 self._transition_deadline = monotonic() + 1.2
                 # Preserve the rounded card until the transition has captured it.
@@ -491,7 +509,7 @@ class RdpDock:
         if self._window is None or os.name != "nt":
             self._fullscreen_state["active"] = bool(enabled)
             return {"fullscreen": bool(enabled)}
-        active = self._on_ui(toggle, self.is_fullscreen)
+        active = self._on_ui(toggle, self.is_fullscreen, recovery=not enabled and not animate)
         return {"fullscreen": active}
 
     def _signal_transition(self, *, content_ready: bool) -> None:
@@ -542,14 +560,55 @@ class RdpDock:
                 "NATIVE_RDP_LOAD_FAILED", "Rebuild both native DLLs and use a compatible Windows desktop runtime."
             ) from exc
 
-    def _on_ui(self, operation, unavailable):
+    @property
+    def layout_generation(self):
+        return self._gate_generation
+
+    def _close_gate(self, *, tainted=False):
+        with self._gate_lock:
+            self._gate_generation += 1
+            self._gate_closed = True
+            self._tainted = self._tainted or tainted
+            generation = self._gate_generation
+            self._cancel_queued()
+        return generation
+
+    def _reap_detached(self):
+        with self._gate_lock:
+            if self._detach_task is not None and self._detach_task.IsCompleted:
+                self._detach_task = None
+                self._host = None
+
+    def _hide_tainted(self):
+        self._reap_detached()
+        generation = self._gate_generation
+        if not self._tainted:
+            return
+        try:
+            if self._host is not None:
+                self._host.Visible = False
+            form = self._window.native if self._window is not None else None
+            if self._form_ready(form) and (generation != self._taint_hidden_generation or self.is_fullscreen()):
+                apply_window_fullscreen(form, self._fullscreen_state, False,
+                                        native_dir=self._native_dir, animate=False)
+                self._transition_deadline = 0.0
+                self._taint_hidden_generation = generation
+        except Exception:
+            pass
+
+    def _on_ui(self, operation, unavailable, *, generation=None, recovery=False):
         def run():
+            if generation != self._gate_generation or (self._tainted and not recovery):
+                raise BackendError("NATIVE_RDP_FAILED", "The desktop layout gate is closed.")
             window = self._window
             form = window.native if window is not None else None
             if not self._accept_ui or not self._form_ready(form):
                 return unavailable()
             try:
-                return operation(form)
+                value = operation(form)
+                if generation != self._gate_generation:
+                    raise BackendError("NATIVE_RDP_FAILED", "The desktop request expired.")
+                return value
             except BackendError:
                 raise
             except Exception as exc:
@@ -558,26 +617,87 @@ class RdpDock:
                     if isinstance(inner, BackendError):
                         raise inner from None
                 raise BackendError("NATIVE_RDP_FAILED", "The native RDP control could not complete the request.") from None
+            finally:
+                self._hide_tainted()
 
         if not self._accept_ui:
             return unavailable()
         if get_ident() == self._ui_thread_id:
+            generation = self._gate_generation if generation is None else generation
             return run()
         pending = Future()
-        try:
-            self._ui_calls.put_nowait((run, pending))
-        except Full:
-            raise BackendError("NATIVE_RDP_FAILED", "The desktop UI is busy.") from None
+        with self._gate_lock:
+            generation = self._gate_generation if generation is None else generation
+            try:
+                self._ui_calls.put_nowait((run, pending))
+            except Full:
+                raise BackendError("NATIVE_RDP_FAILED", "The desktop UI is busy.") from None
         if not self._accept_ui:
             pending.cancel()
         try:
-            return pending.result(timeout=2.0)
+            return pending.result(timeout=UI_TIMEOUT_SEC)
         except CancelledError:
+            if generation != self._gate_generation:
+                raise BackendError("NATIVE_RDP_FAILED", "The desktop request was invalidated.") from None
             return unavailable()
         except FutureTimeout:
-            if not pending.cancel():
-                return pending.result()
+            pending.cancel()
+            self._close_gate(tainted=True)
             raise BackendError("NATIVE_RDP_FAILED", "The desktop UI did not respond in time.") from None
+
+    def quiesce(self):
+        generation = self._close_gate()
+        if self._window is None:
+            self._fullscreen_state["active"] = False
+            return
+
+        def unavailable():
+            raise BackendError("NATIVE_RDP_FAILED", "The desktop cannot acknowledge detachment.")
+
+        def detach(form):
+            self._reap_detached()
+            host = self._host
+            try:
+                if host is not None:
+                    host.Visible = False
+                active = apply_window_fullscreen(
+                    form, self._fullscreen_state, False, native_dir=self._native_dir, animate=False,
+                )
+                if active:
+                    raise BackendError("NATIVE_RDP_FAILED", "The desktop did not leave fullscreen.")
+                if host is None:
+                    return None
+                if self._detach_task is None:
+                    self._detach_task = host.DetachAndDispose(DETACH_TIMEOUT_MS)
+                return self._detach_task
+            finally:
+                self._transition_deadline = 0.0
+                self._layout = None
+                self._layout_epoch = None
+                self._layout_seq = 0
+                self._last_bounds = self._last_radius = self._last_generation = self._last_resize = None
+                self._last_conn_state = 0
+                self._disconnect_requested = True
+
+        task = None
+        try:
+            task = self._on_ui(detach, unavailable, generation=generation, recovery=True)
+            if task is not None:
+                deadline = monotonic() + DETACH_TIMEOUT_MS / 1000 + 0.25
+                if get_ident() != self._ui_thread_id:
+                    while not task.IsCompleted and monotonic() < deadline:
+                        sleep(0.015)
+                if not task.IsCompleted or task.IsFaulted or task.IsCanceled or not task.Result:
+                    raise BackendError("NATIVE_RDP_FAILED", "The native RDP session did not detach in time.")
+            with self._gate_lock:
+                if generation != self._gate_generation:
+                    raise BackendError("NATIVE_RDP_FAILED", "The desktop detachment expired.")
+                self._tainted = False
+        except Exception:
+            self._close_gate(tainted=True)
+            raise BackendError("NATIVE_RDP_FAILED", "The native RDP session could not be detached.") from None
+        finally:
+            self._reap_detached()
 
     def _check_minimized(self, form) -> bool:
         win_state = getattr(form, "WindowState", None)
@@ -708,18 +828,26 @@ class RdpDock:
     def update_layout(self, layout):
         def update(form):
             seq = layout.get("seq")
+
+            def status():
+                result = self._status()
+                if layout.get("require_hidden_ack") and (
+                    self._host is None or not bool(self._host.Visible)
+                ):
+                    result["hidden_ack"] = True
+                return result
             if seq is not None:
                 epoch = layout.get("epoch")
                 if epoch is not None and epoch != self._layout_epoch:
                     if self._layout_epoch is not None and epoch < self._layout_epoch:
-                        return self._status()
+                        return status()
                     self._layout_epoch = epoch
                 elif seq <= self._layout_seq:
-                    return self._status()
+                    return status()
                 self._layout_seq = seq
             self._layout = layout
             if self._host is not None and not self._disconnect_requested:
-                visible = layout["visible"] and not layout["hidden"]
+                visible = not self._gate_closed and layout["visible"] and not layout["hidden"]
                 if visible:
                     self._place(form, layout, visible=True)
                 else:
@@ -727,18 +855,34 @@ class RdpDock:
                     self._signal_transition(content_ready=True)
             else:
                 self._signal_transition(content_ready=True)
-            return self._status()
+            return status()
 
-        return self._on_ui(update, self._disconnected)
+        def unavailable():
+            result = self._disconnected()
+            if self._window is None and layout.get("require_hidden_ack"):
+                result["hidden_ack"] = True
+            return result
 
-    def connect(self, vm, base):
+        return self._on_ui(update, unavailable, generation=layout.get("_generation"))
+
+    def connect(self, vm, base, *, expected_principal=None):
         self.ensure_available()
+        if self._tainted:
+            self.quiesce()
+        generation = self._gate_generation
         current = self._on_ui(self._status, lambda: None)
         if current is None:
             return self._disconnected()
         if current["connection_state"] in (1, 2):
             return current
         identity = read_credential(base / vm["credential_ref"])
+        if expected_principal:
+            domain, user, _ = identity
+            guest = expected_principal["guest_computer_name"].casefold()
+            expected = expected_principal["guest_username"].casefold()
+            if (expected and user.casefold() != expected
+                    or guest and domain.casefold() not in ("", ".", guest)):
+                raise BackendError("CREDENTIAL_UNAVAILABLE", "The credential does not match the profile's guest principal.")
         rdp = vm["rdp"]
 
         def open_session(form):
@@ -779,10 +923,14 @@ class RdpDock:
                 rdp["host"], rdp["port"], *identity, rdp["redirect_clipboard"], False,
                 "",
             )
-            self._disconnect_requested = False
+            with self._gate_lock:
+                if generation != self._gate_generation:
+                    raise BackendError("NATIVE_RDP_FAILED", "The desktop connection expired.")
+                self._disconnect_requested = False
+                self._gate_closed = False
             return self._status()
 
-        return self._on_ui(open_session, self._disconnected)
+        return self._on_ui(open_session, self._disconnected, generation=generation)
 
     def disconnect(self):
         def close_session(_form):

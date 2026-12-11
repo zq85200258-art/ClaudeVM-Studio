@@ -7,7 +7,7 @@ from ..common import BackendError, count, timestamp_or_none
 from .windows import powershell
 
 
-GET_VM = r"""
+LOAD_HYPERV = r"""
 $moduleRoot = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules\Hyper-V'
 $manifest = Join-Path $moduleRoot 'Hyper-V.psd1'
 if (-not [IO.File]::Exists($manifest)) {
@@ -19,6 +19,9 @@ if (-not [IO.File]::Exists($manifest)) {
 }
 if (-not $manifest) { throw 'System Hyper-V module unavailable' }
 Import-Module -Name $manifest -ErrorAction Stop
+"""
+
+GET_VM = LOAD_HYPERV + r"""
 if ($env:STUDIO_VM_ID) {
     $vm = Get-VM -Id ([Guid]$env:STUDIO_VM_ID)
 } else {
@@ -104,6 +107,45 @@ class HyperVAdapter:
             },
             timeout=timeout,
         )
+
+    @staticmethod
+    def inventory():
+        """Read exact VM and static NIC bindings in one bounded local operation."""
+        raw = powershell(
+            LOAD_HYPERV + """
+            $inventory = @(Get-VM | ForEach-Object {
+                $entry = $_
+                $nics = @(Get-VMNetworkAdapter -VM $entry | Where-Object { -not $_.DynamicMacAddressEnabled } |
+                    ForEach-Object { $_.MacAddress })
+                [pscustomobject]@{vm_id=[string]$entry.Id; vm_name=$entry.Name; static_macs=$nics}
+            })
+            ConvertTo-Json -InputObject $inventory -Compress
+            """,
+            {},
+            timeout=6,
+        )
+        try:
+            rows = json.loads(raw)
+            if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("vm_id"), str) and row["vm_id"]
+                and isinstance(row.get("vm_name"), str) and row["vm_name"]
+                and isinstance(row.get("static_macs"), list)
+                and all(isinstance(mac, str) for mac in row["static_macs"])
+                for row in rows
+            ):
+                raise ValueError
+            return rows
+        except ValueError:
+            raise BackendError("CONFIG_INVALID", "The local VM inventory could not be verified.") from None
+
+    def resolve(self, inventory):
+        name = self.config["vm_name"].casefold()
+        vm_id = self.config["vm_id"].casefold()
+        by_name = [vm for vm in inventory if vm["vm_name"].casefold() == name] if name else []
+        matches = [vm for vm in inventory if vm["vm_id"].casefold() == vm_id] if vm_id else by_name
+        if len(matches) != 1 or (name and by_name != matches):
+            raise BackendError("CONFIG_INVALID", "The VM name and ID must identify one local VM.")
+        return matches[0]
 
     def inspect(self):
         result = vm_snapshot(self.config)

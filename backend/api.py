@@ -4,13 +4,14 @@ from functools import wraps
 from math import isfinite
 
 from .common import BackendError, iso_utc
-from .config_store import EFFORT_LEVELS, identifier, nonempty
+from .config_store import EFFORT_LEVELS, MAX_REVISION, identifier, nonempty, profile_id
 
 
 ACTIONS = frozenset({
     "validate_config", "save_config", "vm_connect", "vm_disconnect", "vm_power",
     "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
     "network_verify", "network_restart_gateway", "service_action", "bridge_reset_breaker",
+    "profile_list", "profile_create", "profile_update", "profile_remove", "switch_profile",
     "bridge_reset_session", "bridge_restart_daemon", "bridge_update_plan_settings", "bridge_refresh_quota",
 })
 
@@ -70,6 +71,12 @@ def _layout(payload):
         layout["epoch"] = _field(
             payload, "epoch", lambda value: type(value) is int and 0 < value <= (1 << 53) - 1,
         )
+    if "expected_snapshot_epoch" in payload:
+        layout["expected_snapshot_epoch"] = _field(payload, "expected_snapshot_epoch", nonempty)
+    if "require_hidden_ack" in payload:
+        layout["require_hidden_ack"] = _field(payload, "require_hidden_ack", _bool)
+        if layout["require_hidden_ack"] and not layout["hidden"]:
+            raise BackendError("INVALID_PAYLOAD", "A hide acknowledgment requires hidden layout.")
     return layout
 
 
@@ -87,6 +94,9 @@ class BackendAPI:
 
     @endpoint
     def get_config(self, payload: dict | None = None):
+        getter = getattr(self._backend, "get_config", None)
+        if getter is not None:
+            return getter()
         config, _, _ = self._backend.store.current(include_sampling=False)
         return config
 
@@ -132,7 +142,47 @@ class BackendAPI:
         dark = payload.get("dark", False)
         if not _bool(dark):
             raise BackendError("INVALID_PAYLOAD", "dark must be a boolean.")
-        return self._backend.window_fullscreen(enabled, dark=dark)
+        options = {"dark": dark}
+        if "animate" in payload:
+            options["animate"] = _field(payload, "animate", _bool)
+        if "expected_snapshot_epoch" in payload:
+            options["expected_snapshot_epoch"] = _field(payload, "expected_snapshot_epoch", nonempty)
+        return self._backend.window_fullscreen(enabled, **options)
+
+    @endpoint
+    def profile_list(self, payload: dict | None = None):
+        key = _field(payload, "profile_id", profile_id) if "profile_id" in payload else None
+        return self._backend.store.profile_list(key)
+
+    def _profile_action(self, operation, payload, *, patch=False):
+        revision = _field(payload, "catalog_revision", lambda v: type(v) is int and 0 <= v <= MAX_REVISION)
+        options = {}
+        if operation != "migrate":
+            options["key"] = _field(payload, "profile_id", profile_id)
+        if patch:
+            options["patch"] = _field(payload, "profile", lambda v: isinstance(v, dict))
+        if operation == "create" and "legacy_profile" in payload:
+            options["legacy_patch"] = _field(payload, "legacy_profile", lambda v: isinstance(v, dict))
+        if "confirm_binding" in payload:
+            options["confirm_binding"] = _field(payload, "confirm_binding", _bool)
+        return self._backend.catalog_action(operation, revision, **options)
+
+    @endpoint
+    def profile_create(self, payload: dict | None = None):
+        migrate = _field(payload, "migrate", _bool) if "migrate" in payload else False
+        return self._profile_action("migrate" if migrate else "create", payload, patch=not migrate)
+
+    @endpoint
+    def profile_update(self, payload: dict | None = None):
+        return self._profile_action("update", payload, patch=True)
+
+    @endpoint
+    def profile_remove(self, payload: dict | None = None):
+        return self._profile_action("remove", payload)
+
+    @endpoint
+    def switch_profile(self, payload: dict | None = None):
+        return self._profile_action("switch", payload)
 
     @endpoint
     def network_verify(self, payload: dict | None = None):

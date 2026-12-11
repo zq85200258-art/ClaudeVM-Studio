@@ -10,7 +10,7 @@ from backend.adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCanc
 from backend.adapters.hyperv import vm_snapshot
 from backend.adapters.services import service_snapshot
 from backend.api import BackendAPI
-from backend.common import atomic_json, iso_utc
+from backend.common import BackendError, atomic_json, iso_utc, read_json
 from backend.config_store import ConfigStore
 from backend.live_backend import LiveBackend
 from backend.rdp_dock import RdpDock, disconnected_layout
@@ -18,6 +18,11 @@ from backend.rdp_dock import RdpDock, disconnected_layout
 
 class LiveBackendTests(unittest.TestCase):
     def setUp(self):
+        try:
+            __import__("ctypes")
+        except ImportError:
+            # mxc blocks the native extension. Exercise real DACL application on the Windows host.
+            self.enterContext(patch("backend.config_store._restrict_backup"))
         self.base = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         profile = self.base / "profile.json"
         atomic_json(profile, {
@@ -28,6 +33,103 @@ class LiveBackendTests(unittest.TestCase):
         self.store = ConfigStore(profile)
         self.vm_probe = self.enterContext(patch("backend.live_backend.HyperVAdapter.inspect", autospec=True))
         self.vm_probe.side_effect = lambda adapter: vm_snapshot(adapter.config)
+
+    def test_catalog_switch_validates_detach_commit_and_requires_explicit_connect(self):
+        first_id = "00000000-0000-4000-8000-000000000001"
+        second_id = "00000000-0000-4000-8000-000000000002"
+        self.store.save({
+            "vm": {"vm_id": first_id, "credential_ref": "first.xml"},
+            "bridge": {"enabled": False},
+        })
+        self.store.catalog_edit("migrate", 0)
+        self.store.catalog_edit("update", 1, key="default", confirm_binding=True, patch={
+            "account_label": "First account", "identity": {
+                "static_mac": "020000000001", "guest_computer_name": "Desktop-AAAAAAA", "guest_username": "UserOne",
+            },
+        })
+        self.store.catalog_edit("create", 2, key="other", patch={
+            "account_label": "Second account", "profile_name": "Other",
+            "vm": {"vm_id": second_id, "vm_name": "Other VM", "credential_ref": "second.xml", "rdp": {"port": 13390}},
+            "identity": {"static_mac": "020000000002", "guest_computer_name": "Desktop-BBBBBBB", "guest_username": "UserTwo"},
+            "network": {"probe_ports": []},
+        })
+        dock = Mock()
+        dock.connect.return_value = {**disconnected_layout(), "connection_state": 1, "attached": True, "_seq": 6}
+        self.enterContext(patch("backend.live_backend.HyperVAdapter.inventory", return_value=[
+            {"vm_id": first_id, "vm_name": "Example VM", "static_macs": ["020000000001"]},
+            {"vm_id": second_id, "vm_name": "Other VM", "static_macs": ["020000000002"]},
+        ]))
+        with patch.object(LiveBackend, "_work"), patch.object(LiveBackend, "_work_medium"):
+            backend = LiveBackend(self.store, desktop=True, dock=dock)
+        self.addCleanup(backend.close)
+        api = BackendAPI(backend)
+        initial = backend.snapshot()
+        old_epoch = initial["snapshot_epoch"]
+        backend._publish_rdp({**disconnected_layout(), "connection_state": 1, "_seq": 5})
+        request = {"profile_id": "other", "catalog_revision": 3}
+        dock.quiesce.side_effect = BackendError("NATIVE_RDP_FAILED", "test timeout")
+        self.assertEqual(api.switch_profile(request)["error"]["code"], "NATIVE_RDP_FAILED")
+        self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "error")
+        self.assertEqual(self.store.profile_list()["active_profile_id"], "default")
+        dock.quiesce.side_effect = None
+        with patch("backend.config_store.atomic_json", side_effect=OSError("commit unavailable")):
+            self.assertEqual(api.switch_profile(request)["error"]["code"], "CONFIG_WRITE_FAILED")
+        self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "disconnected")
+        self.assertEqual(backend.snapshot()["snapshot_epoch"], old_epoch)
+        self.assertEqual(read_json(self.base / "profile.json")["active_profile_id"], "default")
+
+        old_gen = backend._profile_gen
+        result = api.switch_profile(request)
+        self.assertTrue(result["ok"], result)
+        fresh = result["data"]
+        self.assertNotEqual(fresh["snapshot_epoch"], old_epoch)
+        self.assertEqual(fresh["profile_name"], "Other")
+        self.assertEqual(fresh["vm"]["rdp_state"], "disconnected")
+        self.assertEqual(self.store.profile_list()["catalog_revision"], 3)
+        self.assertEqual(ConfigStore(self.base / "profile.json").profile_list()["active_profile_id"], "other")
+        dock.connect.assert_not_called()
+        backend._publish_rdp({**disconnected_layout(), "connection_state": 1, "_seq": 100}, profile_gen=old_gen)
+        self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "disconnected")
+        for method, payload in (
+            (api.save_config, {"ui": {"theme": "dark"}}),
+            (api.window_fullscreen, {"fullscreen": True}),
+            (api.update_rdp_layout, {"visible": True}),
+        ):
+            self.assertEqual(method({**payload, "expected_snapshot_epoch": old_epoch})["error"]["code"], "PROFILE_CHANGED")
+        with patch("backend.live_backend.HyperVAdapter.power") as power, patch("backend.live_backend.tcp_open", return_value=True):
+            self.assertTrue(api.vm_connect()["ok"])
+        power.assert_called_once_with("start")
+        self.assertEqual(dock.connect.call_args.args[0]["vm_id"], second_id)
+        self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "connected")
+
+    def test_installed_bridge_is_selected_by_profile_pin_and_rejects_route_mismatch(self):
+        self.store.catalog_edit("migrate", 0)
+        profile = self.store.active_profile()
+        profile["bridge"].update(root_dir="bridge", daemon_task_name="FixtureDaemon", locked_dir="locked")
+        profile["network"].update(
+            gateway_task_name="FixtureGateway", gateway_status_path="gateway.json",
+            expected_exit_ip="203.0.113.42", probe_ports=[
+                {"id": "socks", "label": "SOCKS", "host": "localhost", "port": 1080},
+            ],
+        )
+        installed = {
+            "host": {
+                "locked_dir": str(self.base / "locked"),
+                "bridge_root": str(self.base / "bridge"),
+                "daemon_task_name": "\\fixturedaemon",
+            },
+            "gateway": {
+                "enabled": True, "task_name": "\\fixturegateway", "status_file": str(self.base / "gateway.json"),
+                "expected_exit_ip": "203.0.113.42", "expected_country": "US", "trace_url": "",
+                "probe_ports": [{"host": "::ffff:127.0.0.1", "port": 1080}],
+            },
+        }
+        with patch("backend.live_backend.installed_config", return_value=installed) as read:
+            self.assertIs(LiveBackend._read_selected_bridge(profile, self.base, strict=True, enroll=False), installed)
+            read.assert_called_once_with(self.base / "locked" / "bin" / "bridge.config.local.json")
+            profile["network"]["probe_ports"][0]["port"] = 1081
+            with self.assertRaises(BackendError):
+                LiveBackend._read_selected_bridge(profile, self.base, strict=True, enroll=False)
 
     def test_snapshot_stays_fast_while_background_probe_blocks(self):
         entered, release = Event(), Event()
@@ -84,7 +186,7 @@ class LiveBackendTests(unittest.TestCase):
         sampled_at = iso_utc()
 
         def daemon_refresh(_delay):
-            self.assertTrue(backend._blocks["bridge"].locked())
+            self.assertFalse(backend._blocks["bridge"].locked())
             self.assertTrue(request_path.exists())
             atomic_json(status_path, {"official_usage": {
                 "sampled_at": sampled_at,
@@ -94,8 +196,8 @@ class LiveBackendTests(unittest.TestCase):
 
         with (
             patch.object(backend, "_action_lock", None),
-            patch("backend.adapters.bridge.monotonic", side_effect=(0, 0, 2.5)),
-            patch("backend.adapters.bridge.sleep", side_effect=daemon_refresh) as wait,
+            patch("backend.live_backend.monotonic", side_effect=(0, 0, 2.5)),
+            patch("backend.live_backend.sleep", side_effect=daemon_refresh) as wait,
         ):
             response = BackendAPI(backend).bridge_refresh_quota()
 
@@ -480,14 +582,14 @@ class LiveBackendTests(unittest.TestCase):
         entered, release = Event(), Event()
         results = []
 
-        def refresh(adapter):
+        def acknowledge(_delay):
             entered.set()
             release.wait(2)
+            adapter = backend._bridge_adapter
             status = adapter.root / adapter.config["status_file"]
             atomic_json(status, {"official_usage": {"sampled_at": iso_utc(), "five_hour": {"used_percent": 27}}})
-            return adapter.snapshot()
 
-        with patch("backend.live_backend.BridgeAdapter.refresh_quota", autospec=True, side_effect=refresh):
+        with patch("backend.live_backend.sleep", side_effect=acknowledge):
             concurrent = Thread(target=lambda: results.append(backend.bridge_refresh_quota()), daemon=True)
             concurrent.start()
             try:

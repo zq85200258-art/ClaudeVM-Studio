@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, get_ident
+from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
@@ -59,6 +59,57 @@ class RdpDockTests(unittest.TestCase):
                 queued.clear()
                 self.dock._drain_ui()
             return pending.result()
+
+    def test_running_ui_timeout_returns_without_waiting_and_fences_completion(self):
+        running, release, failed = Event(), Event(), Event()
+        self.dock._host = self.host
+        queued = Event()
+        enqueue = self.dock._ui_calls.put_nowait
+        errors = []
+        bounded = []
+
+        def put(item):
+            enqueue(item)
+            queued.set()
+
+        def operation(_form):
+            running.set()
+            release.wait(2)
+            self.host.Visible = True
+
+        def request():
+            try:
+                self.dock._on_ui(operation, lambda: None)
+            except BackendError as exc:
+                errors.append(exc.code)
+                failed.set()
+
+        def unblock():
+            if running.wait(1):
+                bounded.append(failed.wait(0.5))
+            release.set()
+
+        with patch("backend.rdp_dock.UI_TIMEOUT_SEC", 0.05), patch.object(self.dock._ui_calls, "put_nowait", side_effect=put):
+            worker, verifier = Thread(target=request), Thread(target=unblock)
+            worker.start()
+            verifier.start()
+            self.assertTrue(queued.wait(1))
+            self.dock._drain_ui()
+            worker.join(1)
+            verifier.join(1)
+        self.assertEqual(bounded, [True])
+        self.assertEqual(errors, ["NATIVE_RDP_FAILED"])
+        self.assertFalse(self.host.Visible)
+        with self.assertRaises(BackendError):
+            self.dock.update_layout(self.layout)
+        self.host.DetachAndDispose.return_value = SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=False, Result=False)
+        with self.assertRaises(BackendError):
+            self.dock.quiesce()
+        self.assertIsNone(self.dock._host)
+        self.assertTrue(self.dock._tainted)
+        self.dock.quiesce()
+        self.assertFalse(self.dock._tainted)
+        self.assertTrue(self.dock._gate_closed)
 
     def test_connect_uses_exact_signature_and_invokes_ui_thread(self):
         identity = ("", "fixture-" + uuid4().hex, uuid4().hex)
@@ -322,6 +373,8 @@ class RdpDockTests(unittest.TestCase):
         ok_dark = api.window_fullscreen({"fullscreen": True, "dark": True})
         self.assertTrue(ok_dark["ok"])
         fake_backend.window_fullscreen.assert_called_with(True, dark=True)
+        self.assertTrue(api.window_fullscreen({"fullscreen": False, "animate": False})["ok"])
+        fake_backend.window_fullscreen.assert_called_with(False, dark=False, animate=False)
         bad_dark = api.window_fullscreen({"fullscreen": True, "dark": "yes"})
         self.assertFalse(bad_dark["ok"])
         self.assertEqual(bad_dark["error"]["code"], "INVALID_PAYLOAD")

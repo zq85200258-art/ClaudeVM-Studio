@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using MSTSCLib;
 
@@ -1356,7 +1357,7 @@ namespace ClaudeVMNative
             if (s != null) s.NotifyContentReady();
         }
 
-        private static void CancelActiveTransition(long key)
+        public static void CancelActiveTransition(long key)
         {
             FullscreenTransitionSession prev = null;
             lock (TransitionLock)
@@ -1999,8 +2000,13 @@ namespace ClaudeVMNative
             catch { }
         }
 
+        private bool _disconnected;
+        private bool _detaching;
+
         internal void HandleDisconnected(int discReason)
         {
+            ClearPassword();
+            _disconnected = true;
             _sessionWidth = 0;
             _sessionHeight = 0;
             _displayGeneration++;
@@ -2150,35 +2156,91 @@ namespace ClaudeVMNative
             var ns = (IMsRdpClientNonScriptable5)_ax.GetOcx();
             ns.RedirectDynamicDrives = false;
             ns.RedirectDynamicDevices = false;
-            ns.ClearTextPassword = password ?? "";
-
-            _displayGeneration++;
-            _client.Connect();
+            try
+            {
+                ns.ClearTextPassword = password ?? "";
+                _disconnected = false;
+                _displayGeneration++;
+                _client.Connect();
+            }
+            finally
+            {
+                ClearPassword();
+            }
             StripChildBordersAndClip(true);
         }
 
         public void Disconnect()
         {
-            if (_client != null && _client.Connected != 0)
+            try
             {
-                try { _client.Disconnect(); } catch { }
-                _sessionWidth = 0;
-                _sessionHeight = 0;
-                _displayGeneration++;
+                ClearPassword();
+                if (_client != null && _client.Connected != 0)
+                {
+                    _client.Disconnect();
+                    _sessionWidth = 0;
+                    _sessionHeight = 0;
+                    _displayGeneration++;
+                }
+            }
+            catch { }
+            finally { ClearPassword(); }
+        }
+
+        private void ClearPassword()
+        {
+            try
+            {
+                IMsRdpClientNonScriptable5 session = _client as IMsRdpClientNonScriptable5;
+                if (session != null) session.ClearTextPassword = "";
+            }
+            catch { }
+        }
+
+        public async Task<bool> DetachAndDispose(int timeoutMs)
+        {
+            _detaching = true;
+            Stopwatch deadline = Stopwatch.StartNew();
+            timeoutMs = Math.Max(0, timeoutMs);
+            try
+            {
+                Hide();
+                ClearPassword();
+                _disconnected = _client == null || _client.Connected == 0;
+                if (!_disconnected)
+                {
+                    _client.Disconnect();
+                    while (!_disconnected && _client.Connected != 0 && deadline.ElapsedMilliseconds < timeoutMs)
+                    {
+                        // Resume on WinForms STA without blocking disconnect event delivery.
+                        await Task.Delay(15);
+                    }
+                }
+                return deadline.ElapsedMilliseconds <= timeoutMs &&
+                    (_disconnected || _client == null || _client.Connected == 0);
+            }
+            finally
+            {
+                ClearPassword();
+                _client = null;
+                try
+                {
+                    if (Parent != null) Parent.Controls.Remove(this);
+                }
+                finally
+                {
+                    try { if (_ax != null) _ax.Dispose(); }
+                    finally { Dispose(); }
+                }
             }
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _client != null)
+            if (disposing && !_detaching && _client != null)
             {
                 try { Disconnect(); } catch { }
-                try
-                {
-                    IMsRdpClientNonScriptable5 session = _client as IMsRdpClientNonScriptable5;
-                    if (session != null) session.ClearTextPassword = "";
-                }
-                catch { }
+                ClearPassword();
                 _client = null;
             }
             base.Dispose(disposing);

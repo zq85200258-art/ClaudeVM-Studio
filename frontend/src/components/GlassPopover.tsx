@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { SPRING_POPOVER } from '../utils/springs';
@@ -31,6 +31,13 @@ interface PopoverCoords {
 
 const VIEWPORT_PAD = 14;
 
+interface PopoverLease {
+  ready: Promise<boolean>;
+  release: () => void;
+}
+
+export const NativePopoverContext = createContext<(() => PopoverLease) | null>(null);
+
 export function GlassPopover({
   open,
   anchorRef,
@@ -48,6 +55,37 @@ export function GlassPopover({
   children,
 }: GlassPopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const acquire = useContext(NativePopoverContext);
+  const leaseRef = useRef<PopoverLease | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const release = useCallback(() => {
+    leaseRef.current?.release();
+    leaseRef.current = null;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setAcknowledged(false);
+      if (!panelRef.current) release();
+      return;
+    }
+    if (!acquire) return;
+    release();
+    const lease = acquire();
+    leaseRef.current = lease;
+    let current = true;
+    void lease.ready.then((ready) => {
+      if (!current) return;
+      if (ready) setAcknowledged(true);
+      else onCloseRef.current();
+    });
+    return () => { current = false; };
+  }, [acquire, open, release]);
+
+  useLayoutEffect(() => release, [release]);
+  const show = open && (!acquire || acknowledged);
   const [coords, setCoords] = useState<PopoverCoords>({
     top: 0,
     left: 0,
@@ -106,17 +144,17 @@ export function GlassPopover({
   }, [align, getAnchor, maxWidth, offset, placement, width]);
 
   useLayoutEffect(() => {
-    if (!open) {
+    if (!show) {
       setCoords((prev) => (prev.ready ? { ...prev, ready: false } : prev));
       return;
     }
     recompute();
     const raf = window.requestAnimationFrame(recompute);
     return () => window.cancelAnimationFrame(raf);
-  }, [open, recompute]);
+  }, [show, recompute]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!show) return;
     const onResizeOrScroll = () => recompute();
     window.addEventListener('resize', onResizeOrScroll);
     window.addEventListener('scroll', onResizeOrScroll, true);
@@ -130,7 +168,7 @@ export function GlassPopover({
       window.removeEventListener('scroll', onResizeOrScroll, true);
       ro?.disconnect();
     };
-  }, [open, recompute]);
+  }, [show, recompute]);
 
   useEffect(() => {
     if (!open) return;
@@ -162,8 +200,8 @@ export function GlassPopover({
   const originY = coords.side === 'bottom' ? '0px' : '100%';
 
   return createPortal(
-    <AnimatePresence>
-      {open && (
+    <AnimatePresence onExitComplete={() => { if (!open) release(); }}>
+      {show && (
         <motion.div
           ref={panelRef}
           role={role}

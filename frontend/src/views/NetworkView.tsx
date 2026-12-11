@@ -30,6 +30,7 @@ import type {
   CockpitSnapshot,
   CompanionServiceConfig,
   EditableConfig,
+  ProfileCatalog,
   PortConfigItem,
 } from '../types/api';
 import {
@@ -43,11 +44,13 @@ type ConfigEditorMode = 'ai' | 'form' | 'json';
 interface NetworkViewProps {
   snapshot: CockpitSnapshot;
   config: EditableConfig | null;
+  catalog: ProfileCatalog | null;
+  snapshotEpoch: string;
   pendingAction: string | null;
   onVerifyNetwork: () => void;
   onRestartGateway: () => void;
   onServiceAction: (id: string, action: 'inspect' | 'start' | 'stop') => void;
-  onSaveConfig: (patch: Partial<EditableConfig>, message: string) => Promise<void>;
+  onSaveConfig: (patch: Partial<EditableConfig>, message: string, epoch: string) => Promise<boolean>;
   onCopyText: (text: string, label: string) => void;
 }
 
@@ -60,14 +63,18 @@ const EDITOR_MODE_OPTIONS: ReadonlyArray<{ value: ConfigEditorMode; label: React
 export function NetworkView({
   snapshot,
   config,
+  catalog,
+  snapshotEpoch,
   pendingAction,
   onVerifyNetwork,
   onRestartGateway,
   onServiceAction,
-  onSaveConfig,
+  onSaveConfig: saveConfig,
   onCopyText,
 }: NetworkViewProps) {
   const { network, companion_services } = snapshot;
+  const onSaveConfig = (patch: Partial<EditableConfig>, message: string) => saveConfig(patch, message, snapshotEpoch);
+  const sharedGateway = catalog?.warnings.includes('Restarting a shared gateway affects its profiles.');
   const lastChecked = Date.parse(network.last_checked_at);
 
   // Default to "AI-assisted fill" as requested
@@ -278,7 +285,9 @@ export function NetworkView({
               <RefreshCw size={14} className={isVerifying ? 'spin' : undefined} />
               <span>{isVerifying ? '核验中…' : '立即核验出口'}</span>
             </button>
-            <button type="button" className="btn" onClick={onRestartGateway} disabled={isRestartingGw}>
+            <button type="button" className="btn" onClick={() => {
+              if (!sharedGateway || window.confirm('重启共享网关会影响使用它的所有工作区。继续重启？')) onRestartGateway();
+            }} disabled={isRestartingGw}>
               <RotateCcw size={14} className={isRestartingGw ? 'spin' : undefined} />
               <span>{isRestartingGw ? '重启中…' : '重启网关'}</span>
             </button>
@@ -467,7 +476,7 @@ export function NetworkView({
                   if (!aiValidation?.parsed) return;
                   setAiBubbleOpen(false);
                   void onSaveConfig(aiValidation.parsed, '已应用 AI 生成的配置并保存至 config.local.json').then(
-                    () => setAiRawText('')
+                    (saved) => { if (saved) setAiRawText(''); }
                   );
                 }}
               >
@@ -585,7 +594,7 @@ export function NetworkView({
                         onClick={() => {
                           setAiBubbleOpen(false);
                           void onSaveConfig(aiValidation.parsed!, '已应用 AI 生成的配置并保存至 config.local.json').then(
-                            () => setAiRawText('')
+                            (saved) => { if (saved) setAiRawText(''); }
                           );
                         }}
                       >
@@ -630,7 +639,7 @@ export function NetworkView({
                 />
               </div>
               <div className="field">
-                <label>预期落地出口 IPv4</label>
+                <label>预期落地出口 IPv4 / IPv6</label>
                 <input
                   className="glass-input mono"
                   value={formDraft.network.expected_exit_ip}

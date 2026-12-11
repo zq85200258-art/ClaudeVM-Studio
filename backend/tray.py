@@ -240,8 +240,8 @@ class StudioTray:
         args.Cancel = True
         dock = getattr(self._backend, "dock", None)
         with suppress(Exception):
-            if getattr(dock, "is_fullscreen", lambda: False)():
-                dock.set_fullscreen(False)
+            if dock is not None:
+                dock.set_fullscreen(False, animate=False)
         self._was_maximized = form.WindowState == self._window_state.Maximized
         form.Hide()
         self._set_visible(False)

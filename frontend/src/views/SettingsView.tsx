@@ -1,10 +1,13 @@
-import { useState } from 'react';
-import { Cpu, Lock, Palette, ShieldCheck } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Cpu, Layers2, Lock, Palette, ShieldCheck } from 'lucide-react';
 import { motion } from 'motion/react';
 import { AppearanceControls } from '../components/AppearanceControls';
 import { ConfirmPopover } from '../components/GlassPopover';
 import { GlassSegmented } from '../components/GlassSegmented';
-import type { AppearanceSettings, CockpitSnapshot, MemoryPreset, ThemeMode, TransportKind } from '../types/api';
+import { bridgeClient } from '../services/bridge';
+import type { AppearanceSettings, CatalogAction, CockpitSnapshot, MemoryPreset, ProfileCatalog,
+  ProfileDefinition, ThemeMode, TransportKind } from '../types/api';
+import { hasPlaintextConfigFields } from '../utils/configAi';
 import { SPRING_SURFACE } from '../utils/springs';
 
 interface SettingsViewProps {
@@ -12,6 +15,8 @@ interface SettingsViewProps {
   appearance: AppearanceSettings;
   transport: TransportKind;
   pendingAction: string | null;
+  catalog: ProfileCatalog | null;
+  onCatalogAction: (action: CatalogAction, payload: Record<string, unknown>, revision: number) => Promise<boolean>;
   onChangeAppearance: (next: AppearanceSettings) => void;
   onApplyMemoryPreset: (presetId: string) => void;
   onToggleClipboard: (enabled: boolean) => void;
@@ -22,11 +27,133 @@ const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'dark', label: '深色外观' },
 ];
 
+const NEW_PROFILE = {
+  profile_name: '',
+  account_label: '',
+  vm: { vm_name: '', vm_id: '', credential_ref: '', rdp: { host: '192.168.0.20', port: 3389 } },
+  identity: { vm_id: '', static_mac: '', guest_computer_name: '', guest_username: '', expected_timezone_id: '' },
+  network: { probe_ports: [], expected_exit_ip: '', expected_country: '' },
+  bridge: { enabled: false, root_dir: '', daemon_task_name: '', locked_dir: '' },
+};
+
+function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
+  SettingsViewProps, 'catalog' | 'pendingAction' | 'onCatalogAction'
+>) {
+  const [draft, setDraft] = useState<{
+    id: string; text: string; revision: number; original?: ProfileDefinition;
+  } | null>(null);
+  const [error, setError] = useState('');
+  const readId = useRef(0);
+  if (!catalog) return null;
+  const legacy = catalog.schema_version === '1.1';
+  const busy = pendingAction !== null;
+
+  const openEditor = async (id: string) => {
+    const request = ++readId.current;
+    setError('');
+    try {
+      const detail = await bridgeClient.getProfileCatalog(id);
+      if (request !== readId.current || !detail.profile) return;
+      setDraft({ id, revision: detail.catalog_revision, original: detail.profile,
+        text: JSON.stringify(detail.profile, null, 2) });
+    } catch (err) {
+      if (request === readId.current) setError(err instanceof Error ? err.message : '读取绑定失败');
+    }
+  };
+
+  const save = async () => {
+    if (!draft) return;
+    setError('');
+    let profile: Partial<ProfileDefinition>;
+    try {
+      profile = JSON.parse(draft.text);
+      if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error();
+    } catch {
+      setError('请填写有效的 JSON 对象。');
+      return;
+    }
+    if (hasPlaintextConfigFields(profile)) {
+      setError('请使用凭据文件引用，移除明文密钥字段。');
+      return;
+    }
+    const original = draft.original;
+    const confirmBinding = Boolean(original && (
+      (profile.identity && Object.entries(profile.identity).some(([key, value]) =>
+        value !== original.identity[key as keyof ProfileDefinition['identity']]))
+      || (profile.vm && (['provider', 'vm_id', 'vm_name', 'computer_name'] as const).some((key) =>
+        profile.vm?.[key] !== undefined && profile.vm[key] !== original.vm[key]))
+    ));
+    if (confirmBinding && !window.confirm('确认修改此工作区的虚拟机或身份绑定？')) return;
+    const saved = await onCatalogAction(original ? 'profile_update' : 'profile_create',
+      { profile_id: draft.id, profile, confirm_binding: confirmBinding }, draft.revision);
+    if (saved) setDraft(null);
+  };
+
+  return (
+    <section className="glass-surface glass-card profile-settings">
+      <div className="card-head">
+        <div className="card-title"><Layers2 size={17} color="var(--accent)" /> 工作区</div>
+        {legacy ? (
+          <button type="button" className="btn btn-sm" disabled={busy}
+            onClick={() => void onCatalogAction('profile_create', { migrate: true }, catalog.catalog_revision)}>
+            启用多工作区
+          </button>
+        ) : (
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => {
+            ++readId.current;
+            setError('');
+            setDraft({ id: '', revision: catalog.catalog_revision, text: JSON.stringify(NEW_PROFILE, null, 2) });
+          }}>新建</button>
+        )}
+      </div>
+      {!legacy && catalog.profiles.map((profile) => {
+        const active = profile.id === catalog.active_profile_id;
+        return (
+          <div className="profile-entry" key={profile.id}>
+            <div>
+              <strong>{profile.profile_name}</strong>
+              <small>{profile.id}{profile.account_label ? ' · ' + profile.account_label : ''}{active ? ' · 当前' : ''}</small>
+            </div>
+            <button type="button" className="btn btn-sm" disabled={busy}
+              onClick={() => void openEditor(profile.id)}>编辑</button>
+            <button type="button" className="btn btn-sm" disabled={busy || active} onClick={() => {
+              if (window.confirm('从目录移除工作区“' + profile.profile_name + '”？虚拟机和文件会保留。')) {
+                void onCatalogAction('profile_remove', { profile_id: profile.id }, catalog.catalog_revision);
+              }
+            }}>移除</button>
+          </div>
+        );
+      })}
+      {legacy && <p className="profile-hint">启用后会保留现有工作区，并备份已保存的 1.1 配置。添加第二个工作区前，请登记现有工作区的账号和身份绑定。</p>}
+      {catalog.warnings.map((warning) => <p className="profile-hint" key={warning}>{warning}</p>)}
+      {draft && (
+        <div className="profile-editor">
+          {!draft.original && <label>工作区 ID
+            <input value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })}
+              placeholder="workspace-2" maxLength={64} disabled={busy} />
+          </label>}
+          <label>工作区配置
+            <textarea value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+              spellCheck={false} rows={16} disabled={busy} />
+          </label>
+          <div className="profile-editor-actions">
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setDraft(null)}>取消</button>
+            <button type="button" className="btn btn-sm" disabled={busy || !draft.id} onClick={() => void save()}>保存</button>
+          </div>
+        </div>
+      )}
+      {error && <p role="alert" className="profile-hint">{error}</p>}
+    </section>
+  );
+}
+
 export function SettingsView({
   snapshot,
   appearance,
   transport,
   pendingAction,
+  catalog,
+  onCatalogAction,
   onChangeAppearance,
   onApplyMemoryPreset,
   onToggleClipboard,
@@ -39,6 +166,7 @@ export function SettingsView({
   return (
     <div className="view-scroll">
       <div className="card-grid">
+        <ProfileSettings catalog={catalog} pendingAction={pendingAction} onCatalogAction={onCatalogAction} />
         <section className="glass-surface glass-card">
           <div className="card-head">
             <div className="card-title">

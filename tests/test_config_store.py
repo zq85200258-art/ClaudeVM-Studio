@@ -5,6 +5,7 @@ import stat
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -13,7 +14,7 @@ from backend.common import (
     MAX_JSON_BYTES, ROOT, BackendError, atomic_json, is_unsafe_path_str, read_json,
     read_telemetry, reject_reparse_chain,
 )
-from backend.config_store import SAMPLING_DEFAULTS, ConfigStore, command, identifier, profile_id, trace_url, validate_profile
+from backend.config_store import SAMPLING_DEFAULTS, ConfigStore, _disk_lock, command, identifier, merge, profile_id, trace_url, validate_profile
 
 
 class ConfigStoreTests(unittest.TestCase):
@@ -21,6 +22,11 @@ class ConfigStoreTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         self.example = self.root / "config.example.json"
         self.example.write_bytes((ROOT / self.example.name).read_bytes())
+        try:
+            __import__("ctypes")
+        except ImportError:
+            # mxc blocks the native extension. Exercise real DACL application on the Windows host.
+            self.enterContext(patch("backend.config_store._restrict_backup"))
         self.before = self.example.read_bytes()
         self.local = self.root / "config.local.json"
         self.enterContext(patch.dict(os.environ, {"APPDATA": str(self.root / "appdata")}))
@@ -50,6 +56,111 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(self.example.read_bytes(), self.before)
         self.assertEqual(list(self.root.glob("*.tmp")), [])
         self.assertEqual(ConfigStore(root=self.root).current()[0], updated)
+
+    def test_migration_backs_up_exact_bytes_across_failed_publish_and_reupgrade(self):
+        raw = b'\xef\xbb\xbf{\r\n "profile_name": "Legacy", "network": {"gateway_status_path": "gateway.json"}\r\n}\r\n'
+        self.local.write_bytes(raw)
+        store = ConfigStore(root=self.root)
+        self.assertFalse(store.is_catalog)
+        self.assertEqual(self.local.read_bytes(), raw)
+        lock = self.local.with_name(self.local.name + ".lock")
+        with patch("backend.config_store.atomic_json", side_effect=OSError("interrupted before replace")):
+            with self.assertRaises(BackendError) as failed:
+                store.catalog_edit("migrate", 0)
+        self.assertEqual(failed.exception.code, "CONFIG_WRITE_FAILED")
+        self.assertEqual(self.local.read_bytes(), raw)
+        self.assertTrue(lock.exists())
+        self.assertFalse(store.is_catalog)
+        backups = set(self.root.glob(self.local.name + ".v1.1.*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertTrue(store.catalog_edit("migrate", 0))
+        restored = ConfigStore(root=self.root)
+        self.assertTrue(restored.is_catalog)
+        self.assertEqual(restored.current()[0]["network"]["gateway_status_path"], "gateway.json")
+        self.assertEqual([p["id"] for p in restored.current()[0]["vm"]["memory_presets_mb"]],
+                         ["light", "balanced", "heavy"])
+        self.local.write_bytes(raw)
+        self.assertTrue(ConfigStore(root=self.root).catalog_edit("migrate", 0))
+        new_backups = set(self.root.glob(self.local.name + ".v1.1.*.bak"))
+        self.assertTrue(backups < new_backups)
+        self.assertEqual(len(new_backups), 3)
+        self.assertTrue(all(path.read_bytes() == raw for path in new_backups))
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_two_writers_cas_and_cosmetic_reload_for_structural_action(self):
+        first = ConfigStore(root=self.root)
+        stale = ConfigStore(root=self.root)
+        first.save({"profile_name": "First writer"})
+        with self.assertRaises(BackendError) as conflict:
+            stale.save({"profile_name": "Second writer"})
+        self.assertEqual(conflict.exception.code, "CONFIG_CONFLICT")
+        first.catalog_edit("migrate", 0)
+        second = ConfigStore(root=self.root)
+        first.save({"ui": {"theme": "dark"}})
+        second.catalog_edit("create", 1, key="other", patch={
+            "vm": {"vm_name": "Other VM", "rdp": {"port": 13390}},
+            "network": {"probe_ports": []},
+        })
+        self.assertEqual(second.current()[0]["ui"]["theme"], "dark")
+        self.assertEqual(second.profile_list()["catalog_revision"], 2)
+        with self.assertRaises(BackendError) as conflict:
+            first.catalog_edit("create", 1, key="third", patch={})
+        self.assertEqual(conflict.exception.code, "PROFILE_CHANGED")
+
+    def test_sibling_lock_bounds_a_competing_writer_and_remains_in_place(self):
+        store = ConfigStore(root=self.root)
+        held, release = Event(), Event()
+
+        def owner():
+            with _disk_lock(self.local):
+                held.set()
+                release.wait(2)
+
+        worker = Thread(target=owner)
+        worker.start()
+        try:
+            self.assertTrue(held.wait(1))
+            with patch("backend.config_store.monotonic", side_effect=(0, 2)):
+                with self.assertRaises(BackendError) as conflict:
+                    store.save({"profile_name": "Contender"})
+            self.assertEqual(conflict.exception.code, "CONFIG_CONFLICT")
+            self.assertFalse(self.local.exists())
+        finally:
+            release.set()
+            worker.join(2)
+        lock = self.local.with_name(self.local.name + ".lock")
+        before = lock.stat()
+        self.assertEqual(store.save({"profile_name": "Later"})["profile_name"], "Later")
+        self.assertEqual(lock.stat().st_ino, before.st_ino)
+
+    def test_catalog_collision_rules_and_allowed_sharing(self):
+        store = ConfigStore(root=self.root, mock=True)
+        store.save({
+            "network": {"expected_exit_ip": "203.0.113.10", "gateway_task_name": "FixtureGateway"},
+            "vm": {"credential_ref": "first.xml"},
+        })
+        store.catalog_edit("migrate", 0)
+        distinct = {
+            "account_label": "Second",
+            "vm": {"vm_name": "Other VM", "credential_ref": "second.xml", "rdp": {"port": 13390}},
+            "network": {"expected_exit_ip": "203.0.113.20", "gateway_task_name": "\\fixturegateway",
+                        "probe_ports": [{"id": "socks", "label": "SOCKS", "host": "localhost", "port": 1081}]},
+        }
+        for override in (
+            {"vm": {"rdp": {"port": 13389}}},
+            {"vm": {"vm_name": "EXAMPLE VM"}},
+            {"vm": {"credential_ref": "FIRST.xml"}},
+            {"network": {"expected_exit_ip": "::ffff:203.0.113.10"}},
+            {"network": {"probe_ports": [{"id": "socks", "label": "SOCKS", "host": "::", "port": 1080}]}},
+        ):
+            with self.subTest(override=override), self.assertRaises(BackendError):
+                store.catalog_edit("create", 1, key="other", patch=merge(distinct, override))
+        store.catalog_edit("create", 1, key="other", patch=distinct)
+        self.assertEqual(len(store.profile_list()["warnings"]), 2)
+        store.catalog_edit("update", 2, key="other", patch={"bridge": {"plan": {"label": "Custom"}}})
+        self.assertEqual(store.profile_list()["catalog_revision"], 2)
+        store.catalog_edit("switch", 2, key="other")
+        self.assertEqual(store.profile_list()["catalog_revision"], 2)
 
     def test_sampling_merges_legacy_and_partial_profiles_and_round_trips(self):
         defaults = read_json(self.example)

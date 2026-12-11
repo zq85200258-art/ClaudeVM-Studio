@@ -61,7 +61,7 @@
     {
       "id": "example-service",
       "name": "Companion Proxy Service",
-      "description": "Optional user-defined local service slot (configure in config.local.json)",
+      "description": "Optional local service shared across workspaces (configure in config.local.json)",
       "enabled": false,
       "probe_host": "127.0.0.1",
       "probe_port": 0,

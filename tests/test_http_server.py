@@ -92,6 +92,23 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "snapshot", cursor, headers={"Origin": "https://example.invalid"})[0], 403)
         self.assertEqual(self.request("POST", "actions/get_snapshot_delta", cursor)[0], 404)
 
+    def test_profile_actions_share_http_allowlist_and_rotate_epoch(self):
+        _, _, old = self.request("GET", "snapshot")
+        _, _, migrated = self.request("POST", "actions/profile_create", {"migrate": True, "catalog_revision": 0})
+        self.assertTrue(migrated["ok"], migrated)
+        code, _, catalog = self.request("POST", "actions/profile_list", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(catalog["data"]["catalog_revision"], 1)
+        _, _, stale = self.request("POST", "actions/update_rdp_layout", {
+            "hidden": True, "require_hidden_ack": True, "expected_snapshot_epoch": old["data"]["snapshot_epoch"],
+        })
+        self.assertEqual(stale["error"]["code"], "PROFILE_CHANGED")
+        _, _, current = self.request("GET", "snapshot")
+        _, _, hidden = self.request("POST", "actions/update_rdp_layout", {
+            "hidden": True, "require_hidden_ack": True, "expected_snapshot_epoch": current["data"]["snapshot_epoch"],
+        })
+        self.assertTrue(hidden["data"]["hidden_ack"])
+
     def test_cors_preflight_echoes_exact_allowlist(self):
         for origin in ("http://localhost:5173", f"http://{LOOPBACK}:5173", "https://example.invalid"):
             with self.subTest(origin=origin):
