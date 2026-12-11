@@ -5,11 +5,16 @@ import type {
   PlanSettingsPayload,
   RdpLayoutPayload,
   RdpLayoutResult,
+  RevisionedSnapshot,
+  SnapshotCursor,
+  SnapshotDelta,
+  SnapshotSection,
   TransportKind,
 } from '../types/api';
 
 declare global {
   interface Window {
+    chrome?: { webview?: EventTarget };
     pywebview?: {
       api?: Record<string, (payload?: unknown) => Promise<ApiEnvelope<unknown>>>;
     };
@@ -17,6 +22,28 @@ declare global {
 }
 
 const DEV_HTTP_BASE = import.meta.env.VITE_BACKEND_URL || 'http://127.0.0.1:18790';
+
+export const SNAPSHOT_SECTIONS = [
+  'mode', 'profile_name', 'vm', 'network', 'bridge', 'companion_services', 'config_summary',
+] as const satisfies readonly SnapshotSection[];
+
+export function snapshotCursor({ snapshot_epoch, snapshot_rev, revisions }: SnapshotCursor): SnapshotCursor {
+  return { snapshot_epoch, snapshot_rev, revisions };
+}
+
+function clockSeconds(anchor: string | null, fallback: number, now: number, direction: number): number {
+  const stamp = anchor ? Date.parse(anchor) : NaN;
+  if (Number.isFinite(stamp)) return Math.max(0, (now - stamp) * direction / 1000);
+  return Number.isFinite(fallback) ? Math.max(0, fallback) : 0;
+}
+
+export function elapsedSeconds(anchor: string | null, fallback: number, now: number): number {
+  return clockSeconds(anchor, fallback, now, 1);
+}
+
+export function remainingSeconds(anchor: string | null, fallback: number, now: number): number {
+  return Math.ceil(clockSeconds(anchor, fallback, now, -1));
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -116,6 +143,7 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       name: cfg.vm.vm_name,
       state: 'Running',
       uptime_sec: 5420,
+      uptime_started_at: futureIso(-5420 / 3600),
       cpu_count: 4,
       dynamic_memory: true,
       memory_assigned_mb: 4096,
@@ -152,6 +180,7 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       daemon_healthy: true,
       daemon_stale: false,
       heartbeat_age_sec: 2.1,
+      heartbeat_at: futureIso(-2.1 / 3600),
       guest_claude_installed: true,
       guest_claude_logged_in: true,
       default_model: cfg.bridge.default_model,
@@ -181,6 +210,7 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
           cooldown_min_sec: 20,
           cooldown_max_sec: 35,
           cooldown_remaining_sec: 0,
+          cooldown_until: null,
         },
       },
       circuit_breaker: {
@@ -216,89 +246,135 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
   };
 }
 
+export interface SnapshotResponse<T> {
+  generation: number;
+  transport: TransportKind;
+  data: T;
+}
+
+function requireData<T>(envelope: ApiEnvelope<T>, message: string): T {
+  if (envelope.ok && envelope.data !== null) return envelope.data;
+  throw new Error(envelope.error?.message || message);
+}
+
 class StudioBridgeClient {
   private mockConfig: EditableConfig = createInitialMockConfig();
   private mockState: CockpitSnapshot = createInitialMock(this.mockConfig);
-  private transport: TransportKind = 'mock';
-  private httpProbePromise: Promise<boolean> | null = null;
-  private httpAvailable = false;
+  private mockCursor: SnapshotCursor = {
+    snapshot_epoch: `mock-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    snapshot_rev: 0,
+    revisions: { mode: 0, profile_name: 0, vm: 0, network: 0, bridge: 0, companion_services: 0, config_summary: 0 },
+  };
+  private mockSemantics = this.mockSectionValues();
+  private transport: TransportKind | null = null;
+  private generation = 0;
+  private startup: Promise<SnapshotResponse<RevisionedSnapshot>> | null = null;
 
-  getTransport(): TransportKind {
-    return this.transport;
+  getTransportGeneration(): number {
+    if (window.pywebview?.api?.get_snapshot) this.bind('pywebview');
+    return this.generation;
   }
 
-  private hasPywebview(): boolean {
-    return typeof window !== 'undefined' && Boolean(window.pywebview?.api?.get_snapshot);
+  private bind(transport: TransportKind): void {
+    if (this.transport === transport) return;
+    if (this.transport !== null) this.startup = null;
+    this.transport = transport;
+    this.generation += 1;
   }
 
-  private async ensureHttpProbed(): Promise<boolean> {
-    if (this.hasPywebview()) return false;
-    // Only auto-probe HTTP dev backend when explicitly enabled via ?backend=http or VITE_BACKEND_URL
-    const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-    const explicitHttp = Boolean(import.meta.env.VITE_BACKEND_URL) || params?.get('backend') === 'http';
-    if (!explicitHttp) return false;
+  private async callHttp<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<ApiEnvelope<T>> {
+    const response = await fetch(`${DEV_HTTP_BASE}/api/v1/${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
+    return (await response.json()) as ApiEnvelope<T>;
+  }
 
-    if (!this.httpProbePromise) {
-      this.httpProbePromise = (async () => {
-        try {
-          const ctrl = new AbortController();
-          const timer = window.setTimeout(() => ctrl.abort(), 900);
-          const res = await fetch(`${DEV_HTTP_BASE}/api/v1/snapshot`, { signal: ctrl.signal });
-          window.clearTimeout(timer);
-          this.httpAvailable = res.ok;
-          return res.ok;
-        } catch {
-          this.httpAvailable = false;
-          return false;
+  private async callDesktop<T>(method: string, payload?: unknown): Promise<ApiEnvelope<T>> {
+    const call = window.pywebview?.api?.[method];
+    if (!call) throw new Error('桌面接口尚未就绪');
+    return (await (payload === undefined ? call() : call(payload))) as ApiEnvelope<T>;
+  }
+
+  getSnapshot(): Promise<SnapshotResponse<RevisionedSnapshot>> {
+    this.getTransportGeneration();
+    if (this.startup) return this.startup;
+    const request = this.readInitialSnapshot();
+    this.startup = request;
+    const clear = () => {
+      if (this.startup === request) this.startup = null;
+    };
+    void request.then(clear, clear);
+    return request;
+  }
+
+  private async readInitialSnapshot(): Promise<SnapshotResponse<RevisionedSnapshot>> {
+    if (!this.transport && (window.location.hash === '#studio-desktop' || window.chrome?.webview)) {
+      await new Promise<void>((resolve) => window.addEventListener('pywebviewready', () => resolve(), { once: true }));
+      this.getTransportGeneration();
+      if (!this.transport) throw new Error('桌面接口尚未就绪');
+    }
+
+    const httpRequested = import.meta.env.VITE_BACKEND_URL || new URLSearchParams(window.location.search).get('backend') === 'http';
+    if (!this.transport && httpRequested) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 900);
+      try {
+        const response = await this.callHttp<RevisionedSnapshot>('snapshot', undefined, controller.signal);
+        this.getTransportGeneration();
+        if (!this.transport && response.ok && response.data) {
+          this.bind('http');
+          return { generation: this.generation, transport: 'http', data: response.data };
         }
-      })();
+      } catch {
+        this.getTransportGeneration();
+      } finally {
+        window.clearTimeout(timer);
+      }
     }
-    return this.httpProbePromise;
+
+    if (!this.transport) this.bind('mock');
+    const generation = this.generation;
+    const transport = this.transport ?? 'mock';
+    const data = transport === 'mock'
+      ? this.fullMockSnapshot()
+      : requireData(
+        transport === 'http'
+          ? await this.callHttp<RevisionedSnapshot>('snapshot')
+          : await this.callDesktop<RevisionedSnapshot>('get_snapshot'),
+        '读取状态快照失败',
+      );
+    return { generation, transport, data };
   }
 
-  private async callHttp<T>(path: string, method: 'GET' | 'POST', body?: unknown): Promise<ApiEnvelope<T> | null> {
-    if (!(await this.ensureHttpProbed()) || !this.httpAvailable) return null;
-    try {
-      const res = await fetch(`${DEV_HTTP_BASE}${path}`, {
-        method,
-        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
-      if (!res.ok) return null;
-      this.transport = 'http';
-      return (await res.json()) as ApiEnvelope<T>;
-    } catch {
-      return null;
+  async getSnapshotDelta(cursor: SnapshotCursor, expectedGeneration: number): Promise<SnapshotResponse<SnapshotDelta>> {
+    const generation = this.getTransportGeneration();
+    const transport = this.transport;
+    if (!transport || generation !== expectedGeneration) {
+      const response = await this.getSnapshot();
+      return { ...response, data: { full: true, snapshot: response.data } };
     }
-  }
-
-  async getSnapshot(): Promise<CockpitSnapshot> {
-    if (this.hasPywebview()) {
-      this.transport = 'pywebview';
-      const env = (await window.pywebview!.api!.get_snapshot()) as ApiEnvelope<CockpitSnapshot>;
-      if (env.ok && env.data) return env.data;
-      throw new Error(env.error?.message || '读取状态快照失败');
-    }
-
-    const httpEnv = await this.callHttp<CockpitSnapshot>('/api/v1/snapshot', 'GET');
-    if (httpEnv?.ok && httpEnv.data) return httpEnv.data;
-
-    this.transport = 'mock';
-    this.mockState.bridge.heartbeat_age_sec = Number((1.1 + Math.random() * 3.8).toFixed(1));
-    if (this.mockState.vm.state === 'Running') {
-      this.mockState.vm.uptime_sec += 5;
-    }
-    return structuredClone(this.mockState);
+    const data = transport === 'mock'
+      ? this.mockDelta(cursor)
+      : requireData(
+        transport === 'http'
+          ? await this.callHttp<SnapshotDelta>('snapshot', cursor)
+          : await this.callDesktop<SnapshotDelta>('get_snapshot_delta', cursor),
+        '读取状态更新失败',
+      );
+    return { generation, transport, data };
   }
 
   async getConfig(): Promise<EditableConfig> {
-    if (this.hasPywebview() && window.pywebview?.api?.get_config) {
-      const env = (await window.pywebview.api.get_config()) as ApiEnvelope<EditableConfig>;
-      if (env.ok && env.data) return env.data;
+    this.getTransportGeneration();
+    if (this.transport === 'pywebview') {
+      return requireData(await this.callDesktop<EditableConfig>('get_config'), '读取配置失败');
     }
-    const httpEnv = await this.callHttp<EditableConfig>('/api/v1/config', 'GET');
-    if (httpEnv?.ok && httpEnv.data) return httpEnv.data;
-
+    if (this.transport === 'http') {
+      return requireData(await this.callHttp<EditableConfig>('config'), '读取配置失败');
+    }
     return structuredClone(this.mockConfig);
   }
 
@@ -314,21 +390,26 @@ class StudioBridgeClient {
   }
 
   async callAction<T = unknown>(name: string, payload?: Record<string, unknown>): Promise<ApiEnvelope<T>> {
-    if (this.hasPywebview() && window.pywebview?.api?.[name]) {
-      this.transport = 'pywebview';
-      const fn = window.pywebview.api[name];
-      return (await (payload !== undefined ? fn(payload) : fn())) as ApiEnvelope<T>;
-    }
+    try {
+      if (!this.transport) await this.getSnapshot();
+      const generation = this.getTransportGeneration();
+      if (this.transport === 'pywebview') return await this.callDesktop<T>(name, payload);
+      if (this.transport === 'http') return await this.callHttp<T>(`actions/${name}`, payload ?? {});
 
-    const httpEnv = await this.callHttp<T>(`/api/v1/actions/${name}`, 'POST', payload ?? {});
-    if (httpEnv) return httpEnv;
-
-    this.transport = 'mock';
-    // Gentle delay so tactile button loading states are visible in preview
-    if (name !== 'update_rdp_layout') {
-      await new Promise((r) => window.setTimeout(r, 240));
+      // Keep the preview's loading state visible.
+      if (name !== 'update_rdp_layout') await new Promise((r) => window.setTimeout(r, 240));
+      if (generation !== this.getTransportGeneration()) throw new Error('连接已切换，请重试');
+      const response = this.handleMockAction<T>(name, payload ?? {});
+      this.commitMock();
+      return response;
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        error: { code: 'TRANSPORT_ERROR', message: err instanceof Error ? err.message : '连接失败' },
+        timestamp: nowIso(),
+      };
     }
-    return this.handleMockAction<T>(name, payload ?? {});
   }
 
   async setWindowFullscreen(fullscreen: boolean, dark?: boolean): Promise<ApiEnvelope<{ fullscreen: boolean }>> {
@@ -352,6 +433,96 @@ class StudioBridgeClient {
     };
   }
 
+  private mockSectionValues(): string[] {
+    const { vm, bridge } = this.mockState;
+    const guard = bridge.quota.local_guard;
+    const values = {
+      ...this.mockState,
+      vm: { ...vm, uptime_sec: 0 },
+      bridge: {
+        ...bridge,
+        heartbeat_age_sec: 0,
+        quota: {
+          ...bridge.quota,
+          local_guard: { ...guard, cooldown_remaining_sec: guard.cooldown_remaining_sec > 0 },
+        },
+      },
+    };
+    return SNAPSHOT_SECTIONS.map((section) => JSON.stringify(values[section]));
+  }
+
+  private commitMock(): void {
+    const now = Date.now();
+    const { vm, bridge } = this.mockState;
+    const { quota, circuit_breaker: breaker } = bridge;
+    const guard = quota.local_guard;
+    vm.uptime_sec = Math.floor(elapsedSeconds(vm.uptime_started_at, vm.uptime_sec, now));
+    const age = elapsedSeconds(bridge.heartbeat_at, bridge.heartbeat_age_sec, now);
+    bridge.heartbeat_age_sec = Math.round(age * 10) / 10;
+    bridge.daemon_stale = bridge.enabled && (bridge.heartbeat_at === null || age > 60);
+    bridge.daemon_healthy = bridge.enabled && !bridge.daemon_stale;
+    guard.cooldown_remaining_sec = remainingSeconds(guard.cooldown_until, guard.cooldown_remaining_sec, now);
+
+    if (breaker.until && Date.parse(breaker.until) <= now) {
+      bridge.circuit_breaker = { tripped: false, reason: '', until: null };
+    }
+    if (quota.five_hour.resets_at && Date.parse(quota.five_hour.resets_at) < now) {
+      quota.five_hour.used_percent = quota.five_hour.resets_at = null;
+    }
+    if (quota.weekly.resets_at && Date.parse(quota.weekly.resets_at) < now) {
+      quota.weekly.used_percent = quota.weekly.opus_used_percent = quota.weekly.resets_at = null;
+    }
+    if (quota.source === 'official_sync' && quota.five_hour.used_percent === null
+      && quota.weekly.used_percent === null && quota.weekly.opus_used_percent === null) {
+      quota.source = 'local_counter';
+      quota.sampled_at = quota.source_kind = null;
+    }
+
+    const values = this.mockSectionValues();
+    let changed = false;
+    SNAPSHOT_SECTIONS.forEach((section, i) => {
+      if (values[i] !== this.mockSemantics[i]) {
+        this.mockCursor.revisions[section] += 1;
+        changed = true;
+      }
+    });
+    this.mockSemantics = values;
+    if (changed) this.mockCursor.snapshot_rev += 1;
+  }
+
+  private stampedMockSnapshot(): RevisionedSnapshot {
+    return structuredClone({ ...this.mockState, ...this.mockCursor });
+  }
+
+  private fullMockSnapshot(): RevisionedSnapshot {
+    this.commitMock();
+    return this.stampedMockSnapshot();
+  }
+
+  private mockDelta(cursor: SnapshotCursor): SnapshotDelta {
+    this.commitMock();
+    const current = this.mockCursor;
+    const valid = (rev: number, maximum: number) => Number.isSafeInteger(rev) && rev >= 0 && rev <= maximum;
+    if (!cursor || Object.keys(cursor).length !== 3 || cursor.snapshot_epoch !== current.snapshot_epoch
+      || !valid(cursor.snapshot_rev, current.snapshot_rev) || !cursor.revisions
+      || Object.keys(cursor.revisions).length !== SNAPSHOT_SECTIONS.length
+      || !SNAPSHOT_SECTIONS.every((key) => valid(cursor.revisions[key], current.revisions[key]))) {
+      return { full: true, snapshot: this.stampedMockSnapshot() };
+    }
+    const revisions = SNAPSHOT_SECTIONS.map((key) => cursor.revisions[key]);
+    const differences = SNAPSHOT_SECTIONS.map((key) => current.revisions[key] - cursor.revisions[key]);
+    const total = (values: number[]) => values.reduce((sum, value) => sum + value, 0);
+    const elapsed = current.snapshot_rev - cursor.snapshot_rev;
+    if (cursor.snapshot_rev < Math.max(...revisions) || cursor.snapshot_rev > total(revisions)
+      || elapsed < Math.max(...differences) || elapsed > total(differences)) {
+      return { full: true, snapshot: this.stampedMockSnapshot() };
+    }
+    const changed = Object.fromEntries(SNAPSHOT_SECTIONS
+      .filter((key) => current.revisions[key] !== cursor.revisions[key])
+      .map((key) => [key, this.mockState[key]]));
+    return structuredClone({ full: false, ...current, changed });
+  }
+
   private applyConfigToMockSnapshot(patch: Partial<EditableConfig>): void {
     if (patch.profile_name) {
       this.mockConfig.profile_name = patch.profile_name;
@@ -364,6 +535,7 @@ class StudioBridgeClient {
         rdp: { ...this.mockConfig.vm.rdp, ...(patch.vm.rdp ?? {}) },
       };
       this.mockState.vm.name = this.mockConfig.vm.vm_name;
+      this.mockState.config_summary.memory_presets_mb = this.mockConfig.vm.memory_presets_mb;
       this.mockState.vm.policies.clipboard_enabled = this.mockConfig.vm.rdp.redirect_clipboard;
     }
     if (patch.network) {
@@ -392,6 +564,7 @@ class StudioBridgeClient {
         ...patch.bridge,
         plan: { ...this.mockConfig.bridge.plan, ...(patch.bridge.plan ?? {}) },
       };
+      this.mockState.bridge.enabled = this.mockConfig.bridge.enabled;
       this.mockState.bridge.default_model = this.mockConfig.bridge.default_model || 'opus';
       this.mockState.bridge.quota.plan_label = this.mockConfig.bridge.plan.label;
       this.mockState.bridge.quota.five_hour.enabled = this.mockConfig.bridge.plan.has_five_hour_limit;
@@ -413,13 +586,18 @@ class StudioBridgeClient {
         last_checked_at: nowIso(),
       }));
     }
+    if (patch.ui) {
+      this.mockConfig.ui = { ...this.mockConfig.ui, ...patch.ui };
+      const { theme, language, poll_interval_ms } = this.mockConfig.ui;
+      Object.assign(this.mockState.config_summary, { theme, language, poll_interval_ms });
+    }
     this.mockState.config_summary.config_path = 'config.local.json（Mock 内存已保存）';
   }
 
   private handleMockAction<T>(name: string, payload: Record<string, unknown>): ApiEnvelope<T> {
     const ok = <D,>(data: D): ApiEnvelope<T> => ({
       ok: true,
-      data: data as unknown as T,
+      data: structuredClone(data) as unknown as T,
       error: null,
       timestamp: nowIso(),
     });
@@ -443,6 +621,7 @@ class StudioBridgeClient {
       }
 
       case 'vm_connect':
+        if (this.mockState.vm.state !== 'Running') this.mockState.vm.uptime_started_at = nowIso();
         this.mockState.vm.state = 'Running';
         if (this.mockState.vm.memory_assigned_mb === 0) {
           this.mockState.vm.memory_assigned_mb = this.mockState.vm.memory_min_mb;
@@ -466,12 +645,15 @@ class StudioBridgeClient {
           this.mockState.vm.memory_assigned_mb = 0;
           this.mockState.vm.memory_demand_mb = 0;
           this.mockState.vm.uptime_sec = 0;
-        } else {
+          this.mockState.vm.uptime_started_at = null;
+        } else if (action === 'restart' || this.mockState.vm.state !== 'Running') {
           this.mockState.vm.state = 'Running';
           this.mockState.vm.memory_assigned_mb = this.mockState.vm.memory_min_mb;
           this.mockState.vm.memory_demand_mb = 2380;
           this.mockState.vm.rdp_status_text = '待连接';
-          this.mockState.vm.uptime_sec = 12;
+          this.mockState.vm.uptime_sec = 0;
+          this.mockState.vm.uptime_started_at = nowIso();
+          this.mockState.vm.rdp_state = 'disconnected';
         }
         return ok(this.mockState.vm);
       }
@@ -530,9 +712,10 @@ class StudioBridgeClient {
         return ok(this.mockState.bridge);
 
       case 'bridge_restart_daemon':
-        this.mockState.bridge.daemon_healthy = true;
+        this.mockState.bridge.daemon_healthy = this.mockState.bridge.enabled;
         this.mockState.bridge.daemon_stale = false;
-        this.mockState.bridge.heartbeat_age_sec = 0.3;
+        this.mockState.bridge.heartbeat_at = nowIso();
+        this.mockState.bridge.heartbeat_age_sec = 0;
         return ok(this.mockState.bridge);
 
       case 'bridge_refresh_quota':

@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread, current_thread
-from time import perf_counter
+from time import perf_counter, time
 from unittest.mock import Mock, patch
 
 from backend.adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellation, network_snapshot
@@ -188,8 +188,8 @@ class LiveBackendTests(unittest.TestCase):
             dock.disconnect.side_effect = disconnect
             backend.save_config({"vm": {"rdp": {"port": 13390}}})
         dock.disconnect.assert_called_once()
-        self.assertEqual(backend._revisions["vm"], 1)
-        self.assertEqual(backend._revisions["bridge"], 0)
+        self.assertEqual(backend._generations["vm"], 1)
+        self.assertEqual(backend._generations["bridge"], 0)
 
     def test_delayed_layout_and_vm_reads_cannot_republish_connected_state(self):
         layout_entered, vm_entered, release, published, disconnected = (Event() for _ in range(5))
@@ -327,7 +327,7 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual((backend._sampling_delay("fast"), backend._sampling_delay("medium")), (4, 15))
 
     def sample_network(self, backend, adapter):
-        backend._sample_network(adapter, backend._route_generation, backend._revisions["network"])
+        backend._sample_network(adapter, backend._route_generation, backend._generations["network"])
 
     def test_startup_edges_and_gateway_restart_coalesce_with_no_idle_trace(self):
         backend = self.backend_with_manual_sampling(trace=True)
@@ -432,8 +432,9 @@ class LiveBackendTests(unittest.TestCase):
 
             self.assertTrue(backend.network_verify()["exit_verified"])
             clock[0] += STATUS_MAX_AGE_SEC + 1
-            self.sample_network(backend, adapter)
+            self.assertFalse(backend.snapshot()["network"]["exit_verified"])
             self.assertEqual(backend._trace_status, "deep_expired")
+            self.sample_network(backend, adapter)
             result = backend.snapshot()["network"]
             self.assertEqual(result["gateway_state"], "degraded")
             self.assertFalse(result["exit_verified"])
@@ -447,9 +448,9 @@ class LiveBackendTests(unittest.TestCase):
         def refresh(adapter):
             entered.set()
             release.wait(2)
-            result = adapter.snapshot()
-            result["quota"]["five_hour"]["used_percent"] = 27
-            return result
+            status = adapter.root / adapter.config["status_file"]
+            atomic_json(status, {"official_usage": {"sampled_at": iso_utc(), "five_hour": {"used_percent": 27}}})
+            return adapter.snapshot()
 
         with patch("backend.live_backend.BridgeAdapter.refresh_quota", autospec=True, side_effect=refresh):
             concurrent = Thread(target=lambda: results.append(backend.bridge_refresh_quota()), daemon=True)
@@ -457,7 +458,7 @@ class LiveBackendTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(1))
                 backend.save_config({"ui": {"theme": "dark"}})
-                self.assertEqual(backend._revisions["bridge"], 0)
+                self.assertEqual(backend._generations["bridge"], 0)
             finally:
                 release.set()
                 concurrent.join(2)
@@ -471,7 +472,7 @@ class LiveBackendTests(unittest.TestCase):
         plan = config["bridge"]["plan"]
         previous = backend._refresh_bridge(config, self.base)
         previous["quota"]["five_hour"]["used_percent"] = 30
-        backend._publish("bridge", previous, backend._revisions["bridge"])
+        backend._publish("bridge", previous, backend._generations["bridge"])
         original = backend._refresh_bridge
 
         def recompute(updated, base):
@@ -482,7 +483,57 @@ class LiveBackendTests(unittest.TestCase):
             result = backend.bridge_update_plan_settings({**plan, "label": "Updated plan"})
         self.assertEqual(result["quota"]["plan_label"], "Updated plan")
         self.assertEqual(backend.snapshot()["bridge"], result)
-        self.assertEqual(backend._revisions["bridge"], 1)
+        self.assertEqual(backend._generations["bridge"], 1)
+
+    def test_live_reads_age_cached_bridge_and_reuse_running_vm_anchor(self):
+        backend = LiveBackend(self.store, dock=Mock())
+        backend.close()
+        now = time()
+        config = backend._config
+        adapter = backend._bridge_adapter
+        atomic_json(adapter.root / adapter.config["status_file"], {
+            "heartbeat_at": iso_utc(now - 54),
+            "local_guard": {"cooldown_until": iso_utc(now + 5)},
+        })
+        backend._publish("bridge", adapter.snapshot(), 0, bridge_adapter=adapter)
+        vm = {**vm_snapshot(config["vm"]), "state": "Running", "uptime_sec": 40,
+              "uptime_started_at": iso_utc(now - 40)}
+        backend._publish("vm", vm, 0)
+        with (
+            patch.object(adapter, "_read_sample", side_effect=AssertionError("Snapshot read must use cached data")),
+            patch("backend.live_backend.time", side_effect=(now + 0.1, now + 2.1, now + 7.1, now + 8.1)),
+        ):
+            first = backend.snapshot()
+            cursor = {key: first[key] for key in ("snapshot_epoch", "snapshot_rev", "revisions")}
+            backend._publish("vm", {**vm, "uptime_sec": 41, "uptime_started_at": iso_utc(now - 39)}, 0)
+            self.assertEqual(backend.snapshot(cursor)["changed"], {})
+            delta = backend.snapshot(cursor)
+            self.assertEqual(set(delta["changed"]), {"bridge"})
+            self.assertTrue(delta["changed"]["bridge"]["daemon_stale"])
+            self.assertEqual(delta["changed"]["bridge"]["quota"]["local_guard"]["cooldown_remaining_sec"], 0)
+            backend._publish("vm", {**vm, "uptime_sec": 1, "uptime_started_at": iso_utc(now + 6)}, 0, restarted=True)
+            full = backend.snapshot()
+            self.assertEqual(full["vm"]["uptime_started_at"], iso_utc(now + 6))
+            self.assertEqual(full["vm"]["uptime_sec"], 2)
+            self.assertEqual(full["revisions"]["vm"], cursor["revisions"]["vm"] + 1)
+
+    def test_routine_port_polls_retain_last_verification_time_and_ignore_latency_noise(self):
+        backend = self.backend_with_manual_sampling()
+        adapter = EgressAdapter(backend._config["network"], self.base)
+        sample = network_snapshot(adapter.config)
+        for port in sample["ports"]:
+            port["open"] = True
+        sample["gateway_state"] = "online"
+        with patch.object(adapter, "sample_local", side_effect=[
+            {**sample, "latency_ms": 10},
+            {**sample, "latency_ms": 12},
+        ]):
+            self.sample_network(backend, adapter)
+            first = backend.snapshot()
+            self.sample_network(backend, adapter)
+        self.assertEqual(first["network"]["last_checked_at"], "")
+        cursor = {key: first[key] for key in ("snapshot_epoch", "snapshot_rev", "revisions")}
+        self.assertEqual(backend.snapshot(cursor)["changed"], {})
 
     def test_close_uses_bounded_join_for_daemon_worker(self):
         backend = LiveBackend(self.store)

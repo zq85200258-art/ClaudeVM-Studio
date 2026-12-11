@@ -13,13 +13,15 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { bridgeClient } from '../services/bridge';
+import { bridgeClient, elapsedSeconds } from '../services/bridge';
 import type { CockpitSnapshot, TransportKind } from '../types/api';
 import { formatUptime, translateRdpStatus } from '../utils/configAi';
 import { SPRING_CONTROL } from '../utils/springs';
 
 interface DesktopViewProps {
   snapshot: CockpitSnapshot;
+  now: number;
+  nativeVisible: boolean;
   transport: TransportKind;
   pendingAction: string | null;
   overlayOpen?: boolean;
@@ -37,6 +39,8 @@ let activeDesktopMountId = 0;
 
 export function DesktopView({
   snapshot,
+  now,
+  nativeVisible,
   transport,
   pendingAction,
   overlayOpen = false,
@@ -107,7 +111,7 @@ export function DesktopView({
       const inset = fullscreen ? 0 : 1;
       const width = Math.max(0, rect.width - inset * 2);
       const height = Math.max(0, rect.height - inset * 2);
-      const shouldShow = visible && mountedRef.current && connected && !overlayOpen && !document.hidden;
+      const shouldShow = visible && nativeVisible && mountedRef.current && connected && !overlayOpen && !document.hidden;
       const seq = (nextRdpLayoutSeq += 1);
       lastPushedSeqRef.current = seq;
       inFlightRef.current += 1;
@@ -171,7 +175,7 @@ export function DesktopView({
 
     // Light settle loop while live-attached so debounced RDP DISP resize always lands.
     const settleTimer =
-      connected && !overlayOpen
+      connected && !overlayOpen && nativeVisible
         ? window.setInterval(() => {
             if (!document.hidden && !transitioningRef.current) pushLayout(true);
           }, 450)
@@ -188,7 +192,7 @@ export function DesktopView({
       document.removeEventListener('visibilitychange', onVisibility);
       shell?.removeEventListener('transitionend', onTransitionEnd);
     };
-  }, [connected, overlayOpen, fullscreen, fullscreenTransitioning]);
+  }, [connected, overlayOpen, fullscreen, fullscreenTransitioning, nativeVisible]);
 
   const statusText = translateRdpStatus(snapshot.vm.rdp_state);
   const liveRdpAttached = connected && transport === 'pywebview' && snapshot.mode === 'live';
@@ -334,7 +338,7 @@ export function DesktopView({
             </span>
             <span className="badge accent mono">{displayResolution}</span>
             <span className="badge info tabular">
-              <Clock size={12} /> 运行 {formatUptime(snapshot.vm.uptime_sec)}
+              <Clock size={12} /> 运行 {formatUptime(Math.floor(elapsedSeconds(snapshot.vm.uptime_started_at, snapshot.vm.uptime_sec, now)))}
             </span>
             <span className={`badge ${snapshot.vm.policies.clipboard_enabled ? 'ok' : 'warn'}`}>
               {snapshot.vm.policies.clipboard_enabled ? <ClipboardCheck size={13} /> : <ClipboardX size={13} />}

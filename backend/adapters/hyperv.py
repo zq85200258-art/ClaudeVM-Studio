@@ -1,8 +1,9 @@
 """Bounded Hyper-V operations on the configured VM."""
 
 import json
+from time import monotonic, time
 
-from ..common import BackendError, count
+from ..common import BackendError, count, timestamp_or_none
 from .windows import powershell
 
 
@@ -70,6 +71,7 @@ def vm_snapshot(config):
         "name": config["vm_name"],
         "state": "Unknown",
         **dict.fromkeys(METRICS, 0),
+        "uptime_started_at": None,
         "dynamic_memory": False,
         "rdp_state": "disconnected",
         "rdp_resolution": "",
@@ -106,7 +108,10 @@ class HyperVAdapter:
     def inspect(self):
         result = vm_snapshot(self.config)
         try:
-            data = json.loads(self._run(INSPECT, timeout=6))
+            before, utc_before = monotonic(), time()
+            raw = self._run(INSPECT, timeout=6)
+            sampled_at = utc_before + (monotonic() - before) / 2
+            data = json.loads(raw)
         except (BackendError, ValueError):
             return result
         if isinstance(data, dict):
@@ -116,6 +121,8 @@ class HyperVAdapter:
                 result["state"] = data["state"]
             if isinstance(data.get("name"), str):
                 result["name"] = data["name"]
+            if result["state"] == "Running" and type(data.get("uptime_sec")) is int:
+                result["uptime_started_at"] = timestamp_or_none(sampled_at - result["uptime_sec"])
         return result
 
     def power(self, action):

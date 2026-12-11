@@ -1,6 +1,5 @@
 """Stateful in-memory backend with no external probes."""
 
-from copy import deepcopy
 from threading import RLock
 from time import time
 
@@ -8,7 +7,7 @@ from .adapters.bridge import bridge_snapshot
 from .adapters.services import service_snapshot
 from .common import BackendError, iso_utc
 from .rdp_dock import RdpDock, disconnected_layout
-from .state import connect_result, snapshot_for, with_rdp
+from .state import SnapshotState, connect_result, snapshot_for, with_rdp
 
 
 class MockBackend:
@@ -23,56 +22,67 @@ class MockBackend:
         self._breaker = {"tripped": True, "reason": "", "until": None}
         self._sessions = {"default": {"session_id": "00000000-0000-4000-8000-000000000001", "updated_at": iso_utc()}}
         self._checked = iso_utc()
-        self._daemon_restarted = None
+        self._service_checked = self._checked
+        self._heartbeat = time() - 2
         self._call_history = [time() - age for age in (120, 600, 3600, 21600, 86400)]
         self.dock = RdpDock()
         self._layout_seq = 0
+        self._state = None
 
-    def snapshot(self):
+    def snapshot(self, cursor=None):
         with self._lock:
-            config, path, _ = self.store.current()
-            result = snapshot_for(config, path.name, "mock")
-            vm = result["vm"]
-            presets = config["vm"]["memory_presets_mb"]
-            memory = self._memory or next((p for p in presets if p["id"] == "balanced"), None)
-            memory = memory or (presets[0] if presets else None)
-            running = self._started is not None
-            vm.update(
-                state="Running" if running else "Off",
-                uptime_sec=int(time() - self._started) if running else 0,
-                cpu_count=4, dynamic_memory=memory is not None,
-                memory_assigned_mb=memory["startup_mb"] if running and memory else 0,
-                memory_demand_mb=2048 if running else 0,
-                memory_min_mb=memory["min_mb"] if memory else 0,
-                memory_max_mb=memory["max_mb"] if memory else 0,
-                host_ram_free_mb=16384, host_ram_total_mb=32768,
-            )
-            result["vm"] = with_rdp(vm, self._rdp)
-            network = result["network"]
-            network.update(
-                gateway_state="online", actual_exit_ip=network["expected_exit_ip"],
-                actual_country=network["expected_country"], exit_verified=bool(network["expected_exit_ip"]),
-                latency_ms=36, last_checked_at=self._checked,
-            )
-            for port in network["ports"]:
-                port["open"] = True
-            heartbeat = max(self._daemon_restarted or 0, time() - 2)
-            result["bridge"] = bridge_snapshot(
-                config["bridge"],
-                {
-                    "heartbeat_at": heartbeat,
-                    "guest_claude_installed": True,
-                    "guest_claude_logged_in": True,
-                    "guest_exit_ip": network["actual_exit_ip"],
-                    "queues": {"queued": 0, "running": 0, "completed": len(self._call_history)},
-                } if config["bridge"]["enabled"] else {},
-                self._call_history, self._breaker, self._sessions,
-            )
-            result["companion_services"] = [self._service(service) for service in config["companion_services"]]
-            return result
+            now = time()
+            values = self._values(now)
+            if self._state is None:
+                self._state = SnapshotState(values)
+            else:
+                self._state.commit(**values)
+            return self._state.read(cursor, now=now)
+
+    def _values(self, now):
+        config, path, _ = self.store.current()
+        result = snapshot_for(config, path.name, "mock")
+        vm = result["vm"]
+        presets = config["vm"]["memory_presets_mb"]
+        memory = self._memory or next((p for p in presets if p["id"] == "balanced"), None)
+        memory = memory or (presets[0] if presets else None)
+        running = self._started is not None
+        vm.update(
+            state="Running" if running else "Off",
+            uptime_sec=max(0, int(now - self._started)) if running else 0,
+            uptime_started_at=iso_utc(self._started) if running else None,
+            cpu_count=4, dynamic_memory=memory is not None,
+            memory_assigned_mb=memory["startup_mb"] if running and memory else 0,
+            memory_demand_mb=2048 if running else 0,
+            memory_min_mb=memory["min_mb"] if memory else 0,
+            memory_max_mb=memory["max_mb"] if memory else 0,
+            host_ram_free_mb=16384, host_ram_total_mb=32768,
+        )
+        result["vm"] = with_rdp(vm, self._rdp)
+        network = result["network"]
+        network.update(
+            gateway_state="online", actual_exit_ip=network["expected_exit_ip"],
+            actual_country=network["expected_country"], exit_verified=bool(network["expected_exit_ip"]),
+            latency_ms=36, last_checked_at=self._checked,
+        )
+        for port in network["ports"]:
+            port["open"] = True
+        result["bridge"] = bridge_snapshot(
+            config["bridge"],
+            {
+                "heartbeat_at": self._heartbeat,
+                "guest_claude_installed": True,
+                "guest_claude_logged_in": True,
+                "guest_exit_ip": network["actual_exit_ip"],
+                "queues": {"queued": 0, "running": 0, "completed": len(self._call_history)},
+            } if config["bridge"]["enabled"] else {},
+            self._call_history, self._breaker, self._sessions, now=now,
+        )
+        result["companion_services"] = [self._service(service) for service in config["companion_services"]]
+        return result
 
     def _service(self, config):
-        running, checked = self._service_states.get(config["id"], (config["enabled"], self._checked))
+        running, checked = self._service_states.get(config["id"], (config["enabled"], self._service_checked))
         running = running and config["enabled"]
         return service_snapshot(
             config, running=running, healthy=running,
@@ -89,6 +99,7 @@ class MockBackend:
                 for s in config["companion_services"]
                 if s["id"] in self._service_states and s == previous_services.get(s["id"])
             }
+            self.snapshot()
             return config
 
     def vm_connect(self):
@@ -96,17 +107,22 @@ class MockBackend:
             if self._started is None:
                 self._started = time()
             self._rdp.update(attached=True, connection_state=1, status_text="Connected · Auto-fit")
+            self.snapshot()
             return connect_result(self._rdp)
 
     def vm_disconnect(self):
         with self._lock:
-            self._rdp.update(attached=False, connection_state=0, status_text="Disconnected")
+            self._disconnect_rdp()
+            self.snapshot()
             return {"status": "disconnected"}
+
+    def _disconnect_rdp(self):
+        self._rdp.update(attached=False, connection_state=0, status_text="Disconnected")
 
     def vm_power(self, action):
         with self._lock:
             if action != "start":
-                self.vm_disconnect()
+                self._disconnect_rdp()
             if action == "stop":
                 self._started = None
             elif action == "restart" or self._started is None:
@@ -122,7 +138,8 @@ class MockBackend:
             if self._started is not None:
                 if not allow_restart:
                     raise BackendError("CONFIRM_RESTART_REQUIRED", "Applying this preset requires restarting the VM.")
-                self.vm_power("restart")
+                self._disconnect_rdp()
+                self._started = time()
             self._memory = preset
             return self.snapshot()["vm"]
 
@@ -141,9 +158,13 @@ class MockBackend:
             visible = self._rdp["attached"] and layout["visible"] and not layout["hidden"]
             if visible and layout["width"] and layout["height"]:
                 self._rdp["resolution"] = f'{round(layout["width"])}x{round(layout["height"])}'
+            self.snapshot()
             status = self._rdp.copy()
         self.dock.update_layout(layout)
         return status
+
+    def set_visible(self, _visible):
+        pass
 
     def window_fullscreen(self, enabled, *, dark=False):
         return self.dock.set_fullscreen(enabled, dark=dark)
@@ -165,7 +186,7 @@ class MockBackend:
                 raise BackendError("CONFIG_INVALID", "Enable the companion service first.")
             running = self._service(service)["running"] if action == "inspect" else action == "start"
             self._service_states[service_id] = (running, iso_utc())
-            return self._service(service)
+            return next(row for row in self.snapshot()["companion_services"] if row["id"] == service_id)
 
     def bridge_reset_breaker(self):
         with self._lock:
@@ -182,7 +203,7 @@ class MockBackend:
 
     def bridge_restart_daemon(self):
         with self._lock:
-            self._daemon_restarted = time()
+            self._heartbeat = time()
             return self.snapshot()["bridge"]
 
     def bridge_refresh_quota(self):

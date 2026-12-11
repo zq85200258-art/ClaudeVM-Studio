@@ -3,16 +3,16 @@
 from copy import deepcopy
 from random import uniform
 from threading import Event, Lock, RLock, Thread
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
-from .adapters.bridge import BridgeAdapter
+from .adapters.bridge import BridgeAdapter, render_bridge
 from .adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellation, network_snapshot, tcp_open
 from .adapters.hyperv import HyperVAdapter
 from .adapters.services import ServiceAdapter
 from .adapters.windows import restart_task
-from .common import BackendError
+from .common import BackendError, parse_time
 from .rdp_dock import RdpDock
-from .state import connect_result, snapshot_for, with_rdp
+from .state import SnapshotState, connect_result, snapshot_for, with_rdp
 
 
 VM_IDENTITY = ("provider", "vm_id", "vm_name", "computer_name")
@@ -42,8 +42,10 @@ class LiveBackend:
         self._config, self._path, self._demo = store.current()
         self._deep_pending = not self._demo and bool(self._config["network"]["trace_url"])
         self._bridge_adapter = BridgeAdapter(self._config["bridge"], self._path.parent)
-        self._revisions = dict.fromkeys(self._blocks, 0)
-        self._snapshot = snapshot_for(self._config, self._path.name, "live")
+        self._generations = dict.fromkeys(self._blocks, 0)
+        self._state = SnapshotState(snapshot_for(self._config, self._path.name, "live"))
+        self._snapshot = self._state.values
+        self._bridge_sample = None
         self._rdp = None
         self._rdp_seq = 0
         self._worker = Thread(target=self._work, name="studio-refresh", daemon=True)
@@ -72,25 +74,51 @@ class LiveBackend:
         visibility = "visible" if self._visible else "hidden"
         return config["sampling"][f"{speed}_{visibility}_sec"]
 
-    def snapshot(self):
+    def snapshot(self, cursor=None):
         with self._state_lock:
-            current = self._snapshot.copy()
-        return deepcopy(current)
+            now = time()
+            updates = {}
+            if self._bridge_sample is not None:
+                config, sample = self._bridge_sample
+                updates["bridge"] = render_bridge(config, sample, now=now)
+            network = self._snapshot["network"]
+            if self._expire_trace():
+                updates["network"] = self._unverified(network)
+            elif not self._config["network"]["trace_url"] and self._config["network"]["gateway_status_path"]:
+                checked = parse_time(network["last_checked_at"])
+                if checked is not None and now - checked > STATUS_MAX_AGE_SEC and network["actual_exit_ip"]:
+                    updates["network"] = self._unverified(network)
+            self._state.commit(**updates)
+            return self._state.read(cursor, now=now)
 
     def _current(self, section=None, *, require_local=False):
         with self._state_lock:
             if require_local and self._demo:
                 raise BackendError("CONFIG_INVALID", "Save a local profile before using live adapters.")
-            return self._config, self._path.parent, self._revisions.get(section), self._demo
+            return self._config, self._path.parent, self._generations.get(section), self._demo
 
-    def _publish(self, section, value, revision):
+    def _publish(self, section, value, section_generation, *, bridge_adapter=None, restarted=False):
         value = deepcopy(value)
         with self._state_lock:
-            if revision != self._revisions[section]:
+            if section_generation != self._generations[section]:
                 return
-            if section == "vm" and self._rdp is not None:
-                value = with_rdp(value, self._rdp)
-            self._snapshot[section] = value
+            if section == "vm":
+                previous = self._snapshot["vm"]
+                start = parse_time(value["uptime_started_at"])
+                old_start = parse_time(previous["uptime_started_at"])
+                if (
+                    not restarted and start is not None and old_start is not None
+                    and value["uptime_sec"] >= previous["uptime_sec"] - 2
+                    and abs(start - old_start) <= 10
+                ):
+                    value["uptime_started_at"] = previous["uptime_started_at"]
+                if self._rdp is not None:
+                    value = with_rdp(value, self._rdp)
+            elif section == "bridge":
+                self._bridge_sample = None
+                if bridge_adapter is not None and bridge_adapter.cached_sample is not None:
+                    self._bridge_sample = bridge_adapter.config, bridge_adapter.cached_sample
+            self._state.commit(**{section: value})
 
     def _publish_rdp(self, status, seq=None):
         status = dict(status)
@@ -104,7 +132,7 @@ class LiveBackend:
             if seq is not None:
                 self._rdp_seq = seq
             self._rdp = status
-            self._snapshot["vm"] = vm
+            self._state.commit(vm=vm)
             return status.copy()
 
     def _work(self):
@@ -112,7 +140,7 @@ class LiveBackend:
             self._wake.clear()
             with self._state_lock:
                 config, base, demo = self._config, self._path.parent, self._demo
-                revisions = self._revisions.copy()
+                generations = self._generations.copy()
                 route = self._route_generation
                 adapter = self._bridge_adapter
             if not demo:
@@ -120,13 +148,13 @@ class LiveBackend:
                     try:
                         result = adapter.snapshot()
                         if not self._stopped.is_set():
-                            self._publish("bridge", result, revisions["bridge"])
+                            self._publish("bridge", result, generations["bridge"], bridge_adapter=adapter)
                     except Exception:
                         pass
                     finally:
                         self._blocks["bridge"].release()
                 try:
-                    self._sample_network(EgressAdapter(config["network"], base), route, revisions["network"])
+                    self._sample_network(EgressAdapter(config["network"], base), route, generations["network"])
                 except Exception:
                     pass
             self._wake.wait(self._sampling_delay("fast"))
@@ -136,7 +164,7 @@ class LiveBackend:
             self._medium_wake.clear()
             with self._state_lock:
                 config, base, demo = self._config, self._path.parent, self._demo
-                revisions = self._revisions.copy()
+                generations = self._generations.copy()
                 auto = self._deep_pending or (self._trace_due is not None and monotonic() >= self._trace_due)
             if not demo:
                 if auto:
@@ -156,7 +184,7 @@ class LiveBackend:
                     try:
                         result = inspect(config, base)
                         if not self._stopped.is_set() and (section != "vm" or not block.locked()):
-                            self._publish(section, result, revisions[section])
+                            self._publish(section, result, generations[section])
                     except Exception:
                         pass
                     finally:
@@ -205,7 +233,7 @@ class LiveBackend:
                 for section in self._blocks:
                     changed = binding_changed or config[section] != self._config[section]
                     if changed:
-                        self._revisions[section] += 1
+                        self._generations[section] += 1
                     if not changed or (section == "bridge" and preserve_bridge):
                         fresh[section] = self._snapshot[section]
                 if not vm_target_changed and not binding_changed:
@@ -220,6 +248,8 @@ class LiveBackend:
                     fresh["vm"] = with_rdp(fresh["vm"], self._rdp)
                 if binding_changed or config["bridge"] != self._config["bridge"]:
                     self._bridge_adapter = BridgeAdapter(config["bridge"], path.parent)
+                    if not preserve_bridge:
+                        self._bridge_sample = None
                 route_changed = binding_changed or config["network"] != self._config["network"]
                 schedule_changed = config["sampling"] != self._config["sampling"]
                 self._config, self._path, self._demo = config, path, demo
@@ -229,7 +259,7 @@ class LiveBackend:
                     self._deep_pending = not demo and bool(config["network"]["trace_url"])
                 elif schedule_changed and config["network"]["trace_url"]:
                     self._schedule_trace()
-                self._snapshot = fresh
+                self._state.commit(**fresh)
             self._wake.set()
             self._medium_wake.set()
             return {key: value for key, value in config.items() if key != "sampling"}
@@ -260,27 +290,34 @@ class LiveBackend:
             self._publish_rdp(self.dock.disconnect())
             return {"status": "disconnected"}
 
+    def _begin_vm_action(self):
+        with self._state_lock:
+            self._generations["vm"] += 1
+            return self._generations["vm"]
+
     def vm_power(self, action):
         with self._action_lock, self._blocks["vm"]:
-            config, _, revision, _ = self._current("vm", require_local=True)
+            config, _, _, _ = self._current(require_local=True)
+            section_generation = self._begin_vm_action()
             adapter = HyperVAdapter(config["vm"])
             adapter.power(action)
             if action != "start":
                 self._publish_rdp(self.dock.disconnect())
-            self._publish("vm", adapter.inspect(), revision)
+            self._publish("vm", adapter.inspect(), section_generation, restarted=action == "restart")
             return self.snapshot()["vm"]
 
     def vm_apply_memory_preset(self, preset_id, allow_restart):
         with self._action_lock, self._blocks["vm"]:
-            config, _, revision, _ = self._current("vm", require_local=True)
+            config, _, _, _ = self._current(require_local=True)
             vm = config["vm"]
             preset = next((p for p in vm["memory_presets_mb"] if p["id"] == preset_id), None)
             if preset is None:
                 raise BackendError("NOT_FOUND", "The memory preset was not found.")
             adapter = HyperVAdapter(vm)
+            section_generation = self._begin_vm_action()
             adapter.apply_preset(preset, allow_restart)
             self._publish_rdp(self.dock.disconnect())
-            self._publish("vm", adapter.inspect(), revision)
+            self._publish("vm", adapter.inspect(), section_generation, restarted=True)
             return self.snapshot()["vm"]
 
     def vm_toggle_clipboard(self, enabled):
@@ -319,12 +356,26 @@ class LiveBackend:
         interval = self._config["sampling"]["deep_interval_sec"]
         self._trace_due = monotonic() + uniform(0.8, 1.2) * interval if interval else None
 
-    def _sample_network(self, adapter, generation, revision):
+    def _expire_trace(self):
+        if self._trace_result is None or monotonic() - self._trace_at <= STATUS_MAX_AGE_SEC:
+            return False
+        self._trace_status = "deep_expired"
+        self._trace_result = None
+        return True
+
+    @staticmethod
+    def _unverified(network):
+        return {
+            **network, "actual_exit_ip": "", "actual_country": "", "colo": "", "exit_verified": False,
+            "gateway_state": "degraded" if network["gateway_state"] == "online" else network["gateway_state"],
+        }
+
+    def _sample_network(self, adapter, generation, section_generation):
         sample = adapter.sample_local()
         with self._state_lock:
             if (
                 self._stopped.is_set() or self._restarting or generation != self._route_generation
-                or revision != self._revisions["network"]
+                or section_generation != self._generations["network"]
             ):
                 return
             ports = self._route_state(sample)
@@ -343,9 +394,7 @@ class LiveBackend:
                     if current["last_checked_at"] and current["ports"] == sample["ports"]:
                         sample = current
             else:
-                if self._trace_at is not None and monotonic() - self._trace_at > STATUS_MAX_AGE_SEC:
-                    self._trace_status = "deep_expired"
-                    self._trace_result = None
+                self._expire_trace()
                 proof = self._trace_result
                 if proof is not None:
                     fields = ("actual_exit_ip", "actual_country", "colo", "last_checked_at", "latency_ms", "exit_verified")
@@ -358,7 +407,10 @@ class LiveBackend:
                     sample["exit_verified"] = False
                     if sample["gateway_state"] == "online":
                         sample["gateway_state"] = "degraded"
-            self._snapshot["network"] = sample
+            current = self._snapshot["network"]
+            if not sample["last_checked_at"] or sample["last_checked_at"] == current["last_checked_at"]:
+                sample = {**sample, "last_checked_at": current["last_checked_at"], "latency_ms": current["latency_ms"]}
+            self._state.commit(network=sample)
 
     def _run_trace(self, *, automatic=False, after_restart=False):
         acquired = self._trace_slot.acquire(False) if automatic else self._trace_slot.acquire(timeout=6)
@@ -392,7 +444,7 @@ class LiveBackend:
                     self._trace_result = result if result["actual_exit_ip"] else None
                 if self._route_ports is None:
                     self._route_ports = self._route_state(result)
-                self._snapshot["network"] = result
+                self._state.commit(network=result)
                 return deepcopy(result)
         finally:
             with self._state_lock:
@@ -412,7 +464,7 @@ class LiveBackend:
                 self._restarting = True
                 self._invalidate_route()
                 self._route_ports = None
-                self._snapshot["network"] = network_snapshot(adapter.config)
+                self._state.commit(network=network_snapshot(adapter.config))
             try:
                 adapter.restart()
                 return self._run_trace(after_restart=True)
@@ -424,22 +476,22 @@ class LiveBackend:
 
     def service_action(self, service_id, action):
         with self._action_lock, self._blocks["companion_services"]:
-            config, base, revision, _ = self._current("companion_services", require_local=True)
+            config, base, section_generation, _ = self._current("companion_services", require_local=True)
             service = next((s for s in config["companion_services"] if s["id"] == service_id), None)
             if service is None:
                 raise BackendError("NOT_FOUND", "The companion service was not found.")
             result = ServiceAdapter(service, base).action(action)
             services = self.snapshot()["companion_services"]
-            self._publish("companion_services", [result if s["id"] == service_id else s for s in services], revision)
+            self._publish("companion_services", [result if s["id"] == service_id else s for s in services], section_generation)
             return result
 
     def _bridge_action(self, operation):
         with self._action_lock, self._blocks["bridge"]:
-            config, base, revision, _ = self._current("bridge", require_local=True)
+            config, base, section_generation, _ = self._current("bridge", require_local=True)
             adapter = self._bridge_adapter
             operation(adapter)
             result = adapter.snapshot()
-            self._publish("bridge", result, revision)
+            self._publish("bridge", result, section_generation, bridge_adapter=adapter)
             return result
 
     def bridge_reset_breaker(self):
@@ -456,15 +508,15 @@ class LiveBackend:
             with self._state_lock:
                 if self._demo:
                     raise BackendError("CONFIG_INVALID", "Save a local profile before using live adapters.")
-                adapter, revision = self._bridge_adapter, self._revisions["bridge"]
+                adapter, section_generation = self._bridge_adapter, self._generations["bridge"]
             result = adapter.refresh_quota()
-            self._publish("bridge", result, revision)
+            self._publish("bridge", result, section_generation, bridge_adapter=adapter)
             return result
 
     def bridge_update_plan_settings(self, plan):
         with self._action_lock, self._blocks["bridge"]:
             config = self._save_config({"bridge": {"plan": plan}}, preserve_bridge=True)
-            _, base, revision, _ = self._current("bridge")
+            _, base, section_generation, _ = self._current("bridge")
             result = self._refresh_bridge(config, base)
-            self._publish("bridge", result, revision)
+            self._publish("bridge", result, section_generation, bridge_adapter=self._bridge_adapter)
             return result

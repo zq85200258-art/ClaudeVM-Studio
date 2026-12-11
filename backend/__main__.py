@@ -125,7 +125,7 @@ def _desktop(webview, api, backend, index):
         set_process_app_id()
         window = webview.create_window(
             "ClaudeVM Studio",
-            str(index),
+            f"{index}#studio-desktop",
             js_api=api,
             width=1400,
             height=900,

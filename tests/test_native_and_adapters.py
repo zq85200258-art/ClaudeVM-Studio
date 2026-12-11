@@ -254,6 +254,32 @@ class RdpDockTests(unittest.TestCase):
         timer.Dispose.assert_called_once()
         self.assertEqual(self.dock.status()["connection_state"], 0)
 
+    def test_resize_hook_tracks_restore_and_unsubscribes_on_cleanup(self):
+        class ResizeHandlers(list):
+            def __iadd__(self, handler):
+                self.append(handler)
+                return self
+
+            def __isub__(self, handler):
+                self.remove(handler)
+                return self
+
+        self.form.Resize = ResizeHandlers()
+        self.dock._hook_form_resize(self.form)
+        self.dock._hook_form_resize(self.form)
+        handler, = self.form.Resize
+        self.form.WindowState = "Minimized"
+        handler(self.form, None)
+        self.assertTrue(self.dock._was_minimized)
+        self.form.WindowState = "Normal"
+        handler(self.form, None)
+        self.assertTrue(self.dock._restore_pending)
+        self.dock.cleanup()
+        self.assertEqual(self.form.Resize, [])
+        self.form.WindowState = "Minimized"
+        handler(self.form, None)
+        self.assertFalse(self.dock._was_minimized)
+
     def test_cancelled_closing_keeps_dispatch_active_until_form_closed(self):
         self.dock._host = self.host
 
@@ -376,6 +402,16 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("Get-ChildItem -LiteralPath $moduleRoot", script)
         self.assertIn("Import-Module -Name $manifest -ErrorAction Stop", script)
         self.assertEqual(values["STUDIO_VM_NAME"], self.config["vm"]["vm_name"])
+
+    def test_hyperv_running_uptime_projects_monotonic_midpoint_to_utc(self):
+        with (
+            patch("backend.adapters.hyperv.monotonic", side_effect=(20, 24)),
+            patch("backend.adapters.hyperv.time", return_value=1_800_000_000),
+            patch("backend.adapters.hyperv.powershell", return_value='{"state":"Running","uptime_sec":30}'),
+        ):
+            result = HyperVAdapter(self.config["vm"]).inspect()
+        self.assertEqual(result["uptime_sec"], 30)
+        self.assertEqual(result["uptime_started_at"], iso_utc(1_800_000_000 - 28))
 
     def test_trace_uses_configured_socks_and_matches_ip_country(self):
         config = {**self.config["network"], "expected_exit_ip": "203.0.113.15", "expected_country": "GB"}

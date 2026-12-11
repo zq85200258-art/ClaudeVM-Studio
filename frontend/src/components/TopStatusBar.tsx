@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { elapsedSeconds } from '../services/bridge';
 import { Moon, Palette, Power, RefreshCw, ShieldCheck, Sun, X } from 'lucide-react';
 import type { AppearanceSettings, CockpitSnapshot, NavTab } from '../types/api';
 import { translateVmState } from '../utils/configAi';
@@ -7,6 +8,7 @@ import { ConfirmPopover, GlassPopover } from './GlassPopover';
 
 interface TopStatusBarProps {
   snapshot: CockpitSnapshot;
+  now: number;
   appearance: AppearanceSettings;
   appearanceOpen: boolean;
   shutdownOpen: boolean;
@@ -24,6 +26,7 @@ interface TopStatusBarProps {
 
 export function TopStatusBar({
   snapshot,
+  now,
   appearance,
   appearanceOpen,
   shutdownOpen,
@@ -96,7 +99,7 @@ export function TopStatusBar({
             <span>{snapshot.bridge.default_model.toUpperCase()}</span>
             <span style={{ color: 'var(--text-tertiary)' }}>·</span>
             <span>
-              {snapshot.bridge.guest_claude_logged_in ? '已登录' : '待登录'} · {snapshot.bridge.heartbeat_age_sec.toFixed(1)}s
+              {snapshot.bridge.guest_claude_logged_in ? '已登录' : '待登录'} · {elapsedSeconds(snapshot.bridge.heartbeat_at, snapshot.bridge.heartbeat_age_sec, now).toFixed(1)}s
             </span>
           </button>
         </div>

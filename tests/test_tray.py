@@ -232,8 +232,11 @@ class StudioTrayTests(unittest.TestCase):
         self.menu_items[5].Click.fire(None, None)
         self.assertEqual(self.form.WindowState, "Normal")
 
-    def test_visibility_events_only_notify_backend_on_ui_thread(self):
+    def test_visibility_events_notify_backend_and_post_webview_messages(self):
         self.backend.reset_mock()
+        core = Mock()
+        self.form.browser = SimpleNamespace(webview=SimpleNamespace(CoreWebView2=core))
+        late_resize = self.form.Resize.handlers[0]
         self.form.WindowState = "Minimized"
         self.form.Resize.fire(self.form, None)
         self.backend.set_visible.assert_called_once_with(False)
@@ -248,9 +251,18 @@ class StudioTrayTests(unittest.TestCase):
         self.icon.MouseClick.fire(self.icon, SimpleNamespace(Button="Left"))
         self.assertEqual([call.args for call in self.backend.set_visible.call_args_list], [(False,), (True,)])
         self.window.evaluate_js.assert_not_called()
+        self.assertEqual([args.args[0] for args in core.PostWebMessageAsJson.call_args_list], [
+            '{"type":"studio-visibility","visible":false}',
+            '{"type":"studio-visibility","visible":true}',
+            '{"type":"studio-visibility","visible":false}',
+            '{"type":"studio-visibility","visible":true}',
+        ])
         self.tray.dispose()
         self.assertEqual(self.form.Resize.handlers, [])
         self.assertEqual(self.form.Activated.handlers, [])
+        self.backend.set_visible.reset_mock()
+        late_resize(self.form, None)
+        self.backend.set_visible.assert_not_called()
 
     def test_menu_and_timer_read_latest_snapshot(self):
         self.assertTrue(self.icon.Visible)

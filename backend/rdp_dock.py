@@ -356,7 +356,8 @@ class RdpDock:
         self._transition_deadline = 0.0
         self._was_minimized = False
         self._restore_pending = False
-        self._resize_hooked = False
+        self._resize_form = None
+        self._resize_handler = self._on_form_resize
         self._fullscreen_state: dict = {"active": False}
 
     def bind(self, window, *, ico_path=None):
@@ -421,6 +422,12 @@ class RdpDock:
             except Exception:
                 pass
             finally:
+                form, self._resize_form = self._resize_form, None
+                if form is not None:
+                    try:
+                        form.Resize -= self._resize_handler
+                    except Exception:
+                        pass
                 self._cleanup_handle()
                 self._host = None
         self._window = None
@@ -436,7 +443,7 @@ class RdpDock:
         return form is not None and not getattr(form, "IsDisposed", False) and getattr(form, "IsHandleCreated", True)
 
     def _drain_ui(self, _sender=None, _args=None):
-        if get_ident() != self._ui_thread_id or self._draining_ui:
+        if not self._accept_ui or get_ident() != self._ui_thread_id or self._draining_ui:
             return
         # COM can pump Windows messages while a call is in progress.
         self._draining_ui = True
@@ -579,17 +586,14 @@ class RdpDock:
         self._was_minimized = minimized
         return minimized
 
-    def _hook_form_resize(self, form):
-        if self._resize_hooked or not hasattr(form, "Resize"):
-            return
-        try:
-            def _on_resize(sender, _args):
-                self._check_minimized(sender)
+    def _on_form_resize(self, sender, _args):
+        if self._accept_ui and self._form_ready(sender):
+            self._check_minimized(sender)
 
-            form.Resize += _on_resize
-            self._resize_hooked = True
-        except Exception:
-            pass
+    def _hook_form_resize(self, form):
+        if self._resize_form is None and hasattr(form, "Resize"):
+            form.Resize += self._resize_handler
+            self._resize_form = form
 
     def _next_status_seq(self):
         with self._status_lock:

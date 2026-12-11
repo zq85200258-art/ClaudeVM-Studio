@@ -3,15 +3,14 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { GlassSidebar } from './components/GlassSidebar';
 import { GlassToast, type ToastNotice } from './components/GlassToast';
 import { TopStatusBar } from './components/TopStatusBar';
-import { bridgeClient } from './services/bridge';
+import { bridgeClient, SNAPSHOT_SECTIONS, snapshotCursor, type SnapshotResponse } from './services/bridge';
 import type {
   AppearanceSettings,
-  CockpitSnapshot,
   EditableConfig,
   NavTab,
   PlanSettingsPayload,
   ToastTone,
-  TransportKind,
+  RevisionedSnapshot,
 } from './types/api';
 import {
   applyAppearanceToDom,
@@ -34,12 +33,22 @@ export function App() {
   const [appearance, setAppearance] = useState<AppearanceSettings>(loadInitialAppearance);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [shutdownOpen, setShutdownOpen] = useState(false);
-  const [snapshot, setSnapshot] = useState<CockpitSnapshot | null>(null);
+  const [snapshotRecord, setSnapshotRecord] = useState<SnapshotResponse<RevisionedSnapshot> | null>(null);
+  const snapshot = snapshotRecord?.data ?? null;
+  const transport = snapshotRecord?.transport ?? 'mock';
   const [config, setConfig] = useState<EditableConfig | null>(null);
-  const [transport, setTransport] = useState<TransportKind>('mock');
+  const [now, setNow] = useState(Date.now);
+  const [nativeVisible, setNativeVisible] = useState(true);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
+  const committedRef = useRef<SnapshotResponse<RevisionedSnapshot> | null>(null);
+  const refreshQueueRef = useRef<{ active: Promise<void> | null; pending: Promise<void> | null }>({
+    active: null, pending: null,
+  });
+  const configRequestRef = useRef(0);
+  const mountedRef = useRef(false);
+  const nativeVisibleRef = useRef(true);
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
   const toastRemainingRef = useRef(TOAST_DURATION_MS);
@@ -111,43 +120,123 @@ export function App() {
     return () => clearToastTimer();
   }, [clearToastTimer]);
 
-  const refresh = useCallback(async () => {
-    try {
-      const data = await bridgeClient.getSnapshot();
-      setSnapshot(data);
-      setTransport(bridgeClient.getTransport());
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : '读取状态失败', 'danger');
-    }
-  }, [showNotice]);
-
   const refreshConfig = useCallback(async () => {
+    const binding = committedRef.current;
+    if (!binding) return;
+    const request = ++configRequestRef.current;
     try {
       const cfg = await bridgeClient.getConfig();
-      setConfig(cfg);
+      const current = committedRef.current;
+      if (mountedRef.current && request === configRequestRef.current
+        && binding.generation === bridgeClient.getTransportGeneration()
+        && current !== null && binding.generation === current.generation
+        && binding.data.snapshot_epoch === current.data.snapshot_epoch) {
+        setConfig(cfg);
+      }
     } catch {
-      // keep existing
+      // Keep the latest config for this binding.
     }
   }, []);
 
+  const refreshPass = useCallback(async () => {
+    const previous = committedRef.current;
+    try {
+      const response = previous
+        ? await bridgeClient.getSnapshotDelta(snapshotCursor(previous.data), previous.generation)
+        : await bridgeClient.getSnapshot().then(({ data, ...binding }) => ({
+          ...binding, data: { full: true as const, snapshot: data },
+        }));
+      const { generation, transport, data } = response;
+      if (!mountedRef.current || generation !== bridgeClient.getTransportGeneration()) return;
+
+      const stamp = data.full ? data.snapshot : data;
+      const sameBinding = previous !== null && previous.generation === generation
+        && previous.data.snapshot_epoch === stamp.snapshot_epoch;
+      if (sameBinding && (stamp.snapshot_rev < previous.data.snapshot_rev
+        || SNAPSHOT_SECTIONS.some((key) => stamp.revisions[key] < previous.data.revisions[key]))) return;
+
+      let next: RevisionedSnapshot;
+      if (data.full) {
+        next = data.snapshot;
+      } else {
+        if (!sameBinding || data.snapshot_rev === previous.data.snapshot_rev) return;
+        next = { ...previous.data, ...data.changed, ...snapshotCursor(data) };
+      }
+      const commit = { generation, transport, data: next };
+      committedRef.current = commit;
+      setSnapshotRecord(commit);
+      if (!sameBinding) {
+        setConfig(null);
+        void refreshConfig();
+      }
+    } catch (err) {
+      if (mountedRef.current) showNotice(err instanceof Error ? err.message : '读取状态失败', 'danger');
+    }
+  }, [refreshConfig, showNotice]);
+
+  const refresh = useCallback((): Promise<void> => {
+    const queue = refreshQueueRef.current;
+    const start = () => {
+      const pass = refreshPass().finally(() => { queue.active = null; });
+      queue.active = pass;
+      return pass;
+    };
+
+    if (queue.pending) return queue.pending;
+    if (!queue.active) return start();
+    queue.pending = queue.active.then(() => {
+      queue.pending = null;
+      return start();
+    });
+    return queue.pending;
+  }, [refreshPass]);
+
   useEffect(() => {
-    void refresh();
-    void refreshConfig();
+    mountedRef.current = true;
+    if (!committedRef.current && !refreshQueueRef.current.active) void refresh();
 
     const onPywebviewReady = () => {
-      void refresh();
-      void refreshConfig();
+      // A pending desktop startup already owns the first read.
+      if (committedRef.current) void refresh();
     };
+    const onNativeVisibility = ({ data }: MessageEvent) => {
+      if (data?.type !== 'studio-visibility' || typeof data.visible !== 'boolean') return;
+      nativeVisibleRef.current = data.visible;
+      setNativeVisible(data.visible);
+      if (data.visible) {
+        setNow(Date.now());
+        void refresh();
+      }
+    };
+    const onDocumentVisibility = () => {
+      if (!document.hidden && nativeVisibleRef.current) {
+        setNow(Date.now());
+        void refresh();
+      }
+    };
+    const webview = window.chrome?.webview;
     window.addEventListener('pywebviewready', onPywebviewReady);
+    webview?.addEventListener('message', onNativeVisibility as EventListener);
+    document.addEventListener('visibilitychange', onDocumentVisibility);
 
-    const id = window.setInterval(() => {
-      void refresh();
+    const poll = window.setInterval(() => {
+      if (!document.hidden && nativeVisibleRef.current && (committedRef.current || !refreshQueueRef.current.active)) {
+        void refresh();
+      }
     }, 5000);
+    const tick = window.setInterval(() => {
+      if (!document.hidden && nativeVisibleRef.current) setNow(Date.now());
+    }, 1000);
+
     return () => {
+      mountedRef.current = false;
       window.removeEventListener('pywebviewready', onPywebviewReady);
-      window.clearInterval(id);
+      webview?.removeEventListener('message', onNativeVisibility as EventListener);
+      document.removeEventListener('visibilitychange', onDocumentVisibility);
+      window.clearInterval(poll);
+      window.clearInterval(tick);
     };
-  }, [refresh, refreshConfig]);
+  }, [refresh]);
 
   const runAction = useCallback(
     async (
@@ -181,14 +270,14 @@ export function App() {
           showNotice(res.error?.message || '保存配置失败', 'danger');
           return;
         }
-        if (res.data) setConfig(res.data);
         await refresh();
+        await refreshConfig();
         showNotice(message, 'ok');
       } finally {
         setPendingAction(null);
       }
     },
-    [refresh, showNotice]
+    [refresh, refreshConfig, showNotice]
   );
 
   const handleUpdatePlanSettings = useCallback(
@@ -200,7 +289,8 @@ export function App() {
           showNotice(res.error?.message || '更新套餐规则失败', 'danger');
           return;
         }
-        await Promise.all([refresh(), refreshConfig()]);
+        await refresh();
+        await refreshConfig();
         showNotice(
           payload.has_five_hour_limit
             ? `已切换套餐规则：${payload.plan_label}`
@@ -352,6 +442,7 @@ export function App() {
           {!isDesktopFullscreen && (
             <TopStatusBar
               snapshot={snapshot}
+              now={now}
               appearance={appearance}
               appearanceOpen={appearanceOpen}
               shutdownOpen={shutdownOpen}
@@ -403,6 +494,8 @@ export function App() {
                 {activeTab === 'desktop' && (
                   <DesktopView
                     snapshot={snapshot}
+                    now={now}
+                    nativeVisible={nativeVisible}
                     transport={transport}
                     pendingAction={pendingAction}
                     overlayOpen={topOverlayOpen}
@@ -437,6 +530,7 @@ export function App() {
                 {activeTab === 'bridge' && (
                   <BridgeView
                     snapshot={snapshot}
+                    now={now}
                     pendingAction={pendingAction}
                     onResetBreaker={() => void runAction('bridge_reset_breaker', 'bridge_reset_breaker', {}, '熔断器已复位')}
                     onResetSession={(slug) =>

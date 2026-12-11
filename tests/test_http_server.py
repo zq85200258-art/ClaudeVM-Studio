@@ -64,6 +64,34 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(config["data"]["schema_version"], "1.1")
 
+    def test_snapshot_post_uses_cursor_contract_and_request_validation(self):
+        _, _, full = self.request("GET", "snapshot")
+        data = full["data"]
+        self.assertEqual(set(data), {
+            "mode", "profile_name", "vm", "network", "bridge", "companion_services", "config_summary",
+            "snapshot_epoch", "snapshot_rev", "revisions",
+        })
+        cursor = {key: data[key] for key in ("snapshot_epoch", "snapshot_rev", "revisions")}
+        status, _, empty = self.request("POST", "snapshot", cursor)
+        self.assertEqual(status, 200)
+        self.assertEqual(empty["data"], {"full": False, **cursor, "changed": {}})
+
+        self.assertTrue(self.request("POST", "actions/vm_power", {"action": "stop"})[2]["ok"])
+        _, _, update = self.request("POST", "snapshot", cursor)
+        self.assertEqual(set(update["data"]["changed"]), {"vm"})
+        self.assertEqual(update["data"]["changed"]["vm"]["uptime_sec"], 0)
+        self.assertIsNone(update["data"]["changed"]["vm"]["uptime_started_at"])
+
+        for payload in ({}, {**cursor, "snapshot_epoch": "previous"}):
+            status, _, refill = self.request("POST", "snapshot", payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(set(refill["data"]), {"full", "snapshot"})
+            self.assertTrue(refill["data"]["full"])
+        self.assertEqual(self.request("POST", "snapshot", [])[2]["error"]["code"], "INVALID_PAYLOAD")
+        self.assertEqual(self.request("POST", "snapshot")[0], 415)
+        self.assertEqual(self.request("POST", "snapshot", cursor, headers={"Origin": "https://example.invalid"})[0], 403)
+        self.assertEqual(self.request("POST", "actions/get_snapshot_delta", cursor)[0], 404)
+
     def test_cors_preflight_echoes_exact_allowlist(self):
         for origin in ("http://localhost:5173", f"http://{LOOPBACK}:5173", "https://example.invalid"):
             with self.subTest(origin=origin):
@@ -138,7 +166,7 @@ class HttpTests(unittest.TestCase):
     def test_bearer_token_required_for_get_and_post_and_exempt_for_preflight(self):
         token = "synthetic-dev-token"
         self.server = self.enterContext(ApiServer(self.server.api, port=0, auth_token=token))
-        for method, route in (("GET", "snapshot"), ("GET", "config"), ("POST", "actions/vm_disconnect")):
+        for method, route in (("GET", "snapshot"), ("GET", "config"), ("POST", "snapshot"), ("POST", "actions/vm_disconnect")):
             for supplied in ("", "Bearer wrong-token", f"Basic {token}"):
                 status, headers, body = self.request(method, route, headers={
                     "Authorization": supplied, "Content-Type": "application/json",

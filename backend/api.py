@@ -82,6 +82,10 @@ class BackendAPI:
         return self._backend.snapshot()
 
     @endpoint
+    def get_snapshot_delta(self, payload: dict | None = None):
+        return self._backend.snapshot(payload)
+
+    @endpoint
     def get_config(self, payload: dict | None = None):
         config, _, _ = self._backend.store.current(include_sampling=False)
         return config

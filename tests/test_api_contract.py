@@ -1,6 +1,7 @@
 import inspect
 import unittest
 from datetime import datetime
+from time import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -34,7 +35,7 @@ class MockApiTests(unittest.TestCase):
 
     def test_public_api_and_payload_signatures(self):
         public = {name for name in dir(self.api) if not name.startswith("_")}
-        self.assertEqual(public, ACTIONS | {"get_snapshot", "get_config"})
+        self.assertEqual(public, ACTIONS | {"get_snapshot", "get_snapshot_delta", "get_config"})
         for name in public:
             payload, = inspect.signature(getattr(self.api, name)).parameters.values()
             self.assertEqual(payload.name, "payload")
@@ -46,6 +47,7 @@ class MockApiTests(unittest.TestCase):
         config = self.success(self.api.get_config())
         self.assertEqual(set(snapshot), {
             "mode", "profile_name", "vm", "network", "bridge", "companion_services", "config_summary",
+            "snapshot_epoch", "snapshot_rev", "revisions",
         })
         self.assertEqual(set(config), {
             "schema_version", "profile_name", "vm", "network", "bridge", "companion_services", "ui",
@@ -53,7 +55,7 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(snapshot["mode"], "mock")
         self.assertEqual(config["schema_version"], "1.1")
         self.assertEqual(set(snapshot["vm"]), {
-            "name", "state", "uptime_sec", "cpu_count", "dynamic_memory", "memory_assigned_mb",
+            "name", "state", "uptime_sec", "uptime_started_at", "cpu_count", "dynamic_memory", "memory_assigned_mb",
             "memory_demand_mb", "memory_min_mb", "memory_max_mb", "host_ram_free_mb", "host_ram_total_mb",
             "rdp_state", "rdp_resolution", "rdp_status_text", "policies",
         })
@@ -62,13 +64,74 @@ class MockApiTests(unittest.TestCase):
             "actual_country", "colo", "exit_verified", "latency_ms", "last_checked_at", "ports",
         })
         self.assertEqual(set(snapshot["bridge"]), {
-            "enabled", "daemon_healthy", "daemon_stale", "heartbeat_age_sec", "guest_claude_installed",
+            "enabled", "daemon_healthy", "daemon_stale", "heartbeat_age_sec", "heartbeat_at", "guest_claude_installed",
             "guest_claude_logged_in", "default_model", "guest_exit_ip", "last_error", "queues",
             "quota", "circuit_breaker", "sessions",
         })
         self.assertEqual(set(snapshot["config_summary"]), {
             "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
         })
+
+    @staticmethod
+    def cursor(snapshot):
+        return {key: snapshot[key] for key in ("snapshot_epoch", "snapshot_rev", "revisions")}
+
+    def test_deltas_stamp_atomic_config_batch_and_recover_invalid_cursors(self):
+        first = self.success(self.api.get_snapshot())
+        cursor = self.cursor(first)
+        legacy = self.success(self.api.get_snapshot({}))
+        self.assertEqual(self.cursor(legacy), cursor)
+        self.assertEqual(set(cursor["revisions"]), set(first) - set(cursor))
+        self.assertEqual(self.success(self.api.get_snapshot_delta(cursor)), {**cursor, "full": False, "changed": {}})
+
+        self.success(self.api.save_config({"profile_name": "Example profile", "ui": {"language": "en-US"}}))
+        delta = self.success(self.api.get_snapshot_delta(cursor))
+        self.assertEqual(set(delta["changed"]), {"profile_name", "config_summary"})
+        self.assertEqual(delta["snapshot_rev"], cursor["snapshot_rev"] + 1)
+        self.assertEqual(delta["revisions"]["profile_name"], cursor["revisions"]["profile_name"] + 1)
+        self.assertEqual(delta["revisions"]["config_summary"], cursor["revisions"]["config_summary"] + 1)
+
+        wrong_section = {**cursor["revisions"], "extra": 0}
+        wrong_type = {**cursor["revisions"], "vm": True}
+        for invalid in (
+            None, {}, {**cursor, "snapshot_epoch": "incompatible"},
+            {**cursor, "snapshot_rev": float("inf")}, {**cursor, "snapshot_rev": 1 << 53},
+            {**cursor, "snapshot_rev": delta["snapshot_rev"] + 1},
+            {**cursor, "snapshot_rev": delta["snapshot_rev"]},
+            {**cursor, "revisions": wrong_section}, {**cursor, "revisions": wrong_type},
+            {**cursor, "revisions": {**cursor["revisions"], "vm": 1}},
+            {**cursor, "revisions": {key: value for key, value in cursor["revisions"].items() if key != "vm"}},
+        ):
+            with self.subTest(invalid=invalid):
+                refill = self.success(self.api.get_snapshot_delta(invalid))
+                self.assertEqual(set(refill), {"full", "snapshot"})
+                self.assertIs(refill["full"], True)
+                self.assertEqual(self.cursor(refill["snapshot"]), self.cursor(delta))
+
+    def test_mock_clock_numbers_tick_and_expiry_publishes_bridge_only(self):
+        now = time()
+        backend = self.api._backend
+        backend._heartbeat = now - 54
+        backend._call_history = [now - 20]
+        with patch("backend.mock_backend.time", side_effect=(now, now + 2, now + 2, now + 7)):
+            first = self.success(self.api.get_snapshot())
+            self.assertTrue(first["bridge"]["daemon_healthy"])
+            cursor = self.cursor(first)
+            self.assertEqual(self.success(self.api.get_snapshot_delta(cursor))["changed"], {})
+            tick = self.success(self.api.get_snapshot())
+            self.assertEqual(tick["vm"]["uptime_sec"], first["vm"]["uptime_sec"] + 2)
+            self.assertEqual(tick["bridge"]["heartbeat_age_sec"], first["bridge"]["heartbeat_age_sec"] + 2)
+            guard = tick["bridge"]["quota"]["local_guard"]
+            self.assertTrue(guard["cooldown_until"].endswith("Z"))
+            self.assertEqual(guard["cooldown_remaining_sec"], 3)
+            delta = self.success(self.api.get_snapshot_delta(cursor))
+        self.assertEqual(set(delta["changed"]), {"bridge"})
+        bridge = delta["changed"]["bridge"]
+        self.assertTrue(bridge["daemon_stale"])
+        self.assertFalse(bridge["daemon_healthy"])
+        self.assertEqual(bridge["heartbeat_age_sec"], 61)
+        self.assertEqual(bridge["quota"]["local_guard"]["cooldown_remaining_sec"], 0)
+        self.assertEqual(delta["snapshot_rev"], cursor["snapshot_rev"] + 1)
 
     def test_validate_and_save_partial_config_in_memory(self):
         patch_data = {"profile_name": "Example profile", "ui": {"glass_opacity": 74, "blur_px": 10}}
@@ -151,7 +214,7 @@ class MockApiTests(unittest.TestCase):
         self.assertFalse(quota["five_hour"]["enabled"])
         self.assertTrue(quota["weekly"]["opus_enabled"])
         self.assertEqual(set(quota["local_guard"]), {
-            "cooldown_min_sec", "cooldown_max_sec", "cooldown_remaining_sec",
+            "cooldown_min_sec", "cooldown_max_sec", "cooldown_remaining_sec", "cooldown_until",
         })
 
     def test_bridge_refresh_quota_returns_independent_mock_bridge_block(self):

@@ -3,6 +3,7 @@
 import ipaddress
 import math
 import re
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep, time
@@ -150,13 +151,13 @@ def quota_snapshot(plan, status, calls, now):
     cooldown = plan["cooldown_sec"]
     quota = as_dict(status.get("quota"))
     guard = as_dict(status.get("local_guard", quota.get("local_guard")))
-    last_call = max(calls, default=0)
+    recent_end = bisect_right(calls, now)
     until = parse_time(guard.get("cooldown_until"))
     remaining = guard.get("cooldown_remaining_sec")
+    if until is None and type(remaining) is not int and recent_end:
+        until = calls[recent_end - 1] + cooldown
     if until is not None:
         remaining = max(0, math.ceil(until - now))
-    elif type(remaining) is not int:
-        remaining = max(0, math.ceil(last_call + cooldown - now))
     return {
         "plan_label": plan["label"],
         "source": "official_sync" if official_available else "local_counter",
@@ -165,7 +166,7 @@ def quota_snapshot(plan, status, calls, now):
         "five_hour": {
             "enabled": five_enabled,
             "used_percent": five_percent if five_enabled else None,
-            "calls_count": sum(now - stamp <= 5 * 3600 for stamp in calls),
+            "calls_count": recent_end - bisect_left(calls, now - 5 * 3600),
             "resets_at": (
                 iso_utc(five_resets_ts) if five_enabled and official_available and five_resets_ts is not None else None
             ),
@@ -175,7 +176,7 @@ def quota_snapshot(plan, status, calls, now):
             "used_percent": week_percent if week_enabled else None,
             "opus_enabled": opus_enabled,
             "opus_used_percent": opus_percent if opus_enabled else None,
-            "calls_count": sum(now - stamp <= 7 * 86400 for stamp in calls),
+            "calls_count": recent_end - bisect_left(calls, now - 7 * 86400),
             "resets_at": (
                 iso_utc(week_resets_ts) if week_enabled and official_available and week_resets_ts is not None else None
             ),
@@ -184,6 +185,7 @@ def quota_snapshot(plan, status, calls, now):
             "cooldown_min_sec": count(guard.get("cooldown_min_sec", cooldown)),
             "cooldown_max_sec": count(guard.get("cooldown_max_sec", cooldown)),
             "cooldown_remaining_sec": count(remaining),
+            "cooldown_until": timestamp_or_none(until),
         },
     }
 
@@ -208,7 +210,20 @@ def status_signature(path):
 
 
 def bridge_snapshot(config, status=None, calls=None, breaker=None, sessions=None, *, now=None):
+    return render_bridge(config, bridge_sample(status, calls, breaker, sessions), now=now)
+
+
+def bridge_sample(status=None, calls=None, breaker=None, sessions=None):
+    try:
+        stamps = sorted(history_times(calls))
+    except RecursionError:
+        stamps = []
+    return status, stamps, breaker, list(session_rows(sessions))
+
+
+def render_bridge(config, sample, *, now=None):
     now = time() if now is None else now
+    status, calls, breaker, sessions = sample
     status = as_dict(status)
     breaker = as_dict(breaker)
     heartbeat = parse_time(status.get("heartbeat_at", status.get("heartbeat", status.get("updated_at"))))
@@ -224,28 +239,25 @@ def bridge_snapshot(config, status=None, calls=None, breaker=None, sessions=None
     until = parse_time(breaker.get("until"))
     tripped = breaker.get("tripped") is True and (until is None or until > now)
     queues = as_dict(status.get("queues"))
-    try:
-        recent = [stamp for stamp in history_times(calls) if stamp <= now]
-    except RecursionError:
-        recent = []
     return {
         "enabled": enabled,
         "daemon_healthy": enabled and not stale and status.get("daemon_healthy", True) is True,
         "daemon_stale": enabled and stale,
         "heartbeat_age_sec": round(age or 0, 1),
+        "heartbeat_at": iso_utc(heartbeat) if heartbeat is not None else None,
         "guest_claude_installed": status.get("guest_claude_installed") is True,
         "guest_claude_logged_in": status.get("guest_claude_logged_in") is True,
         "default_model": config["default_model"],
         "guest_exit_ip": safe_ip(status.get("guest_exit_ip")),
         "last_error": "The bridge reported an error." if status.get("last_error") else "",
         "queues": {key: count(queues.get(key)) for key in ("queued", "running", "completed")},
-        "quota": quota_snapshot(config["plan"], status, recent, now),
+        "quota": quota_snapshot(config["plan"], status, calls, now),
         "circuit_breaker": {
             "tripped": tripped,
             "reason": "Local guard is paused." if tripped else "",
             "until": iso_utc(until) if until is not None and tripped else None,
         },
-        "sessions": list(session_rows(sessions)),
+        "sessions": [row.copy() for row in sessions],
     }
 
 
@@ -255,6 +267,7 @@ class BridgeAdapter:
         self.root = base / config["root_dir"] if config["root_dir"] else None
         self._last_read = {}
         self._read_lock = Lock()
+        self.cached_sample = None
 
     def _path(self, field, *, strict=False):
         value = self.config[field]
@@ -302,13 +315,10 @@ class BridgeAdapter:
             return value
 
     def snapshot(self):
-        if not self.config["enabled"]:
-            return bridge_snapshot(self.config)
-        return bridge_snapshot(
-            self.config, *(self._read_sample(field) for field in (
-                "status_file", "call_history_file", "circuit_breaker_file", "sessions_file",
-            )),
-        )
+        self.cached_sample = bridge_sample(*(self._read_sample(field) for field in (
+            "status_file", "call_history_file", "circuit_breaker_file", "sessions_file",
+        ))) if self.config["enabled"] else bridge_sample()
+        return render_bridge(self.config, self.cached_sample)
 
     def _state_path(self, field):
         path = self._path(field, strict=True)

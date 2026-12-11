@@ -11,6 +11,7 @@ Every backend method MUST be exposed identically on BOTH transports:
 1. **Production Desktop (`pywebview`)**: `window.pywebview.api.<method_name>(payload_dict)`
 2. **Local HTTP Dev Server** (`python -m backend --mock --dev-http --port 18790`)
    - `GET /api/v1/snapshot` calls `get_snapshot()`.
+   - `POST /api/v1/snapshot` calls `get_snapshot_delta(cursor)` with a JSON object. The same origin, authentication, body size, and deadline rules apply to both POST routes.
    - `GET /api/v1/config` calls `get_config()`.
    - `POST /api/v1/actions/<method_name>` calls `<method_name>(payload)`. Every action request requires `Content-Type: application/json`, including requests with an empty body.
    - HTTP binds to IPv4 loopback. Cross-origin browser access is allowed from `http://localhost:5173` and `http://127.0.0.1:5173`.
@@ -60,7 +61,7 @@ Action errors use an HTTP 200 response with `ok: false`. Transport failures use 
 
 ## 2. Core Read Endpoints
 
-### 2.1 `get_snapshot()` (`GET /api/v1/snapshot`)
+### 2.1 `get_snapshot()` and `get_snapshot({})` (`GET /api/v1/snapshot`)
 
 Returns the complete live cockpit snapshot in one fast call (target latency **< 150 ms** by caching slow probes in background worker threads — NEVER block the UI thread on `curl` or PowerShell!).
 
@@ -68,10 +69,22 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
 {
   "mode": "live | mock",
   "profile_name": "Default Isolated Workspace",
+  "snapshot_epoch": "4c886978139241aaaaab786c294e61ee",
+  "snapshot_rev": 2,
+  "revisions": {
+    "mode": 0,
+    "profile_name": 0,
+    "vm": 1,
+    "network": 1,
+    "bridge": 1,
+    "companion_services": 0,
+    "config_summary": 0
+  },
   "vm": {
     "name": "Example VM",
     "state": "Running | Off | Starting | Stopping | Saved | Unknown",
     "uptime_sec": 3600,
+    "uptime_started_at": "2026-12-08T07:00:00Z",
     "cpu_count": 4,
     "dynamic_memory": true,
     "memory_assigned_mb": 4096,
@@ -112,6 +125,7 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "daemon_healthy": true,
     "daemon_stale": false,
     "heartbeat_age_sec": 4.2,
+    "heartbeat_at": "2026-12-08T07:59:55.800Z",
     "guest_claude_installed": true,
     "guest_claude_logged_in": true,
     "default_model": "opus",
@@ -140,7 +154,8 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
       "local_guard": {
         "cooldown_min_sec": 20,
         "cooldown_max_sec": 35,
-        "cooldown_remaining_sec": 0
+        "cooldown_remaining_sec": 0,
+        "cooldown_until": null
       }
     },
     "circuit_breaker": {
@@ -179,6 +194,14 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
 ```
 
 `timezone_redirection_blocked` describes the enforced policy. The client locks `redirect_timezone: false`, and the Windows guest must apply the Group Policy setting `fEnableTimeZoneRedirection=0` to enforce the block inside the VM.
+
+#### Snapshot deltas via `get_snapshot_delta(cursor)` (`POST /api/v1/snapshot`)
+
+Start with one full read. Send its `snapshot_epoch`, `snapshot_rev`, and `revisions` as the JSON object on the next poll. The revision map has exactly the seven keys shown above. Each value and the overall revision are nonnegative safe integers. The backend advances each changed section once and advances the overall revision once per committed batch.
+
+A compatible cursor receives `{ full: false, snapshot_epoch, snapshot_rev, revisions, changed }`. Each key in `changed` carries the complete value for that section. An unchanged snapshot returns `changed: {}`. Commit the new cursor together with the merged sections. A missing, incompatible, or out-of-range cursor receives `{ full: true, snapshot }` with the full data and its new cursor. A non-object payload uses `INVALID_PAYLOAD`, and a malformed JSON body uses `INVALID_JSON`.
+
+Full reads and changed sections always include `uptime_sec`, `heartbeat_age_sec`, and `cooldown_remaining_sec`. Use the UTC anchors to advance those displays locally and use the numeric fields when an anchor is `null`. Elapsed-time ticks keep the same revision. Transitions such as a stale heartbeat, an expired cooldown, and a health change advance the affected section. `network.last_checked_at` is the time of the most recent verification or authoritative telemetry sample and is empty while neither is available.
 
 ### 2.2 `get_config()` (`GET /api/v1/config`)
 Returns the redacted editable config object (matching `config.example.json` schema `1.1`). Secret fields like plaintext passwords/tokens/private keys are NEVER included; only path references (e.g. `credential_ref`). The optional `ui` appearance keys (`color_style`: `apple | cool | warm | neutral`, `glass_opacity`: `18–94`, `blur_px`: `0–48`, `glow_intensity`: `0–100`, `rim_intensity`: `0–100`) are additive and may be passed through verbatim when saving `config.local.json`.

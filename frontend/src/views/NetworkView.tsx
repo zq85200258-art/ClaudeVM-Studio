@@ -68,6 +68,7 @@ export function NetworkView({
   onCopyText,
 }: NetworkViewProps) {
   const { network, companion_services } = snapshot;
+  const lastChecked = Date.parse(network.last_checked_at);
 
   // Default to "AI-assisted fill" as requested
   const [editorMode, setEditorMode] = useState<ConfigEditorMode>('ai');
@@ -269,7 +270,7 @@ export function NetworkView({
               <span>三跳隔离链路与出口核验</span>
             </div>
             <div className="card-sub">
-              上次核验：<span className="mono">{new Date(network.last_checked_at).toLocaleTimeString()}</span>
+              上次核验：<span className="mono">{Number.isFinite(lastChecked) ? new Date(lastChecked).toLocaleTimeString() : '--'}</span>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>

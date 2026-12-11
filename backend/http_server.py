@@ -189,13 +189,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not self._trusted():
             return
         path = self.path.partition("?")[0]
-        if not path.startswith(ACTION_BASE):
+        if path == API_BASE + "snapshot":
+            method = "get_snapshot_delta"
+        elif path.startswith(ACTION_BASE):
+            method = path[len(ACTION_BASE):]
+        else:
             self._not_found()
             return
         if self.headers.get_content_type() != "application/json" or len(self.headers.get_all("Content-Type", [])) != 1:
             self._respond(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, failure("INVALID_REQUEST", "Use application/json."))
             return
-        if path[len(ACTION_BASE):] not in ACTIONS:
+        if path != API_BASE + "snapshot" and method not in ACTIONS:
             self._not_found()
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -230,4 +234,4 @@ class ApiHandler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             self._respond(HTTPStatus.BAD_REQUEST, failure("INVALID_JSON", "Request body must be valid JSON."))
             return
-        self._respond(HTTPStatus.OK, getattr(self.server.api, path[len(ACTION_BASE):])(payload))
+        self._respond(HTTPStatus.OK, getattr(self.server.api, method)(payload))

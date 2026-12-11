@@ -113,6 +113,8 @@ class StudioTray:
         self._timer = None
         self._restore_font = None
         self._window_state = None
+        self._visible = None
+        self._visibility_handler = self._on_visibility_changed
         self._exiting = False
         self._shown_hide_tip = False
         self._was_maximized = False
@@ -194,10 +196,8 @@ class StudioTray:
             timer.Start()
 
             form.FormClosed += lambda _s, _a: self.dispose()
-            for event in ("Resize", "Activated"):
-                if hasattr(form, event):
-                    hook = getattr(form, event)
-                    hook += self._on_visibility_changed
+            form.Resize += self._visibility_handler
+            form.Activated += self._visibility_handler
             form.FormClosing += lambda _s, args: self._on_form_closing(args, CloseReason, ToolTipIcon)
         except Exception:
             self.dispose()
@@ -216,13 +216,20 @@ class StudioTray:
                 icon.Text = tooltip
 
     def _set_visible(self, visible):
-        notify = getattr(self._backend, "set_visible", None)
-        if callable(notify):
-            notify(visible)
+        if self._visible == visible:
+            return
+        self._visible = visible
+        self._backend.set_visible(visible)
+        # WebView2 is optional until the page has initialized. This call returns on the STA.
+        with suppress(Exception):
+            core = self._form.browser.webview.CoreWebView2
+            if core is not None:
+                value = "true" if visible else "false"
+                core.PostWebMessageAsJson(f'{{"type":"studio-visibility","visible":{value}}}')
 
     def _on_visibility_changed(self, _sender, _args):
         form = self._form
-        if form is not None and not self._exiting:
+        if form is not None and not self._exiting and not form.IsDisposed:
             self._set_visible(form.Visible and form.WindowState != self._window_state.Minimized)
 
     def _on_form_closing(self, args, close_reason, tooltip_icon):
@@ -247,7 +254,7 @@ class StudioTray:
 
     def _restore_window(self):
         form = self._form
-        if form is None or form.IsDisposed:
+        if form is None or self._exiting or form.IsDisposed:
             return
 
         form.ShowInTaskbar = True
@@ -302,10 +309,10 @@ class StudioTray:
             self._window = None
 
         if form is not None:
-            for event in ("Resize", "Activated"):
-                with suppress(Exception):
-                    hook = getattr(form, event)
-                    hook -= self._on_visibility_changed
+            with suppress(Exception):
+                form.Resize -= self._visibility_handler
+            with suppress(Exception):
+                form.Activated -= self._visibility_handler
         if timer is not None:
             with suppress(Exception):
                 timer.Stop()

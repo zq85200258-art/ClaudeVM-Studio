@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { elapsedSeconds, remainingSeconds } from '../services/bridge';
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +23,7 @@ import { SPRING_SURFACE } from '../utils/springs';
 
 interface BridgeViewProps {
   snapshot: CockpitSnapshot;
+  now: number;
   pendingAction: string | null;
   onResetBreaker: () => void;
   onResetSession: (slug: string) => void;
@@ -40,6 +42,7 @@ const PLAN_PRESETS: Array<{ label: string; has5h: boolean; hasWeekly: boolean; h
 
 export function BridgeView({
   snapshot,
+  now,
   pendingAction,
   onResetBreaker,
   onResetSession,
@@ -50,6 +53,8 @@ export function BridgeView({
 }: BridgeViewProps) {
   const { bridge } = snapshot;
   const { quota } = bridge;
+  const guard = quota.local_guard;
+  const cooldown = remainingSeconds(guard.cooldown_until, guard.cooldown_remaining_sec, now);
 
   const [showPlanConfig, setShowPlanConfig] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -381,7 +386,7 @@ export function BridgeView({
             <div className="kv-row">
               <span className="kv-key">守护进程心跳</span>
               <span className={`badge ${bridge.daemon_healthy && !bridge.daemon_stale ? 'ok' : 'danger'} tabular`}>
-                {bridge.daemon_healthy ? `在线 · ${bridge.heartbeat_age_sec.toFixed(1)}s 前` : '异常'}
+                {bridge.daemon_healthy ? `在线 · ${elapsedSeconds(bridge.heartbeat_at, bridge.heartbeat_age_sec, now).toFixed(1)}s 前` : '异常'}
               </span>
             </div>
             <div className="kv-row">
@@ -445,8 +450,8 @@ export function BridgeView({
             <div className="kv-row">
               <span className="kv-key">当前冷却状态</span>
               <span className="badge ok tabular">
-                {quota.local_guard.cooldown_remaining_sec > 0
-                  ? `冷却中 ${quota.local_guard.cooldown_remaining_sec}s`
+                {cooldown > 0
+                  ? `冷却中 ${cooldown}s`
                   : '立即可调用'}
               </span>
             </div>

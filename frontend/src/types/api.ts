@@ -49,6 +49,7 @@ export interface VmSnapshot {
   name: string;
   state: 'Running' | 'Off' | 'Starting' | 'Stopping' | 'Saved' | 'Unknown';
   uptime_sec: number;
+  uptime_started_at: string | null;
   cpu_count: number;
   dynamic_memory: boolean;
   memory_assigned_mb: number;
@@ -133,6 +134,7 @@ export interface BridgeQuota {
     cooldown_min_sec: number;
     cooldown_max_sec: number;
     cooldown_remaining_sec: number;
+    cooldown_until: string | null;
   };
 }
 
@@ -141,6 +143,7 @@ export interface BridgeSnapshot {
   daemon_healthy: boolean;
   daemon_stale: boolean;
   heartbeat_age_sec: number;
+  heartbeat_at: string | null;
   guest_claude_installed: boolean;
   guest_claude_logged_in: boolean;
   default_model: 'opus' | 'sonnet' | string;
@@ -279,6 +282,18 @@ export interface CockpitSnapshot {
   companion_services: CompanionService[];
   config_summary: ConfigSummary;
 }
+
+export type SnapshotSection = keyof CockpitSnapshot;
+export interface SnapshotCursor {
+  snapshot_epoch: string;
+  snapshot_rev: number;
+  revisions: Record<SnapshotSection, number>;
+}
+
+export type RevisionedSnapshot = CockpitSnapshot & SnapshotCursor;
+export type SnapshotDelta =
+  | (SnapshotCursor & { full: false; changed: Partial<CockpitSnapshot> })
+  | { full: true; snapshot: RevisionedSnapshot };
 
 export interface RdpLayoutPayload {
   visible: boolean;
