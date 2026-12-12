@@ -48,7 +48,8 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(set(catalog["profiles"][0]), {"id", "profile_name", "account_label"})
         epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
         self.assertNotEqual(initial["snapshot_epoch"], epoch)
-        self.assertTrue(self.api.vm_connect()["ok"])
+        self.assertEqual(self.api.vm_connect()["error"]["code"], "PROFILE_CHANGED")
+        self.assertTrue(self.api.vm_connect({"expected_snapshot_epoch": epoch})["ok"])
         switched = self.success(self.api.switch_profile({"profile_id": "second", "catalog_revision": 1}))
         self.assertEqual(switched["vm"]["rdp_state"], "disconnected")
         self.assertEqual(self.success(self.api.get_config())["schema_version"], "1.1")
@@ -75,7 +76,9 @@ class MockApiTests(unittest.TestCase):
         self.error(self.api.studio_run_audit({"profile_id": "default", "catalog_revision": 1}), "PROFILE_CHANGED")
         self.error(self.api.studio_run_audit({"profile_id": "missing", "catalog_revision": 0}), "NOT_FOUND")
         result = self.success(self.api.studio_run_audit({"profile_id": "default", "catalog_revision": 0}))
-        self.assertEqual(set(result), {"checks"})
+        self.assertEqual(set(result), {"audit_id", "checks"})
+        self.assertIsInstance(result["audit_id"], str)
+        self.assertTrue(result["audit_id"])
         self.assertEqual([row["check"] for row in result["checks"]], list(CHECKS))
         for row in result["checks"]:
             self.assertEqual(set(row), {"check", "status", "code", "summary"})
@@ -105,8 +108,8 @@ class MockApiTests(unittest.TestCase):
         })
         self.assertEqual(set(snapshot["bridge"]), {
             "enabled", "daemon_healthy", "daemon_stale", "heartbeat_age_sec", "heartbeat_at", "guest_claude_installed",
-            "guest_claude_logged_in", "default_model", "guest_exit_ip", "last_error", "queues",
-            "quota", "circuit_breaker", "sessions", "default_effort", "effort_source", "effort_revision",
+            "guest_claude_logged_in", "default_model", "guest_exit_ip", "last_error", "active_job_id", "active_job_stage",
+            "queues", "quota", "circuit_breaker", "sessions", "default_effort", "effort_source", "effort_revision",
         })
         self.assertEqual(set(snapshot["config_summary"]), {
             "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
@@ -151,7 +154,7 @@ class MockApiTests(unittest.TestCase):
     def test_mock_clock_numbers_tick_and_expiry_publishes_bridge_only(self):
         now = time()
         backend = self.api._backend
-        backend._heartbeat = now - 54
+        backend._heartbeat = now - 84
         backend._call_history = [now - 20]
         with patch("backend.mock_backend.time", side_effect=(now, now + 2, now + 2, now + 7)):
             first = self.success(self.api.get_snapshot())
@@ -169,7 +172,7 @@ class MockApiTests(unittest.TestCase):
         bridge = delta["changed"]["bridge"]
         self.assertTrue(bridge["daemon_stale"])
         self.assertFalse(bridge["daemon_healthy"])
-        self.assertEqual(bridge["heartbeat_age_sec"], 61)
+        self.assertEqual(bridge["heartbeat_age_sec"], 91)
         self.assertEqual(bridge["quota"]["local_guard"]["cooldown_remaining_sec"], 0)
         self.assertEqual(delta["snapshot_rev"], cursor["snapshot_rev"] + 1)
 
@@ -354,3 +357,34 @@ class MockApiTests(unittest.TestCase):
             }))
             self.assertEqual(saved["vm"]["rdp"]["port"], 13395)
         self.assertEqual(observed, ["update_layout", "set_fullscreen", "quiesce", "quiesce"])
+
+    def test_all_workspace_actions_enforce_expected_snapshot_epoch_when_supplied(self):
+        epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        service_id = self.success(self.api.get_config())["companion_services"][0]["id"]
+        calls = (
+            (self.api.vm_connect, {}),
+            (self.api.vm_disconnect, {}),
+            (self.api.vm_power, {"action": "start"}),
+            (self.api.vm_apply_memory_preset, {"preset_id": "balanced", "allow_restart": True}),
+            (self.api.vm_toggle_clipboard, {"enabled": True}),
+            (self.api.network_restart_gateway, {}),
+            (self.api.service_action, {"id": service_id, "action": "inspect"}),
+            (self.api.bridge_reset_breaker, {}),
+            (self.api.bridge_reset_session, {"slug": "*"}),
+            (self.api.bridge_restart_daemon, {}),
+            (self.api.bridge_refresh_quota, {}),
+            (self.api.bridge_update_plan_settings, {"default_effort": "medium"}),
+        )
+        for method, base_payload in calls:
+            with self.subTest(method=method.__name__):
+                self.error(method({**base_payload, "expected_snapshot_epoch": "stale-epoch"}), "PROFILE_CHANGED")
+                self.error(method({**base_payload, "expected_snapshot_epoch": ""}), "INVALID_PAYLOAD")
+                self.error(method({**base_payload, "expected_snapshot_epoch": 123}), "INVALID_PAYLOAD")
+        current_epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        self.assertEqual(current_epoch, epoch)
+        for method, base_payload in calls:
+            with self.subTest(valid=method.__name__):
+                self.success(method({**base_payload, "expected_snapshot_epoch": current_epoch}))
+                current_epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        self.error(self.api.studio_cancel_audit({"audit_id": "../bad"}), "INVALID_PAYLOAD")
+        self.assertEqual(self.success(self.api.studio_cancel_audit({"audit_id": "0123456789abcdef"})), {"cancelled": False})

@@ -59,6 +59,7 @@ export interface VmSnapshot {
   host_ram_free_mb: number;
   host_ram_total_mb: number;
   rdp_state: 'disconnected' | 'connecting' | 'connected' | 'error';
+  rdp_attached?: boolean;
   rdp_resolution: string;
   rdp_status_text: string;
   policies: VmPolicies;
@@ -99,20 +100,19 @@ export interface BridgeSession {
   updated_at: string;
 }
 
-export interface QuotaFiveHour {
+export interface QuotaWindow {
   enabled: boolean;
   used_percent: number | null;
   calls_count: number;
   resets_at: string | null;
+  sampled_at?: string | null;
 }
 
-export interface QuotaWeekly {
-  enabled: boolean;
-  used_percent: number | null;
+export type QuotaFiveHour = QuotaWindow;
+
+export interface QuotaWeekly extends QuotaWindow {
   opus_enabled: boolean;
   opus_used_percent: number | null;
-  calls_count: number;
-  resets_at: string | null;
 }
 
 export type QuotaSourceKind =
@@ -152,6 +152,9 @@ export interface BridgeSnapshot {
   effort_revision: string | null;
   guest_exit_ip: string;
   last_error: string;
+  active_job_id?: string | null;
+  active_job_stage?: string | null;
+  quota_refresh_state?: 'sampled' | 'deferred' | 'failed' | 'timeout' | string;
   queues: {
     queued: number;
     running: number;
@@ -291,12 +294,17 @@ export const ISOLATION_CHECKS = [
 export type IsolationCheck = typeof ISOLATION_CHECKS[number];
 
 export interface IsolationAudit {
+  audit_id?: string;
   checks: Array<{
     check: IsolationCheck;
     status: 'pass' | 'warn' | 'fail' | 'skip';
     code: string;
     summary: string;
   }>;
+}
+
+export interface WorkspaceActionOptions {
+  expectedSnapshotEpoch?: string;
 }
 
 export type CatalogAction = 'profile_create' | 'profile_update' | 'profile_remove' | 'switch_profile';
@@ -377,12 +385,17 @@ export interface RdpLayoutResult {
 export const THINKING_EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ThinkingEffort = typeof THINKING_EFFORTS[number];
 
-export type PlanSettingsPayload = {
-  default_effort: ThinkingEffort;
-  effort_revision?: string;
-} | {
-  plan_label: string;
-  has_five_hour_limit: boolean;
-  has_weekly_limit: boolean;
-  has_weekly_opus_limit: boolean;
+export type PlanSettingsPayload = (
+  | {
+      default_effort: ThinkingEffort;
+      effort_revision?: string;
+    }
+  | {
+      plan_label: string;
+      has_five_hour_limit: boolean;
+      has_weekly_limit: boolean;
+      has_weekly_opus_limit: boolean;
+    }
+) & {
+  expected_snapshot_epoch?: string;
 };

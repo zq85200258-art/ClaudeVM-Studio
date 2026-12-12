@@ -15,6 +15,8 @@ from .adapters.windows import powershell
 from .common import ROOT, BackendError, is_unsafe_path_str, reject_reparse_chain
 
 RESIZE_SETTLE_SEC = 0.28
+RESIZE_BACKOFF_STEPS = (0.5, 1.0, 2.0, 5.0)
+STATUS_POLL_INTERVAL_SEC = 0.25
 UI_TIMEOUT_SEC = 2.0
 DETACH_TIMEOUT_MS = 800
 APP_USER_MODEL_ID = "ClaudeVM.Studio"
@@ -337,8 +339,9 @@ def read_credential(path: Path) -> tuple[str, str, str]:
 
 
 class RdpDock:
-    def __init__(self, *, native_dir=ROOT / "native"):
+    def __init__(self, *, native_dir=ROOT / "native", on_status_change=None):
         self._native_dir = Path(native_dir)
+        self._on_status_change = on_status_change
         self._window = None
         self._host = None
         self._ui_thread_id = None
@@ -369,8 +372,13 @@ class RdpDock:
         self._last_radius = None
         self._last_generation = None
         self._last_conn_state = 0
+        self._disconnecting = False
         self._disconnect_requested = False
         self._session_epoch = 0
+        self._resize_backoff_key = None
+        self._resize_backoff_failures = 0
+        self._resize_backoff_until = 0.0
+        self._last_status_poll_at = 0.0
         self._bounds_changed_at = 0.0
         self._immediate_resize = False
         self._transition_deadline = 0.0
@@ -379,6 +387,9 @@ class RdpDock:
         self._resize_form = None
         self._resize_handler = self._on_form_resize
         self._fullscreen_state: dict = {"active": False}
+
+    def set_status_callback(self, callback):
+        self._on_status_change = callback
 
     def bind(self, window, *, ico_path=None):
         self._window = window
@@ -465,6 +476,38 @@ class RdpDock:
     def _form_ready(form):
         return form is not None and not getattr(form, "IsDisposed", False) and getattr(form, "IsHandleCreated", True)
 
+    def _poll_connection_state(self):
+        host = self._host
+        if host is None or getattr(host, "IsDisposed", False) is True:
+            return
+        now = monotonic()
+        if now - self._last_status_poll_at < STATUS_POLL_INTERVAL_SEC:
+            return
+        self._last_status_poll_at = now
+        try:
+            conn_state = int(host.ConnectionState)
+        except Exception:
+            return
+        was_disconnecting = self._disconnecting
+        if conn_state != self._last_conn_state or (conn_state == 0 and was_disconnecting):
+            try:
+                status = self._status()
+                callback = self._on_status_change
+                if callable(callback):
+                    callback(status)
+                if conn_state == 1 and self._last_conn_state != 1:
+                    self._session_epoch += 1
+                    self._last_resize = None
+                    self._reset_resize_backoff()
+                self._last_conn_state = conn_state
+            except Exception:
+                return
+
+    def _reset_resize_backoff(self):
+        self._resize_backoff_key = None
+        self._resize_backoff_failures = 0
+        self._resize_backoff_until = 0.0
+
     def _drain_ui(self, _sender=None, _args=None):
         if not self._accept_ui or get_ident() != self._ui_thread_id or self._draining_ui:
             return
@@ -472,6 +515,7 @@ class RdpDock:
         self._draining_ui = True
         try:
             self._hide_tainted()
+            self._poll_connection_state()
             for _ in range(16):
                 try:
                     operation, pending = self._ui_calls.get_nowait()
@@ -594,9 +638,23 @@ class RdpDock:
 
     def _reap_detached(self):
         with self._gate_lock:
-            if self._detach_task is not None and self._detach_task.IsCompleted:
+            host = self._host
+            task = self._detach_task
+            if host is not None and getattr(host, "IsDisposed", False) is True:
                 self._detach_task = None
                 self._host = None
+                self._disconnecting = False
+                return
+            if task is not None and getattr(task, "IsCompleted", False):
+                succeeded = (
+                    not getattr(task, "IsFaulted", False)
+                    and not getattr(task, "IsCanceled", False)
+                    and bool(getattr(task, "Result", False))
+                )
+                self._detach_task = None
+                if succeeded:
+                    self._host = None
+                    self._disconnecting = False
 
     def _hide_tainted(self):
         self._reap_detached()
@@ -699,7 +757,9 @@ class RdpDock:
                 self._layout_epoch = None
                 self._layout_seq = 0
                 self._last_bounds = self._last_radius = self._last_generation = self._last_resize = None
+                self._reset_resize_backoff()
                 self._last_conn_state = 0
+                self._disconnecting = False
                 self._disconnect_requested = True
 
         task = None
@@ -750,11 +810,26 @@ class RdpDock:
     def _status(self, _form=None):
         seq = self._next_status_seq()
         host = self._host
-        if host is None or self._disconnect_requested:
+        if host is None or getattr(host, "IsDisposed", False) is True:
+            return {**disconnected_layout(), "_seq": seq}
+        conn_state = int(host.ConnectionState)
+        if self._disconnecting:
+            if conn_state == 0:
+                self._disconnecting = False
+                self._disconnect_requested = True
+                return {**disconnected_layout(), "_seq": seq}
+            return {
+                "attached": False,
+                "connection_state": 0,
+                "status_text": "Disconnecting...",
+                "resolution": str(host.Resolution),
+                "_seq": seq,
+            }
+        if self._disconnect_requested:
             return {**disconnected_layout(), "_seq": seq}
         return {
             "attached": True,
-            "connection_state": int(host.ConnectionState),
+            "connection_state": conn_state,
             "status_text": str(host.Status),
             "resolution": str(host.Resolution),
             "_seq": seq,
@@ -800,17 +875,34 @@ class RdpDock:
             self._bounds_changed_at = now
 
         conn_state = int(host.ConnectionState)
-        generation = int(host.DisplayGeneration)
+        generation = int(getattr(host, "DisplayGeneration", 0))
         if conn_state == 1 and self._last_conn_state != 1:
             self._session_epoch += 1
             self._last_resize = None
+            self._reset_resize_backoff()
         self._last_conn_state = conn_state
 
         gen_changed = generation != self._last_generation
+        if gen_changed:
+            self._reset_resize_backoff()
         self._last_generation = generation
 
         was_visible = bool(host.Visible)
-        if bounds_changed or radius_changed or gen_changed or (visible and not was_visible) or self._restore_pending:
+        key = (self._session_epoch, generation, width, height, self._scale)
+        target_key = (width, height, self._scale)
+        if self._resize_backoff_key is not None and self._resize_backoff_key != target_key:
+            self._reset_resize_backoff()
+        backoff_ready = self._resize_backoff_key != target_key or now >= self._resize_backoff_until
+        settled = (
+            self._last_resize is None
+            or self._immediate_resize
+            or gen_changed
+            or (now - self._bounds_changed_at >= RESIZE_SETTLE_SEC)
+        )
+        will_resize = visible and self._dynamic_resize and conn_state == 1 and self._last_resize != key and settled and backoff_ready
+        needs_corner_apply = bounds_changed or radius_changed or gen_changed or (visible and not was_visible) or self._restore_pending
+
+        if needs_corner_apply and not will_resize:
             host.RoundCorners(radius)
             self._last_radius = radius
 
@@ -824,22 +916,28 @@ class RdpDock:
                         host.BringToFront()
                 except Exception:
                     pass
-            key = (self._session_epoch, width, height, self._scale)
-            settled = (
-                self._last_resize is None
-                or self._immediate_resize
-                or (now - self._bounds_changed_at >= RESIZE_SETTLE_SEC)
-            )
-            if self._dynamic_resize and conn_state == 1 and self._last_resize != key and settled:
+            if will_resize:
                 if host.ResizeSession(width, height, self._uint_type(self._scale)):
                     self._last_resize = key
+                    self._reset_resize_backoff()
                     self._immediate_resize = False
                     host.RoundCorners(radius)
+                    self._last_radius = radius
                     host.RefreshSurface(False)
                     self._restore_pending = False
                     # Reveal windowed chrome behind the shrinking card now; content-ready fires on OnRemoteDesktopSizeChange.
                     self._signal_transition(content_ready=False)
                 else:
+                    if needs_corner_apply:
+                        host.RoundCorners(radius)
+                        self._last_radius = radius
+                    if self._resize_backoff_key == target_key:
+                        self._resize_backoff_failures += 1
+                    else:
+                        self._resize_backoff_key = target_key
+                        self._resize_backoff_failures = 1
+                    step_idx = min(self._resize_backoff_failures - 1, len(RESIZE_BACKOFF_STEPS) - 1)
+                    self._resize_backoff_until = now + RESIZE_BACKOFF_STEPS[step_idx]
                     self._signal_transition(content_ready=True)
             else:
                 if not was_visible or self._restore_pending:
@@ -869,7 +967,7 @@ class RdpDock:
                     return status()
                 self._layout_seq = seq
             self._layout = layout
-            if self._host is not None and not self._disconnect_requested:
+            if self._host is not None and not self._disconnect_requested and not self._disconnecting:
                 visible = not self._gate_closed and layout["visible"] and not layout["hidden"]
                 if visible:
                     self._place(form, layout, visible=True)
@@ -893,7 +991,7 @@ class RdpDock:
 
     def connect(self, vm, base, *, expected_principal=None):
         self.ensure_available()
-        if self._tainted or self._host is not None and self._disconnect_requested:
+        if self._tainted or self._host is not None and (self._disconnect_requested or self._disconnecting):
             self.quiesce()
         generation = self._gate_generation
         current = self._on_ui(self._status, lambda: None)
@@ -940,6 +1038,7 @@ class RdpDock:
                 raise BackendError("NATIVE_RDP_FAILED", "Rebuild the native RDP control to use fixed resolution.")
             self._session_epoch += 1
             self._last_resize = None
+            self._reset_resize_backoff()
             set_scale = getattr(self._host, "SetInitialScale", None)
             if callable(set_scale):
                 set_scale(self._uint_type(self._scale))
@@ -952,8 +1051,11 @@ class RdpDock:
             with self._gate_lock:
                 if generation != self._gate_generation:
                     raise BackendError("NATIVE_RDP_FAILED", "The desktop connection expired.")
+                self._disconnecting = False
                 self._disconnect_requested = False
                 self._gate_closed = False
+            self._last_conn_state = int(self._host.ConnectionState)
+            self._last_status_poll_at = monotonic()
             return self._status()
 
         return self._on_ui(open_session, self._disconnected, generation=generation)
@@ -968,10 +1070,18 @@ class RdpDock:
                 return self._disconnected()
             self._host.Visible = False
             self._host.Disconnect()
-            self._disconnect_requested = True
             self._session_epoch += 1
             self._last_resize = None
-            self._last_conn_state = 0
-            return self._disconnected()
+            self._reset_resize_backoff()
+            conn_state = int(self._host.ConnectionState)
+            self._last_conn_state = conn_state
+            self._last_status_poll_at = monotonic()
+            if conn_state == 0:
+                self._disconnecting = False
+                self._disconnect_requested = True
+                return self._disconnected()
+            self._disconnecting = True
+            self._disconnect_requested = False
+            return self._status()
 
         return self._on_ui(close_session, self._disconnected)

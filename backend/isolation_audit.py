@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .adapters.egress import EgressAdapter, TraceCancellation
 from .adapters.hyperv import HyperVAdapter
@@ -409,8 +409,9 @@ def changed():
 
 
 class AuditOperation(TraceCancellation):
-    def __init__(self):
+    def __init__(self, *, audit_id=None):
         super().__init__()
+        self.audit_id = audit_id or uuid4().hex
         self.lock = Lock()
         self.job = None
         self.expires = monotonic() + 30
@@ -479,16 +480,16 @@ class AuditOperation(TraceCancellation):
             raise BackendError("AUDIT_CANCELLED", "The isolation audit was cancelled.")
         if incomplete and reason != "DEADLINE":
             raise BackendError("AUDIT_UNAVAILABLE", "The isolation audit could not complete.")
-        return report(codes, default="DEADLINE")
+        return report(codes, default="DEADLINE", audit_id=self.audit_id)
 
 
-def report(codes=None, *, default="DEMO"):
+def report(codes=None, *, default="DEMO", audit_id=None):
     checks = []
     for check in CHECKS:
         code = (codes or {}).get(check, default)
         status, summary = RESULTS[code]
         checks.append({"check": check, "status": status, "code": code, "summary": summary})
-    return {"checks": checks}
+    return {"audit_id": audit_id or uuid4().hex, "checks": checks}
 
 
 def _read_signal(read):
@@ -673,6 +674,7 @@ def inspect_isolation(binding, profile, operation, installed, *, native=ROOT / "
     settings = {"vm_id": identity["vm_id"], "mac": identity["static_mac"]}
     values = {"STUDIO_AUDIT_INPUT": json.dumps(settings, ensure_ascii=True)}
     native_policy = _native_policy(native, operation)
+    operation.record("placeholders", _placeholders(profile, installed, binding.base))
     inventory = _uniqueness(binding, operation)
     if inventory is not None and identity["vm_id"] and not any(
             entry["vm_id"].casefold() == identity["vm_id"].casefold() for entry in inventory):
@@ -686,7 +688,14 @@ def inspect_isolation(binding, profile, operation, installed, *, native=ROOT / "
         unavailable = "GUEST_OFF"
     elif host.get("running") is True and not vm["credential_ref"]:
         unavailable = "GUEST_CREDENTIAL_MISSING"
-    elif host.get("running") is True and host.get("id_matches") is not False:
+
+    # Record host/native stage verdicts incrementally before running the guest stage
+    # so a guest timeout preserves already-collected host and native evidence.
+    for check, code in _verdicts(profile, native_policy, host, {}, unavailable):
+        if check in ("rdp_locks", "egress_boundary", "identity_drift") or unavailable != "GUEST_UNAVAILABLE":
+            operation.record(check, code)
+
+    if host.get("running") is True and vm["credential_ref"] and host.get("id_matches") is not False:
         relay = next((p["host"] for p in network["probe_ports"] if p["id"] == "vm_relay"), "")
         try:
             gateway = ipaddress.ip_address(canonical_host(relay))
@@ -711,10 +720,11 @@ def inspect_isolation(binding, profile, operation, installed, *, native=ROOT / "
             unavailable = "GUEST_CREDENTIAL_MISSING"
 
     for check, code in _verdicts(profile, native_policy, host, guest, unavailable):
+        if not guest and operation():
+            break
         operation.record(check, code)
     if operation():
         return
-    operation.record("placeholders", _placeholders(profile, installed, binding.base))
     try:
         deadline = operation.deadline()
     except TimeoutError:

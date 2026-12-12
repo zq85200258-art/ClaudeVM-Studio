@@ -27,6 +27,45 @@ declare global {
 }
 
 const DEV_HTTP_BASE = import.meta.env.VITE_BACKEND_URL || 'http://127.0.0.1:18790';
+const PYWEBVIEW_READY_TIMEOUT_MS = 10_000;
+const SNAPSHOT_TIMEOUT_MS = 15_000;
+const HTTP_BACKEND_REJECT_MESSAGE = 'HTTP 后端连接或鉴权失败，已拒绝回退至模拟模式';
+
+class HttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function withPromiseTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        window.clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+function withExpectedEpoch(
+  payload: Record<string, unknown>,
+  expectedSnapshotEpoch?: string
+): Record<string, unknown> {
+  return expectedSnapshotEpoch !== undefined
+    ? { ...payload, expected_snapshot_epoch: expectedSnapshotEpoch }
+    : payload;
+}
 
 export const SNAPSHOT_SECTIONS = [
   'mode', 'profile_name', 'vm', 'network', 'bridge', 'companion_services', 'config_summary',
@@ -412,6 +451,7 @@ class StudioBridgeClient {
     revisions: { mode: 0, profile_name: 0, vm: 0, network: 0, bridge: 0, companion_services: 0, config_summary: 0 },
   };
   private mockSemantics = this.mockSectionValues();
+  private mockActiveAuditId: string | null = null;
   private transport: TransportKind | null = null;
   private generation = 0;
   private startup: Promise<SnapshotResponse<RevisionedSnapshot>> | null = null;
@@ -428,26 +468,68 @@ class StudioBridgeClient {
     this.generation += 1;
   }
 
-  private async callHttp<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<ApiEnvelope<T>> {
-    const response = await fetch(`${DEV_HTTP_BASE}/api/v1/${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
-    });
-    return (await response.json()) as ApiEnvelope<T>;
+  private async callHttp<T>(
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    timeoutMs?: number
+  ): Promise<ApiEnvelope<T>> {
+    const controller = timeoutMs !== undefined ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+    const onExternalAbort = () => controller?.abort();
+    if (signal && controller) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    try {
+      const response = await fetch(`${DEV_HTTP_BASE}/api/v1/${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller ? controller.signal : signal,
+      });
+      let parsed: ApiEnvelope<T> | null = null;
+      try {
+        parsed = (await response.json()) as ApiEnvelope<T>;
+      } catch {
+        parsed = null;
+      }
+      if (!response.ok) {
+        throw new HttpStatusError(
+          response.status,
+          parsed?.error?.message || `HTTP ${response.status}`
+        );
+      }
+      if (!parsed) throw new Error('后端响应格式无效');
+      return parsed;
+    } catch (err) {
+      if (controller?.signal.aborted && !signal?.aborted) {
+        throw new Error('读取状态超时');
+      }
+      throw err;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+      if (signal && controller) signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
-  private async callDesktop<T>(method: string, payload?: unknown): Promise<ApiEnvelope<T>> {
+  private async callDesktop<T>(method: string, payload?: unknown, timeoutMs?: number): Promise<ApiEnvelope<T>> {
     const call = window.pywebview?.api?.[method];
     if (!call) throw new Error('桌面接口尚未就绪');
-    return (await (payload === undefined ? call() : call(payload))) as ApiEnvelope<T>;
+    const pending = (payload === undefined ? call() : call(payload)) as Promise<ApiEnvelope<T>>;
+    return timeoutMs !== undefined
+      ? await withPromiseTimeout(pending, timeoutMs, '读取桌面状态超时')
+      : await pending;
   }
 
   getSnapshot(): Promise<SnapshotResponse<RevisionedSnapshot>> {
     this.getTransportGeneration();
     if (this.startup) return this.startup;
-    const request = this.readInitialSnapshot();
+    const request = withPromiseTimeout(
+      this.readInitialSnapshot(),
+      SNAPSHOT_TIMEOUT_MS,
+      '读取状态快照超时'
+    );
     this.startup = request;
     const clear = () => {
       if (this.startup === request) this.startup = null;
@@ -457,25 +539,66 @@ class StudioBridgeClient {
   }
 
   private async readInitialSnapshot(): Promise<SnapshotResponse<RevisionedSnapshot>> {
+    this.getTransportGeneration();
     if (!this.transport && (window.location.hash === '#studio-desktop' || window.chrome?.webview)) {
-      await new Promise<void>((resolve) => window.addEventListener('pywebviewready', () => resolve(), { once: true }));
+      if (!window.pywebview?.api?.get_snapshot) {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            window.removeEventListener('pywebviewready', onReady);
+            if (err) reject(err);
+            else resolve();
+          };
+          const onReady = () => finish();
+          const timer = window.setTimeout(
+            () => finish(new Error('等待桌面接口就绪超时')),
+            PYWEBVIEW_READY_TIMEOUT_MS
+          );
+          if (window.pywebview?.api?.get_snapshot) {
+            finish();
+            return;
+          }
+          window.addEventListener('pywebviewready', onReady, { once: true });
+        });
+      }
       this.getTransportGeneration();
       if (!this.transport) throw new Error('桌面接口尚未就绪');
     }
 
-    const httpRequested = import.meta.env.VITE_BACKEND_URL || new URLSearchParams(window.location.search).get('backend') === 'http';
+    const httpRequested =
+      Boolean(import.meta.env.VITE_BACKEND_URL) ||
+      new URLSearchParams(window.location.search).get('backend') === 'http';
     if (!this.transport && httpRequested) {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 900);
+      const timer = window.setTimeout(() => controller.abort(), SNAPSHOT_TIMEOUT_MS);
       try {
         const response = await this.callHttp<RevisionedSnapshot>('snapshot', undefined, controller.signal);
         this.getTransportGeneration();
-        if (!this.transport && response.ok && response.data) {
+        if (this.transport === 'pywebview') {
+          const data = requireData(
+            await this.callDesktop<RevisionedSnapshot>('get_snapshot', undefined, SNAPSHOT_TIMEOUT_MS),
+            '读取状态快照失败'
+          );
+          return { generation: this.generation, transport: 'pywebview', data };
+        }
+        if (response.ok && response.data) {
           this.bind('http');
           return { generation: this.generation, transport: 'http', data: response.data };
         }
+        throw new Error(HTTP_BACKEND_REJECT_MESSAGE);
       } catch {
         this.getTransportGeneration();
+        if ((this.transport as TransportKind | null) === 'pywebview') {
+          const data = requireData(
+            await this.callDesktop<RevisionedSnapshot>('get_snapshot', undefined, SNAPSHOT_TIMEOUT_MS),
+            '读取状态快照失败'
+          );
+          return { generation: this.generation, transport: 'pywebview', data };
+        }
+        throw new Error(HTTP_BACKEND_REJECT_MESSAGE);
       } finally {
         window.clearTimeout(timer);
       }
@@ -488,8 +611,8 @@ class StudioBridgeClient {
       ? this.fullMockSnapshot()
       : requireData(
         transport === 'http'
-          ? await this.callHttp<RevisionedSnapshot>('snapshot')
-          : await this.callDesktop<RevisionedSnapshot>('get_snapshot'),
+          ? await this.callHttp<RevisionedSnapshot>('snapshot', undefined, undefined, SNAPSHOT_TIMEOUT_MS)
+          : await this.callDesktop<RevisionedSnapshot>('get_snapshot', undefined, SNAPSHOT_TIMEOUT_MS),
         '读取状态快照失败',
       );
     return { generation, transport, data };
@@ -506,8 +629,8 @@ class StudioBridgeClient {
       ? this.mockDelta(cursor)
       : requireData(
         transport === 'http'
-          ? await this.callHttp<SnapshotDelta>('snapshot', cursor)
-          : await this.callDesktop<SnapshotDelta>('get_snapshot_delta', cursor),
+          ? await this.callHttp<SnapshotDelta>('snapshot', cursor, undefined, SNAPSHOT_TIMEOUT_MS)
+          : await this.callDesktop<SnapshotDelta>('get_snapshot_delta', cursor, SNAPSHOT_TIMEOUT_MS),
         '读取状态更新失败',
       );
     return { generation, transport, data };
@@ -533,18 +656,145 @@ class StudioBridgeClient {
     return requireData(await this.callAction<ProfileCatalog>('profile_list', payload), '读取工作区失败');
   }
 
-  async runAudit(profileId: string, revision: number): Promise<ApiEnvelope<IsolationAudit>> {
-    return this.callAction<IsolationAudit>('studio_run_audit', { profile_id: profileId, catalog_revision: revision });
+  async runIsolationAudit(
+    profileId: string,
+    revision: number,
+    auditId?: string
+  ): Promise<ApiEnvelope<IsolationAudit>> {
+    return this.callAction<IsolationAudit>('studio_run_audit', {
+      profile_id: profileId,
+      catalog_revision: revision,
+      ...(auditId !== undefined ? { audit_id: auditId } : {}),
+    });
   }
 
-  async cancelAudit(): Promise<ApiEnvelope<{ cancelled: boolean }>> {
-    return this.callAction<{ cancelled: boolean }>('studio_cancel_audit', {});
+  async runAudit(
+    profileId: string,
+    revision: number,
+    auditId?: string
+  ): Promise<ApiEnvelope<IsolationAudit>> {
+    return this.runIsolationAudit(profileId, revision, auditId);
   }
 
-  async updatePlanSettings(payload: PlanSettingsPayload): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+  async cancelIsolationAudit(auditId?: string): Promise<ApiEnvelope<{ cancelled: boolean }>> {
+    return this.callAction<{ cancelled: boolean }>(
+      'studio_cancel_audit',
+      auditId !== undefined ? { audit_id: auditId } : {}
+    );
+  }
+
+  async cancelAudit(auditId?: string): Promise<ApiEnvelope<{ cancelled: boolean }>> {
+    return this.cancelIsolationAudit(auditId);
+  }
+
+  async verifyNetwork(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<CockpitSnapshot['network']>> {
+    return this.callAction<CockpitSnapshot['network']>(
+      'network_verify',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async connectDesktop(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<{ status: string; message?: string }>> {
+    return this.callAction<{ status: string; message?: string }>(
+      'vm_connect',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async disconnectDesktop(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<{ status: string }>> {
+    return this.callAction<{ status: string }>(
+      'vm_disconnect',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async vmPower(
+    action: 'start' | 'stop' | 'restart',
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['vm']>> {
+    return this.callAction<CockpitSnapshot['vm']>(
+      'vm_power',
+      withExpectedEpoch({ action }, expectedSnapshotEpoch)
+    );
+  }
+
+  async applyMemoryPreset(
+    presetId: string,
+    allowRestart: boolean,
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['vm']>> {
+    return this.callAction<CockpitSnapshot['vm']>(
+      'vm_apply_memory_preset',
+      withExpectedEpoch({ preset_id: presetId, allow_restart: allowRestart }, expectedSnapshotEpoch)
+    );
+  }
+
+  async toggleClipboard(
+    enabled: boolean,
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['vm']['policies']>> {
+    return this.callAction<CockpitSnapshot['vm']['policies']>(
+      'vm_toggle_clipboard',
+      withExpectedEpoch({ enabled }, expectedSnapshotEpoch)
+    );
+  }
+
+  async restartGateway(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<CockpitSnapshot['network']>> {
+    return this.callAction<CockpitSnapshot['network']>(
+      'network_restart_gateway',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async serviceAction(
+    id: string,
+    action: 'inspect' | 'start' | 'stop',
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['companion_services'][number] | null>> {
+    return this.callAction<CockpitSnapshot['companion_services'][number] | null>(
+      'service_action',
+      withExpectedEpoch({ id, action }, expectedSnapshotEpoch)
+    );
+  }
+
+  async restartBridgeDaemon(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+    return this.callAction<CockpitSnapshot['bridge']>(
+      'bridge_restart_daemon',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async resetBridgeSession(
+    slug: string,
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+    return this.callAction<CockpitSnapshot['bridge']>(
+      'bridge_reset_session',
+      withExpectedEpoch({ slug }, expectedSnapshotEpoch)
+    );
+  }
+
+  async resetCircuitBreaker(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+    return this.callAction<CockpitSnapshot['bridge']>(
+      'bridge_reset_breaker',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async refreshBridgeQuota(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+    return this.callAction<CockpitSnapshot['bridge']>(
+      'bridge_refresh_quota',
+      withExpectedEpoch({}, expectedSnapshotEpoch)
+    );
+  }
+
+  async updatePlanSettings(
+    payload: PlanSettingsPayload,
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
     return this.callAction<CockpitSnapshot['bridge']>(
       'bridge_update_plan_settings',
-      payload as unknown as Record<string, unknown>
+      withExpectedEpoch(payload as unknown as Record<string, unknown>, expectedSnapshotEpoch)
     );
   }
 
@@ -552,7 +802,7 @@ class StudioBridgeClient {
     try {
       if (!this.transport) await this.getSnapshot();
       const generation = this.getTransportGeneration();
-      if (this.transport === 'pywebview') return await this.callDesktop<T>(name, payload);
+      if (this.transport === 'pywebview') return await this.callDesktop<T>(name, payload ?? {});
       if (this.transport === 'http') return await this.callHttp<T>(`actions/${name}`, payload ?? {});
 
       // Keep the preview's loading state visible.
@@ -854,28 +1104,77 @@ class StudioBridgeClient {
       ok: false, data: null, error: { code, message }, timestamp: nowIso(),
     });
 
-    if (this.mockCatalogRevision && ['save_config', 'window_fullscreen', 'update_rdp_layout'].includes(name)
-      && payload.expected_snapshot_epoch !== this.mockCursor.snapshot_epoch) {
-      return fail('PROFILE_CHANGED', '当前工作区已切换，请刷新后重试');
+    const fencedActions = [
+      'save_config',
+      'window_fullscreen',
+      'update_rdp_layout',
+      'vm_connect',
+      'vm_disconnect',
+      'vm_power',
+      'vm_apply_memory_preset',
+      'vm_toggle_clipboard',
+      'network_verify',
+      'network_restart_gateway',
+      'service_action',
+      'bridge_restart_daemon',
+      'bridge_reset_session',
+      'bridge_reset_breaker',
+      'bridge_refresh_quota',
+      'bridge_update_plan_settings',
+    ];
+    if (fencedActions.includes(name)) {
+      if (this.mockCatalogRevision && payload.expected_snapshot_epoch !== this.mockCursor.snapshot_epoch) {
+        return fail('PROFILE_CHANGED', '当前工作区已切换，请刷新后重试');
+      }
+      if (
+        payload.expected_snapshot_epoch !== undefined &&
+        payload.expected_snapshot_epoch !== this.mockCursor.snapshot_epoch
+      ) {
+        return fail('PROFILE_CHANGED', '当前工作区已切换，请刷新后重试');
+      }
     }
 
     switch (name) {
       case 'studio_run_audit': {
         const key = payload.profile_id;
+        const rawAuditId = payload.audit_id;
         if (typeof key !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(key)
           || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(key)
           || typeof payload.catalog_revision !== 'number' || !Number.isSafeInteger(payload.catalog_revision)
-          || payload.catalog_revision < 0) return fail('INVALID_PAYLOAD', '审计请求无效');
+          || payload.catalog_revision < 0
+          || (rawAuditId !== undefined && (typeof rawAuditId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(rawAuditId)))
+        ) {
+          return fail('INVALID_PAYLOAD', '审计请求无效');
+        }
         if (payload.catalog_revision !== this.mockCatalogRevision) return fail('PROFILE_CHANGED', '工作区目录已变化');
         if (key !== this.mockActiveProfile && !this.mockProfiles.has(key)) return fail('NOT_FOUND', '工作区不存在');
+        const resolvedAuditId =
+          typeof rawAuditId === 'string'
+            ? rawAuditId
+            : globalThis.crypto?.randomUUID?.() ?? `audit_${Date.now()}`;
+        this.mockActiveAuditId = resolvedAuditId;
+        this.mockActiveAuditId = null;
         return ok({
+          audit_id: resolvedAuditId,
           checks: ISOLATION_CHECKS.map((check) => ({
             check, status: 'skip', code: 'DEMO', summary: '演示模式下没有可检查的实际工作区。',
           })),
         });
       }
-      case 'studio_cancel_audit':
-        return ok({ cancelled: false });
+      case 'studio_cancel_audit': {
+        const rawAuditId = payload.audit_id;
+        if (rawAuditId !== undefined && (typeof rawAuditId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(rawAuditId))) {
+          return fail('INVALID_PAYLOAD', '审计 ID 无效');
+        }
+        if (this.mockCatalogRevision && typeof rawAuditId !== 'string') {
+          return fail('CONFIG_INVALID', '缺少审计 ID');
+        }
+        if (!this.mockActiveAuditId || (typeof rawAuditId === 'string' && rawAuditId !== this.mockActiveAuditId)) {
+          return ok({ cancelled: false });
+        }
+        this.mockActiveAuditId = null;
+        return ok({ cancelled: true });
+      }
       case 'profile_list': {
         const key = payload.profile_id;
         const profile = key === this.mockActiveProfile ? this.projectedMockProfile() : this.mockProfiles.get(String(key));

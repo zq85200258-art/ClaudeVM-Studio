@@ -102,12 +102,19 @@ class RdpDockTests(unittest.TestCase):
         self.assertFalse(self.host.Visible)
         with self.assertRaises(BackendError):
             self.dock.update_layout(self.layout)
+        self.host.IsDisposed = False
         self.host.DetachAndDispose.return_value = SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=False, Result=False)
         with self.assertRaises(BackendError):
             self.dock.quiesce()
-        self.assertIsNone(self.dock._host)
+        self.assertIs(self.dock._host, self.host)
+        self.assertIsNone(self.dock._detach_task)
         self.assertTrue(self.dock._tainted)
+        with self.assertRaises(BackendError):
+            self.dock.quiesce()
+        self.assertEqual(self.host.DetachAndDispose.call_count, 2)
+        self.host.DetachAndDispose.return_value = SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=False, Result=True)
         self.dock.quiesce()
+        self.assertIsNone(self.dock._host)
         self.assertFalse(self.dock._tainted)
         self.assertTrue(self.dock._gate_closed)
 
@@ -250,7 +257,7 @@ class RdpDockTests(unittest.TestCase):
         self.assertIs(self.host.Visible, True)
         self.host.BringToFront.assert_not_called()
 
-    def test_generation_reapplies_corners_without_resize_loop_and_clears_fullscreen_radius(self):
+    def test_generation_reapplies_corners_retriggers_resize_and_clears_fullscreen_radius(self):
         self.dock._host = self.host
         self.dock.update_layout(self.layout)
         self.assertEqual(self.host.ResizeSession.call_count, 1)
@@ -258,7 +265,9 @@ class RdpDockTests(unittest.TestCase):
         self.host.DisplayGeneration = 2
         self.dock.update_layout(self.layout)
         self.host.RoundCorners.assert_called_once_with(25)
-        self.assertEqual(self.host.ResizeSession.call_count, 1)
+        self.assertEqual(self.host.ResizeSession.call_count, 2)
+        self.dock.update_layout(self.layout)
+        self.assertEqual(self.host.ResizeSession.call_count, 2)
         self.dock.update_layout({**self.layout, "corner_radius": 0})
         self.host.RoundCorners.assert_called_with(0)
         self.dock.bind(None)
@@ -489,6 +498,157 @@ class RdpDockTests(unittest.TestCase):
                 with self.subTest(unsafe=unsafe), self.assertRaises(BackendError):
                     read_credential(unsafe)
             shell.assert_not_called()
+
+    def test_reap_detached_retains_undisposed_host_on_faulted_or_canceled_task(self):
+        self.host.IsDisposed = False
+        for bad_task in (
+            SimpleNamespace(IsCompleted=True, IsFaulted=True, IsCanceled=False, Result=True),
+            SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=True, Result=True),
+            SimpleNamespace(IsCompleted=True, IsFaulted=False, IsCanceled=False, Result=False),
+        ):
+            with self.subTest(task=bad_task):
+                self.dock._host = self.host
+                self.dock._detach_task = bad_task
+                self.dock._reap_detached()
+                self.assertIs(self.dock._host, self.host)
+                self.assertIsNone(self.dock._detach_task)
+
+        # If host.IsDisposed is True even when task faulted, _reap_detached clears _host.
+        self.host.IsDisposed = True
+        self.dock._detach_task = SimpleNamespace(IsCompleted=True, IsFaulted=True, IsCanceled=False, Result=False)
+        self.dock._reap_detached()
+        self.assertIsNone(self.dock._host)
+        self.assertIsNone(self.dock._detach_task)
+
+    def test_status_polling_tracks_connecting_connected_and_async_disconnecting(self):
+        events = []
+        self.dock.set_status_callback(events.append)
+        self.dock._host = self.host
+        self.host.IsDisposed = False
+        self.host.ConnectionState = 2
+        self.host.Status = "Connecting..."
+        self.dock._last_conn_state = 0
+        self.dock._last_status_poll_at = 0.0
+
+        clock = [10.0]
+        with patch("backend.rdp_dock.monotonic", side_effect=lambda: clock[0]):
+            self.dock._drain_ui()
+            self.assertEqual(len(events), 1)
+            self.assertEqual((events[-1]["attached"], events[-1]["connection_state"]), (True, 2))
+
+            # Within 250ms, no duplicate poll occurs even if state changed.
+            self.host.ConnectionState = 1
+            self.host.Status = "Connected"
+            clock[0] = 10.10
+            self.dock._drain_ui()
+            self.assertEqual(len(events), 1)
+
+            # After 250ms, 2 -> 1 transition fires callback automatically without update_layout.
+            clock[0] = 10.30
+            self.dock._drain_ui()
+            self.assertEqual(len(events), 2)
+            self.assertEqual((events[-1]["attached"], events[-1]["connection_state"]), (True, 1))
+
+            # Async Disconnect: host remains ConnectionState == 1 briefly after Disconnect().
+            disc_status = self.dock.disconnect()
+            self.assertTrue(self.dock._disconnecting)
+            self.assertFalse(disc_status["attached"])
+            self.assertEqual(disc_status["connection_state"], 0)
+            self.assertEqual(disc_status["status_text"], "Disconnecting...")
+
+            # Once host reaches ConnectionState == 0, timer poll settles _disconnecting and notifies.
+            self.host.ConnectionState = 0
+            self.host.Status = "Disconnected"
+            clock[0] = 10.60
+            self.dock._drain_ui()
+            self.assertFalse(self.dock._disconnecting)
+            self.assertTrue(self.dock._disconnect_requested)
+            self.assertEqual(len(events), 3)
+            self.assertEqual((events[-1]["attached"], events[-1]["connection_state"], events[-1]["status_text"]),
+                             (False, 0, "Disconnected"))
+
+            # R02: If _status() raises transiently on a state transition, _last_conn_state is NOT advanced
+            # so the next 250ms tick retries and delivers the transition!
+            self.host.ConnectionState = 1
+            self.host.Status = "Connected"
+            self.dock._disconnect_requested = False
+            clock[0] = 10.90
+            with patch.object(self.dock, "_status", side_effect=RuntimeError("transient COM busy")):
+                self.dock._drain_ui()
+            self.assertEqual(self.dock._last_conn_state, 0)
+            self.assertEqual(len(events), 3)
+
+            clock[0] = 11.20
+            self.dock._drain_ui()
+            self.assertEqual(self.dock._last_conn_state, 1)
+            self.assertEqual(len(events), 4)
+            self.assertEqual(events[-1]["connection_state"], 1)
+
+            # R02 nit: If on_status_change callback itself raises, _last_conn_state is NOT advanced
+            # so the next 250ms tick retries the callback!
+            self.host.ConnectionState = 2
+            self.host.Status = "Connecting..."
+            clock[0] = 11.50
+            self.dock.set_status_callback(Mock(side_effect=RuntimeError("callback error")))
+            self.dock._drain_ui()
+            self.assertEqual(self.dock._last_conn_state, 1)
+
+            self.dock.set_status_callback(events.append)
+            clock[0] = 11.80
+            self.dock._drain_ui()
+            self.assertEqual(self.dock._last_conn_state, 2)
+            self.assertEqual(len(events), 5)
+            self.assertEqual(events[-1]["connection_state"], 2)
+
+    def test_failed_resize_session_applies_bounded_backoff_and_resets_on_size_or_generation_change(self):
+        self.dock._host = self.host
+        self.host.ResizeSession.return_value = False
+        clock = [100.0]
+        with patch("backend.rdp_dock.monotonic", side_effect=lambda: clock[0]):
+            # First failure -> 0.5s backoff
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 1)
+
+            clock[0] = 100.3
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 1)
+
+            # Second failure at +0.5s -> 1.0s backoff
+            clock[0] = 100.5
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 2)
+
+            clock[0] = 101.4
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 2)
+
+            # Third failure at +1.0s -> 2.0s backoff
+            clock[0] = 101.5
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 3)
+
+            # Fourth failure at +2.0s -> 5.0s cap
+            clock[0] = 103.5
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 4)
+
+            clock[0] = 108.4
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 4)
+
+            # DisplayGeneration increment resets backoff immediately
+            self.host.DisplayGeneration = 2
+            self.dock.update_layout(self.layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 5)
+
+            # Target size change also resets backoff
+            changed_layout = {**self.layout, "width": 920}
+            clock[0] = 108.5
+            self.dock.update_layout(changed_layout)
+            clock[0] = 108.8  # settle 0.28s
+            self.host.ResizeSession.return_value = True
+            self.dock.update_layout(changed_layout)
+            self.assertEqual(self.host.ResizeSession.call_count, 6)
 
 
 class AdapterTests(unittest.TestCase):

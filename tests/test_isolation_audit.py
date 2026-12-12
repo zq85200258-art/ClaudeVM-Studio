@@ -342,6 +342,40 @@ function Invoke-GuestScenario([string]$Country, [string]$OutboundDefault, [strin
                 self.assertEqual(verdicts["guest_locale"], "LOCALE_OK")
                 self.assertEqual(verdicts["egress_boundary"], "EGRESS_UNSAFE_GUEST")
 
+    def test_guest_stage_timeout_preserves_host_and_native_verdicts_and_includes_audit_id(self):
+        cred_path = self.base / "guest.xml"
+        cred_path.write_text("<Objs/>", encoding="ascii")
+        profile = merge(self.profile, {"vm": {"credential_ref": cred_path.name}})
+        binding = AuditBinding({**self.binding.catalog, "profiles": [profile]}, self.base, False, 1)
+        operation = AuditOperation()
+        operation.expires = monotonic() + 0.15
+
+        def fake_audit_inspect(script, **kwargs):
+            if "STUDIO_CREDENTIAL_FILE" in kwargs:
+                operation.done.wait(1.0)
+                raise TimeoutError
+            return json.dumps({
+                "running": True, "id_matches": True, "mac_matches": True, "switches": "unsafe",
+            })
+
+        with (
+            patch("backend.isolation_audit._native_policy", return_value=False),
+            patch("backend.isolation_audit.HyperVAdapter.inventory", return_value=[
+                {"vm_id": VM_ID, "vm_name": "Fixture", "static_macs": ["020000000001"]},
+            ]),
+            patch("backend.isolation_audit.HyperVAdapter.audit_inspect", side_effect=fake_audit_inspect),
+        ):
+            result = operation.run(lambda: inspect_isolation(binding, profile, operation, Mock()))
+
+        self.assertEqual(result["audit_id"], operation.audit_id)
+        by_check = {row["check"]: row["code"] for row in result["checks"]}
+        self.assertEqual(by_check["profile_uniqueness"], "CATALOG_UNIQUE")
+        self.assertEqual(by_check["placeholders"], "PLACEHOLDER_RDP_ONLY")
+        self.assertEqual(by_check["rdp_locks"], "RDP_UNSAFE")
+        self.assertEqual(by_check["egress_boundary"], "EGRESS_UNSAFE_SWITCH")
+        self.assertEqual(by_check["guest_locale"], "DEADLINE")
+        self.assertEqual(by_check["proxied_egress"], "DEADLINE")
+
 
 if __name__ == "__main__":
     unittest.main()

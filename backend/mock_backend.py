@@ -102,10 +102,17 @@ class MockBackend:
         with self._lock:
             return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
 
-    def _require_epoch(self, expected):
+    def _require_epoch(self, expected, *, always=False):
         if self._switching:
             raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
-        if self._catalog_bound:
+        if self._catalog_bound or (always and expected is not None):
+            self.snapshot()
+            self._state.require_epoch(expected)
+
+    def _require_action_epoch(self, expected):
+        if self._switching:
+            raise BackendError("PROFILE_CHANGED", "The active profile is changing.")
+        if self._catalog_bound or expected is not None:
             self.snapshot()
             self._state.require_epoch(expected)
 
@@ -132,11 +139,14 @@ class MockBackend:
                     self._switching = False
             return self.snapshot() if operation == "switch" else self.store.profile_list()
 
-    def studio_run_audit(self, profile_id, catalog_revision):
+    def studio_run_audit(self, profile_id, catalog_revision, *, audit_id=None):
         AuditBinding.from_store(self.store).select(profile_id, catalog_revision)
-        return report()
+        return report(audit_id=audit_id)
 
-    def studio_cancel_audit(self):
+    def studio_cancel_audit(self, *, expected_audit_id=None):
+        with self._lock:
+            if self._catalog_bound and not expected_audit_id:
+                raise BackendError("CONFIG_INVALID", "An active audit_id is required to cancel a catalog audit.")
         return {"cancelled": False}
 
     def _quiesce_binding(self):
@@ -182,16 +192,18 @@ class MockBackend:
             with self._lock:
                 self._switching = False
 
-    def vm_connect(self):
+    def vm_connect(self, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             if self._started is None:
                 self._started = time()
             self._rdp.update(attached=True, connection_state=1, status_text="Connected · Auto-fit")
             self.snapshot()
             return connect_result(self._rdp)
 
-    def vm_disconnect(self):
+    def vm_disconnect(self, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             self._disconnect_rdp()
             self.snapshot()
             return {"status": "disconnected"}
@@ -199,8 +211,9 @@ class MockBackend:
     def _disconnect_rdp(self):
         self._rdp.update(attached=False, connection_state=0, status_text="Disconnected")
 
-    def vm_power(self, action):
+    def vm_power(self, action, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             if action != "start":
                 self._disconnect_rdp()
             if action == "stop":
@@ -209,8 +222,9 @@ class MockBackend:
                 self._started = time()
             return self.snapshot()["vm"]
 
-    def vm_apply_memory_preset(self, preset_id, allow_restart):
+    def vm_apply_memory_preset(self, preset_id, allow_restart, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             config = self._config
             preset = next((p for p in config["vm"]["memory_presets_mb"] if p["id"] == preset_id), None)
             if preset is None:
@@ -223,8 +237,10 @@ class MockBackend:
             self._memory = preset
             return self.snapshot()["vm"]
 
-    def vm_toggle_clipboard(self, enabled):
+    def vm_toggle_clipboard(self, enabled, *, expected_snapshot_epoch: str | None = None):
         with self._writes:
+            with self._lock:
+                self._require_action_epoch(expected_snapshot_epoch)
             self._save_config({"vm": {"rdp": {"redirect_clipboard": enabled}}})
             return self.snapshot()["vm"]["policies"]
 
@@ -269,15 +285,21 @@ class MockBackend:
             self._require_epoch(expected_snapshot_epoch)
         return self.dock.set_fullscreen(enabled, dark=dark, animate=animate)
 
-    def network_verify(self):
+    def network_verify(self, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             self._checked = iso_utc()
             return self.snapshot()["network"]
 
-    network_restart_gateway = network_verify
-
-    def service_action(self, service_id, action):
+    def network_restart_gateway(self, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
+            self._checked = iso_utc()
+            return self.snapshot()["network"]
+
+    def service_action(self, service_id, action, *, expected_snapshot_epoch: str | None = None):
+        with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             config = self._config
             service = next((s for s in config["companion_services"] if s["id"] == service_id), None)
             if service is None:
@@ -288,31 +310,44 @@ class MockBackend:
             self._service_states[service_id] = (running, iso_utc())
             return next(row for row in self.snapshot()["companion_services"] if row["id"] == service_id)
 
-    def bridge_reset_breaker(self):
+    def bridge_reset_breaker(self, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             self._breaker["tripped"] = False
             return self.snapshot()["bridge"]
 
-    def bridge_reset_session(self, slug):
+    def bridge_reset_session(self, slug, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             if slug == "*":
                 self._sessions.clear()
             elif self._sessions.pop(slug, None) is None:
                 raise BackendError("NOT_FOUND", "The bridge session was not found.")
             return self.snapshot()["bridge"]
 
-    def bridge_restart_daemon(self):
+    def bridge_restart_daemon(self, *, force: bool = False, expected_snapshot_epoch: str | None = None):
         with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
             self._heartbeat = time()
             return self.snapshot()["bridge"]
 
-    def bridge_refresh_quota(self):
-        return self.snapshot()["bridge"]
+    def bridge_refresh_quota(self, *, expected_snapshot_epoch: str | None = None):
+        with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
+            return self.snapshot()["bridge"]
 
-    def bridge_update_plan_settings(self, plan, *, effort=None, effort_revision=None):
+    def bridge_update_plan_settings(
+        self, plan, *, effort=None, effort_revision=None, expected_snapshot_epoch: str | None = None,
+    ):
         with self._writes:
+            with self._lock:
+                self._require_action_epoch(expected_snapshot_epoch)
             patch = {"plan": plan} if plan else {}
             if effort is not None:
                 patch["default_effort"] = effort
             self._save_config({"bridge": patch})
             return self.snapshot()["bridge"]
+
+    def tray_summary(self):
+        full = self.snapshot()
+        return {"snapshot_epoch": full["snapshot_epoch"], **{key: full[key] for key in ("vm", "network", "bridge")}}

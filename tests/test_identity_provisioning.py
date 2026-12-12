@@ -70,6 +70,10 @@ class IdentityProvisioningTests(unittest.TestCase):
 
     def fixture(self, *, state="Off", two_adapters=False, bad_readback=False, collision=False):
         source = self.code.replace("if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))", "if ($false)")
+        source = source.replace(
+            "if ($request.Apply) { $guard = Open-IdentityLock }",
+            "if ($false) { $guard = Open-IdentityLock }",
+        )
         injected = r"""
         $script:fixtureVm = [pscustomobject]@{Name='Fixture VM'; Id=[Guid]'__VMID__'; State='__STATE__'}
         $script:fixtureNic = [pscustomobject]@{Id='fixture-a'; Name='Private'; MacAddress='020000000009'; DynamicMacAddressEnabled=$true}

@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from bisect import bisect_left, bisect_right
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep, time
@@ -69,8 +69,33 @@ def history_times(raw):
         yield stamp
 
 
+def _is_sessions_wrapper(raw) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    if type(raw.get("schema_version")) is int and isinstance(raw.get("sessions"), (dict, list)):
+        return True
+    if "schema_version" in raw:
+        return False
+    if type(raw.get("version")) is int and isinstance(raw.get("sessions"), (dict, list)):
+        return True
+    if "version" in raw:
+        return False
+    inner = raw.get("sessions")
+    if isinstance(inner, list):
+        return True
+    if isinstance(inner, dict) and set(raw.keys()) <= {"sessions", "updated_at"}:
+        if (
+            isinstance(inner.get("session_id"), str)
+            and bool(SESSION_UUID.fullmatch(inner["session_id"].strip()))
+            and set(inner.keys()) <= {"session_id", "updated_at", "timestamp", "model"}
+        ):
+            return False
+        return True
+    return False
+
+
 def session_collection(raw):
-    if isinstance(raw, dict) and isinstance(raw.get("sessions"), (dict, list)):
+    if _is_sessions_wrapper(raw):
         return raw["sessions"], "sessions"
     return raw if isinstance(raw, (dict, list)) else {}, None
 
@@ -83,6 +108,8 @@ def session_rows(raw):
     for slug, entry in items:
         record = as_dict(entry)
         session_id = entry if isinstance(entry, str) else record.get("session_id", record.get("id"))
+        if isinstance(session_id, str):
+            session_id = session_id.strip()
         if not identifier(slug) or secret_key(slug) or not identifier(session_id):
             continue
         if wrapper is not None or not isinstance(collection, dict) or SESSION_UUID.fullmatch(session_id):
@@ -189,6 +216,7 @@ def quota_snapshot(plan, status, calls, now, *, cooldown_bounds=None):
             "resets_at": (
                 iso_utc(five_resets_ts) if five_enabled and official_available and five_resets_ts is not None else None
             ),
+            "sampled_at": iso_utc(five_sampled_ts) if five_percent is not None and five_sampled_ts is not None else None,
         },
         "weekly": {
             "enabled": week_enabled,
@@ -199,6 +227,7 @@ def quota_snapshot(plan, status, calls, now, *, cooldown_bounds=None):
             "resets_at": (
                 iso_utc(week_resets_ts) if week_enabled and official_available and week_resets_ts is not None else None
             ),
+            "sampled_at": iso_utc(week_sampled_ts) if week_percent is not None and week_sampled_ts is not None else None,
         },
         "local_guard": {
             "cooldown_min_sec": count(guard.get("cooldown_min_sec", cooldown_min)),
@@ -276,12 +305,18 @@ def render_bridge(config, sample, *, now=None, effort=None):
         age = reported_age
     else:
         age = None
-    stale = age is None or age > 60 or status.get("daemon_stale") is True
+    stale = age is None or age > 90 or status.get("daemon_stale") is True
     daemon_stopped = status.get("daemon") in ("stopped", "offline", "error")
     enabled = config["enabled"]
     until = parse_time(breaker.get("until"))
+    if until is None:
+        until = parse_time(breaker.get("blocked_until"))
     tripped = breaker.get("tripped") is True and (until is None or until > now)
     queues = as_dict(status.get("queues"))
+    raw_job_id = status.get("active_job_id")
+    raw_job_stage = status.get("active_job_stage")
+    active_job_id = raw_job_id if isinstance(raw_job_id, str) and raw_job_id else None
+    active_job_stage = raw_job_stage if isinstance(raw_job_stage, str) and raw_job_stage else None
     effort_fields = {
         "default_effort": effort["default_effort"],
         "effort_source": effort["effort_source"],
@@ -304,6 +339,8 @@ def render_bridge(config, sample, *, now=None, effort=None):
         **effort_fields,
         "guest_exit_ip": safe_ip(status.get("guest_exit_ip")),
         "last_error": safe_last_error(status.get("last_error")),
+        "active_job_id": active_job_id,
+        "active_job_stage": active_job_stage,
         "queues": {key: count(queues.get(key)) for key in ("queued", "running", "completed")},
         "quota": quota_snapshot(config["plan"], status, calls, now, cooldown_bounds=cooldown_bounds),
         "circuit_breaker": {
@@ -511,25 +548,320 @@ class BridgeAdapter:
         self._writable(path)
         return path
 
-    def refresh_quota(self, *, timeout_sec=2.5, poll_interval_sec=0.15, monotonic_fn=None, sleep_fn=None):
+    @staticmethod
+    @contextmanager
+    def _lock_state_transition(state_dir: Path):
+        lock = state_dir / "client.transition.lock"
+        reject_reparse_chain(lock.absolute())
+        state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = lock.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and (
+            stat.S_ISLNK(existing.st_mode)
+            or not stat.S_ISREG(existing.st_mode)
+            or getattr(existing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("Unsafe Bridge transition lock.")
+        if os.name == "nt":
+            import _winapi
+            import msvcrt
+
+            handle = _winapi.CreateFile(
+                str(lock), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 3, 0, 4, 0x00300000, 0,
+            )
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+            except OSError:
+                _winapi.CloseHandle(handle)
+                raise
+
+            def acquire():
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def release():
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+
+            def acquire():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("Unsafe Bridge transition lock.")
+            deadline = monotonic() + 2.0
+            while True:
+                try:
+                    acquire()
+                    break
+                except OSError:
+                    if monotonic() >= deadline:
+                        raise BackendError("CONFIG_CONFLICT", "Another process holds the Bridge session lock.") from None
+                    sleep(0.025)
+            try:
+                yield
+            finally:
+                release()
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _quota_refresh_ack_state(status_path: Path, req_stamp: str, *, req_time: float | None = None) -> str | None:
+        _ = req_time
+        status = as_dict(read_telemetry(status_path))
+        ack = as_dict(status.get("quota_refresh_ack"))
+        if ack.get("requested_at") == req_stamp:
+            state = ack.get("state")
+            if isinstance(state, str) and state in ("sampled", "deferred", "failed"):
+                return state
+            return "failed"
+        return None
+
+    @staticmethod
+    def _process_identity(pid: int) -> tuple[bool | None, int | None]:
+        if os.name != "nt":
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False, None
+            except OSError:
+                return None, None
+            return True, None
+
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x101000, False, pid)
+        if not handle:
+            return (False if ctypes.get_last_error() == 87 else None), None
+        try:
+            created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+            if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in (created, exited, kernel_time, user_time))):
+                return None, None
+            wait = kernel.WaitForSingleObject(handle, 0)
+            if wait != 258:
+                return (False if wait == 0 else None), None
+            return True, (created.dwHighDateTime << 32) | created.dwLowDateTime
+        finally:
+            kernel.CloseHandle(handle)
+
+    @classmethod
+    def _client_lock_active(cls, lock_path: Path) -> bool:
+        try:
+            reject_reparse_chain(lock_path)
+            info = lock_path.lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+        try:
+            raw = read_json_bytes(lock_path, 4096)
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True
+        if not raw:
+            return time() - info.st_mtime_ns / 1e9 < 10.0
+        try:
+            record = json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError):
+            return True
+        if not isinstance(record, dict):
+            return True
+        pid = record.get("pid")
+        if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+            return True
+        live, creation = cls._process_identity(pid)
+        if live is False:
+            return False
+        if live is None:
+            return True
+        recorded = record.get("process_creation_time_100ns")
+        if creation is not None and type(recorded) is int and recorded > 0:
+            return creation == recorded
+        return True
+
+    @staticmethod
+    def _dir_has_json_fail_closed(directory: Path) -> bool:
+        try:
+            reject_reparse_chain(directory)
+            info = directory.lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, RuntimeError):
+            return True
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+        try:
+            for entry in directory.iterdir():
+                if entry.suffix.lower() == ".json":
+                    if is_unsafe_path_str(entry.name):
+                        return True
+                    reject_reparse_chain(entry)
+                    entry_info = entry.lstat()
+                    if stat.S_ISREG(entry_info.st_mode):
+                        return True
+        except (OSError, ValueError, RuntimeError):
+            return True
+        return False
+
+    def has_running_jobs(self) -> bool:
+        if self.root is None or not self.config.get("enabled") or is_unsafe_path_str(self.config["root_dir"]):
+            return False
+        root = self.root.absolute()
+        candidates = [root / "jobs" / "running", root / "running"]
+        status_rel = self.config.get("status_file")
+        if status_rel and bridge_file(status_rel):
+            state_dir = (root / status_rel).parent
+            candidates.extend((state_dir.parent / "jobs" / "running", state_dir / "running"))
+        seen = set()
+        for running_dir in candidates:
+            key = str(running_dir)
+            if key in seen:
+                continue
+            seen.add(key)
+            if self._dir_has_json_fail_closed(running_dir):
+                return True
+        return False
+
+    def _assert_idle_for_restart(self, state_dir: Path) -> None:
+        busy = BackendError("ACTION_BUSY", "桥接守护正在执行任务，请等待任务完成后再重启。")
+        current = self.snapshot()
+        queues = current.get("queues") or {}
+        if not current.get("daemon_stale") and (queues.get("running", 0) > 0 or queues.get("queued", 0) > 0 or current.get("active_job_id")):
+            raise busy
+        try:
+            reject_reparse_chain(state_dir)
+            if state_dir.exists():
+                _ = list(state_dir.iterdir())
+        except (OSError, ValueError, RuntimeError):
+            raise busy from None
+        if self._client_lock_active(state_dir / "client.lock"):
+            raise busy
+        root = self.root.absolute()
+        job_dirs = [
+            root / "jobs" / "queued",
+            root / "jobs" / "running",
+            state_dir.parent / "jobs" / "queued",
+            state_dir.parent / "jobs" / "running",
+        ]
+        seen = set()
+        for directory in job_dirs:
+            key = str(directory)
+            if key in seen:
+                continue
+            seen.add(key)
+            if self._dir_has_json_fail_closed(directory):
+                raise busy
+
+    @contextmanager
+    def hold_restart_guard(self):
+        if not self.config["enabled"]:
+            raise BackendError("CONFIG_INVALID", "Configure the bridge and its state file first.")
+        busy = BackendError("ACTION_BUSY", "桥接守护正在执行任务或队列正忙，请稍后再试。")
+        with ExitStack() as stack:
+            try:
+                status_path = self._state_path("status_file")
+                state_dir = status_path.parent
+                stack.enter_context(self._lock_state_transition(state_dir))
+                self._assert_idle_for_restart(state_dir)
+            except (OSError, ValueError, BackendError):
+                raise busy from None
+
+            def recheck():
+                try:
+                    self._assert_idle_for_restart(state_dir)
+                except (OSError, ValueError, BackendError):
+                    raise busy from None
+
+            yield recheck
+
+    def _begin_quota_refresh(self):
         status_path = self._state_path("status_file")
         request_path = status_path.parent / "quota_refresh_request.json"
         self._writable(request_path)
-
         before_sig = status_signature(status_path)
-        self._write(request_path, {"requested_at": iso_utc()})
+        req_stamp = iso_utc()
+        req_time = parse_time(req_stamp)
+        self._write(request_path, {"requested_at": req_stamp})
+        return status_path, before_sig, req_stamp, req_time
 
+    def _wait_quota_refresh(
+        self,
+        status_path: Path,
+        before_sig,
+        req_stamp: str,
+        *,
+        req_time: float | None = None,
+        timeout_sec=2.5,
+        poll_interval_sec=0.15,
+        monotonic_fn=None,
+        sleep_fn=None,
+        should_abort=None,
+    ) -> str:
+        _ = before_sig  # Preserved in signature for internal call parity.
+        if req_time is None:
+            req_time = parse_time(req_stamp)
         clock = monotonic if monotonic_fn is None else monotonic_fn
         waiter = sleep if sleep_fn is None else sleep_fn
-        if timeout_sec > 0:
-            deadline = clock() + timeout_sec
-            while (remaining := deadline - clock()) > 0:
-                delay = min(poll_interval_sec, remaining)
-                if delay > 0:
-                    waiter(delay)
-                if status_signature(status_path) != before_sig:
-                    break
-        return self.snapshot()
+        if timeout_sec <= 0:
+            return self._quota_refresh_ack_state(status_path, req_stamp, req_time=req_time) or "timeout"
+        deadline = clock() + timeout_sec
+        while (remaining := deadline - clock()) > 0:
+            delay = min(poll_interval_sec, remaining)
+            if delay > 0:
+                waiter(delay)
+            if should_abort is not None:
+                should_abort()
+            ack_state = self._quota_refresh_ack_state(status_path, req_stamp, req_time=req_time)
+            if ack_state is not None:
+                return ack_state
+        return self._quota_refresh_ack_state(status_path, req_stamp, req_time=req_time) or "timeout"
+
+    def refresh_quota(
+        self,
+        *,
+        timeout_sec=2.5,
+        poll_interval_sec=0.15,
+        monotonic_fn=None,
+        sleep_fn=None,
+        should_abort=None,
+    ):
+        status_path, before_sig, req_stamp, req_time = self._begin_quota_refresh()
+        ack_state = self._wait_quota_refresh(
+            status_path,
+            before_sig,
+            req_stamp,
+            req_time=req_time,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            monotonic_fn=monotonic_fn,
+            sleep_fn=sleep_fn,
+            should_abort=should_abort,
+        )
+        result = self.snapshot()
+        result["quota_refresh_state"] = ack_state
+        return result
 
     def reset_breaker(self):
         path = self._state_path("circuit_breaker_file")
@@ -537,17 +869,48 @@ class BridgeAdapter:
 
     def reset_session(self, slug):
         path = self._state_path("sessions_file")
-        raw = read_telemetry(path)
-        collection, wrapper = session_collection(raw)
-        if isinstance(collection, dict):
-            if slug != "*" and slug not in collection:
-                raise BackendError("NOT_FOUND", "The bridge session was not found.")
-            remaining = {} if slug == "*" else {key: entry for key, entry in collection.items() if key != slug}
-        else:
-            remaining = [] if slug == "*" else [entry for entry in collection if as_dict(entry).get("slug") != slug]
-            if slug != "*" and len(remaining) == len(collection):
-                raise BackendError("NOT_FOUND", "The bridge session was not found.")
-        self._write(path, {**raw, wrapper: remaining} if wrapper is not None else remaining)
+        try:
+            lock_cm = self._lock_state_transition(path.parent)
+        except (OSError, ValueError) as exc:
+            raise BackendError("CONFIG_INVALID", "Choose a safe, writable bridge state file.") from exc
+        with lock_cm:
+            raw = read_telemetry(path)
+            collection, wrapper = session_collection(raw)
+            if isinstance(collection, dict):
+                if slug != "*" and slug not in collection:
+                    raise BackendError("NOT_FOUND", "The bridge session was not found.")
+                remaining = {} if slug == "*" else {key: entry for key, entry in collection.items() if key != slug}
+            else:
+                remaining = [] if slug == "*" else [entry for entry in collection if as_dict(entry).get("slug") != slug]
+                if slug != "*" and len(remaining) == len(collection):
+                    raise BackendError("NOT_FOUND", "The bridge session was not found.")
+            if wrapper is not None:
+                envelope = dict(raw)
+                envelope[wrapper] = remaining
+                if type(envelope.get("schema_version")) is not int and type(envelope.get("version")) is not int:
+                    envelope["schema_version"] = 1
+                self._write(path, envelope)
+            elif isinstance(remaining, dict) and _is_sessions_wrapper(remaining):
+                upgraded = {}
+                for key, entry in remaining.items():
+                    if key == "updated_at":
+                        rec = as_dict(entry)
+                        sid = entry if isinstance(entry, str) else rec.get("session_id", rec.get("id"))
+                        if not (isinstance(sid, str) and SESSION_UUID.fullmatch(sid.strip())):
+                            continue
+                    if isinstance(entry, str):
+                        upgraded[key] = entry.strip()
+                    elif isinstance(entry, dict):
+                        patched = dict(entry)
+                        for id_key in ("session_id", "id"):
+                            if isinstance(patched.get(id_key), str):
+                                patched[id_key] = patched[id_key].strip()
+                        upgraded[key] = patched
+                    else:
+                        upgraded[key] = entry
+                self._write(path, {"schema_version": 1, "sessions": upgraded})
+            else:
+                self._write(path, remaining)
 
     @staticmethod
     def _write(path, value):

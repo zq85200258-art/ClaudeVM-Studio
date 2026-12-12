@@ -85,6 +85,7 @@ export function DesktopView({
   const netOk = snapshot.network.gateway_state === 'online' && snapshot.network.exit_verified;
   const isConnecting = pendingAction === 'vm_connect';
   const isDisconnecting = pendingAction === 'vm_disconnect';
+  const isSwitchingProfile = pendingAction === 'switch_profile';
 
   useEffect(() => {
     if (!connected) setLiveResolution('');
@@ -254,7 +255,7 @@ export function DesktopView({
                 type="button"
                 className="btn btn-xs"
                 onClick={onDisconnect}
-                disabled={isDisconnecting || fullscreenTransitioning}
+                disabled={isDisconnecting || isSwitchingProfile || fullscreenTransitioning}
               >
                 {isDisconnecting ? <Loader2 size={12} className="spin" /> : <Plug size={12} />}
                 <span>断开画面</span>
@@ -264,7 +265,7 @@ export function DesktopView({
                 type="button"
                 className="btn btn-xs btn-primary"
                 onClick={onConnect}
-                disabled={isConnecting || fullscreenTransitioning}
+                disabled={isConnecting || isSwitchingProfile || fullscreenTransitioning}
               >
                 {isConnecting ? <Loader2 size={12} className="spin" /> : <PlugZap size={12} />}
                 <span>{isConnecting ? '连接中…' : '连接桌面'}</span>
@@ -274,7 +275,7 @@ export function DesktopView({
               type="button"
               className="btn btn-xs btn-fullscreen-exit"
               onClick={() => onToggleFullscreen(false)}
-              disabled={fullscreenTransitioning}
+              disabled={fullscreenTransitioning || isSwitchingProfile}
               title="退出全屏（还原窗口）"
             >
               <Minimize2 size={12} />
@@ -316,18 +317,18 @@ export function DesktopView({
             </div>
             <div style={{ display: 'flex', gap: 10, marginTop: 4, flexWrap: 'wrap', justifyContent: 'center' }}>
               {connected ? (
-                <button type="button" className="btn" onClick={onDisconnect} disabled={isDisconnecting}>
+                <button type="button" className="btn" onClick={onDisconnect} disabled={isDisconnecting || isSwitchingProfile}>
                   {isDisconnecting ? <Loader2 size={15} className="spin" /> : <Plug size={15} />}
                   <span>断开画面（保持后台运行）</span>
                 </button>
               ) : (
-                <button type="button" className="btn btn-primary" onClick={onConnect} disabled={isConnecting}>
+                <button type="button" className="btn btn-primary" onClick={onConnect} disabled={isConnecting || isSwitchingProfile}>
                   {isConnecting ? <Loader2 size={15} className="spin" /> : <PlugZap size={15} />}
                   <span>{isConnecting ? '正在连接…' : '连接远程桌面'}</span>
                 </button>
               )}
               {fullscreen && (
-                <button type="button" className="btn" onClick={() => onToggleFullscreen(false)}>
+                <button type="button" className="btn" onClick={() => onToggleFullscreen(false)} disabled={isSwitchingProfile}>
                   <Minimize2 size={14} />
                   <span>退出全屏</span>
                 </button>
@@ -363,18 +364,18 @@ export function DesktopView({
               type="button"
               className="btn"
               onClick={() => onToggleFullscreen(true)}
-              disabled={fullscreenTransitioning}
+              disabled={fullscreenTransitioning || isSwitchingProfile}
               title="进入虚拟机全屏模式（顶部保留退出条）"
             >
               <Maximize2 size={13} />
               <span>全屏</span>
             </button>
             {connected ? (
-              <button type="button" className="btn" onClick={onDisconnect} disabled={isDisconnecting}>
+              <button type="button" className="btn" onClick={onDisconnect} disabled={isDisconnecting || isSwitchingProfile}>
                 断开画面
               </button>
             ) : (
-              <button type="button" className="btn btn-primary" onClick={onConnect} disabled={isConnecting}>
+              <button type="button" className="btn btn-primary" onClick={onConnect} disabled={isConnecting || isSwitchingProfile}>
                 {isConnecting ? '连接中…' : '连接 / 重连'}
               </button>
             )}

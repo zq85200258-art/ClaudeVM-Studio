@@ -72,6 +72,7 @@ export function TopStatusBar({
 
   const isRefreshing = pendingAction === 'network_verify';
   const isPowering = pendingAction === 'vm_power';
+  const isSwitchingProfile = pendingAction === 'switch_profile';
 
   return (
     <>
@@ -120,7 +121,7 @@ export function TopStatusBar({
             type="button"
             className="btn"
             onClick={onRefresh}
-            disabled={isRefreshing}
+            disabled={isRefreshing || isSwitchingProfile}
             title="立即复测网络端口与落地出口 IP"
           >
             <RefreshCw size={14} className={isRefreshing ? 'spin' : undefined} />
@@ -140,7 +141,7 @@ export function TopStatusBar({
             }}
             aria-expanded={vmRunning ? shutdownOpen : undefined}
             aria-haspopup={vmRunning ? 'dialog' : undefined}
-            disabled={isPowering}
+            disabled={isPowering || isSwitchingProfile}
           >
             <Power size={14} className={isPowering ? 'spin' : undefined} />
             <span>{isPowering ? '处理中' : vmRunning ? '安全关机' : '启动虚拟机'}</span>
@@ -185,7 +186,7 @@ export function TopStatusBar({
         tone="danger"
         align="end"
         width={284}
-        disabled={isPowering}
+        disabled={isPowering || isSwitchingProfile}
       />
 
       <GlassPopover

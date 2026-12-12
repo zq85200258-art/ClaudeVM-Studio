@@ -1,5 +1,6 @@
 """Windows notification-area controls and snapshot formatting."""
 
+import inspect
 import os
 from contextlib import suppress
 
@@ -155,7 +156,7 @@ class StudioTray:
                     self._ico_handle = Icon(str(self._ico_path))
 
             self._menu = menu = ContextMenuStrip()
-            snapshot = self._backend.snapshot()
+            snapshot = self._read_summary()
             for line in format_tray_status_lines(snapshot):
                 item = ToolStripMenuItem(line)
                 item.Enabled = False
@@ -205,15 +206,23 @@ class StudioTray:
             self.dispose()
             raise
 
+    def _read_summary(self):
+        summary_fn = getattr(self._backend, "tray_summary", None)
+        if callable(summary_fn):
+            summary = summary_fn()
+            if isinstance(summary, dict):
+                return summary
+        return self._backend.snapshot()
+
     def _refresh_status(self, _sender, _args):
-        lines = format_tray_status_lines(self._backend.snapshot())
+        lines = format_tray_status_lines(self._read_summary())
         for item, line in zip(self._status_items, lines):
             item.Text = line
 
     def _refresh_tooltip(self, _sender, _args):
         icon = self._icon
         if icon is not None:
-            tooltip = format_tray_tooltip(self._backend.snapshot())
+            tooltip = format_tray_tooltip(self._read_summary())
             if icon.Text != tooltip:
                 icon.Text = tooltip
 
@@ -271,15 +280,43 @@ class StudioTray:
         form.BringToFront()
         self._set_visible(True)
 
+    def _current_snapshot_epoch(self) -> str | None:
+        summary = self._read_summary()
+        epoch = summary.get("snapshot_epoch") if isinstance(summary, dict) else None
+        if isinstance(epoch, str) and epoch:
+            return epoch
+        with suppress(Exception):
+            snap = self._backend.snapshot()
+            if isinstance(snap, dict):
+                epoch = snap.get("snapshot_epoch")
+                if isinstance(epoch, str) and epoch:
+                    return epoch
+        return None
+
     def _run_background_action(self, name):
         with self._lock:
             if self._exiting or name in self._action_threads_active:
                 return
             self._action_threads_active.add(name)
 
+        epoch = self._current_snapshot_epoch()
+
         def run():
             try:
-                getattr(self._backend, name)()
+                fn = getattr(self._backend, name)
+                if epoch is not None:
+                    accepts_epoch = False
+                    with suppress(TypeError, ValueError):
+                        params = inspect.signature(fn).parameters
+                        accepts_epoch = "expected_snapshot_epoch" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                    if accepts_epoch:
+                        fn(expected_snapshot_epoch=epoch)
+                    else:
+                        fn()
+                else:
+                    fn()
             except Exception:
                 pass
             finally:

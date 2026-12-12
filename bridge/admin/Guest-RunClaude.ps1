@@ -312,6 +312,7 @@ function Read-ClaudeOutput {
     }
 
     $parsed = $null
+    $sawResultFrame = $false
     $sessionId = ''
     $lastText = ''
     $rateLimitRejected = $false
@@ -324,7 +325,17 @@ function Read-ClaudeOutput {
         if ($frameSessionId -is [string] -and -not [string]::IsNullOrWhiteSpace($frameSessionId)) {
             $sessionId = $frameSessionId
         }
-        if ($type -eq 'result' -or (-not $type -and $null -ne $frame.PSObject.Properties['result'])) {
+        if ($type -eq 'result') {
+            $parsed = $frame
+            $hasTerminalField = (
+                ((Get-QuotaField $frame 'is_error') -is [bool]) -or
+                ((Get-QuotaField $frame 'subtype') -is [string] -and -not [string]::IsNullOrWhiteSpace((Get-QuotaField $frame 'subtype'))) -or
+                ($null -ne $frame.PSObject.Properties['result'] -and $null -ne $frame.result) -or
+                ($null -ne $frame.PSObject.Properties['error'] -and $null -ne $frame.error) -or
+                ($null -ne $frame.PSObject.Properties['errors'] -and $null -ne $frame.errors)
+            )
+            if ($hasTerminalField) { $sawResultFrame = $true }
+        } elseif (-not $type -and $null -ne $frame.PSObject.Properties['result']) {
             $parsed = $frame
         }
 
@@ -400,6 +411,7 @@ function Read-ClaudeOutput {
     }
     return @{
         result = $parsed
+        saw_result_frame = $sawResultFrame
         windows = $windows
         session_id = $sessionId
         last_text = $lastText
@@ -411,7 +423,7 @@ function Read-ClaudeOutput {
 function Write-ResultJson {
     param(
         [string]$State,
-        [string]$SessionId = '',
+        [AllowNull()][string]$SessionId = '',
         [string]$ResponseText = '',
         [string[]]$ChangedFiles = @(),
         [string]$ErrorText = '',
@@ -427,23 +439,99 @@ function Write-ResultJson {
         }
     }
     $cfArray = [string[]]$cfList.ToArray()
+    $sessionUuidRegex = '\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z'
+    $cleanSessionId = if ($null -ne $SessionId -and $SessionId -cmatch $sessionUuidRegex) { [string]$SessionId } else { $null }
+    $metaToWrite = $RawCliMeta
     $payload = [ordered]@{
         job_id        = $JobId
         state         = $State
         finished_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         model         = $Model
-        session_id    = $SessionId
+        session_id    = $cleanSessionId
         response_text = $ResponseText
         changed_files = $cfArray
         duration_ms   = [int64]$stopwatch.ElapsedMilliseconds
         error         = $ErrorText
-        raw_cli_meta  = $RawCliMeta
+        raw_cli_meta  = $metaToWrite
     }
     Assert-GuestPath $resultPath
+    $utf8Check = New-Object System.Text.UTF8Encoding($false)
+    $maxResultBytes = 3984588
+    $hardMaxResultBytes = 4194303
     $json = $payload | ConvertTo-Json -Depth 10
+    if ($utf8Check.GetByteCount($json) -gt $maxResultBytes) {
+        $trimmedMeta = [ordered]@{}
+        if ($metaToWrite -is [System.Collections.IDictionary]) {
+            foreach ($k in $metaToWrite.Keys) {
+                if ($k -notin @('stderr', 'diagnostic', 'permission_denials')) {
+                    $trimmedMeta[$k] = $metaToWrite[$k]
+                }
+            }
+        } elseif ($null -ne $metaToWrite -and $metaToWrite.PSObject) {
+            foreach ($prop in $metaToWrite.PSObject.Properties) {
+                if ($prop.Name -notin @('stderr', 'diagnostic', 'permission_denials')) {
+                    $trimmedMeta[$prop.Name] = $prop.Value
+                }
+            }
+        }
+        $trimmedMeta['truncated'] = $true
+        $payload['raw_cli_meta'] = $trimmedMeta
+        $json = $payload | ConvertTo-Json -Depth 10
+        if ($utf8Check.GetByteCount($json) -gt $maxResultBytes) {
+            $payload['raw_cli_meta'] = [ordered]@{ truncated = $true }
+            if ($metaToWrite -is [System.Collections.IDictionary] -and $metaToWrite.Contains('exit_code')) {
+                $payload['raw_cli_meta']['exit_code'] = $metaToWrite['exit_code']
+            }
+            $json = $payload | ConvertTo-Json -Depth 10
+        }
+        if ($utf8Check.GetByteCount($json) -gt $maxResultBytes -and $payload['error'] -and $payload['error'].Length -gt 8192) {
+            $payload['error'] = $payload['error'].Substring(0, 8192)
+            $json = $payload | ConvertTo-Json -Depth 10
+        }
+        if ($utf8Check.GetByteCount($json) -gt $maxResultBytes -and $payload['response_text']) {
+            $low = 0
+            $high = $payload['response_text'].Length
+            $bestText = ''
+            while ($low -le $high) {
+                $mid = [int](($low + $high) / 2)
+                $payload['response_text'] = $ResponseText.Substring(0, $mid)
+                $candidateJson = $payload | ConvertTo-Json -Depth 10
+                if ($utf8Check.GetByteCount($candidateJson) -le $maxResultBytes) {
+                    $bestText = $payload['response_text']
+                    $json = $candidateJson
+                    $low = $mid + 1
+                } else {
+                    $high = $mid - 1
+                }
+            }
+            $payload['response_text'] = $bestText
+            $json = $payload | ConvertTo-Json -Depth 10
+        }
+    }
+    $utf8Bytes = $utf8Check.GetBytes($json)
+    if ($utf8Bytes.Length -gt $hardMaxResultBytes) {
+        $payload = [ordered]@{
+            job_id        = $JobId
+            state         = 'error'
+            finished_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            model         = $Model
+            session_id    = $cleanSessionId
+            response_text = ''
+            changed_files = [string[]]@()
+            duration_ms   = [int64]$stopwatch.ElapsedMilliseconds
+            error         = 'Guest result envelope exceeded the 4 MiB transport byte limit.'
+            raw_cli_meta  = [ordered]@{ truncated = $true }
+        }
+        $json = $payload | ConvertTo-Json -Depth 5
+        $utf8Bytes = $utf8Check.GetBytes($json)
+    }
     $tmpPath = '{0}.{1}.tmp' -f $resultPath, [guid]::NewGuid().ToString('N')
     try {
-        Write-Utf8NoBom -Path $tmpPath -Content $json
+        $parent = Split-Path -Path $tmpPath -Parent
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        [System.IO.File]::WriteAllBytes($tmpPath, $utf8Bytes)
         Set-AtomicFile -TempPath $tmpPath -Path $resultPath
     } finally {
         if ([System.IO.File]::Exists($tmpPath)) {
@@ -793,8 +881,27 @@ try {
         throw 'Failed to start claude.exe process'
     }
 
-    # Bind to Job Object (best-effort if already in an outer non-nested job)
-    [void][ClaudeVMJobObject.NativeJob]::AssignProcess($hJob, $proc.Handle)
+    $assigned = [ClaudeVMJobObject.NativeJob]::AssignProcess($hJob, $proc.Handle)
+    if (-not $assigned -and -not $proc.HasExited) {
+        try { $proc.Kill() } catch {}
+        throw 'Failed to assign guest Claude process to Job Object.'
+    }
+
+    $pidMetaPath = Join-Path $runDir 'claude-runner.pid.json'
+    Assert-GuestPath $pidMetaPath
+    $pidMetaJson = (@{
+        pid         = [int]$proc.Id
+        start_ticks = [long]$proc.StartTime.ToUniversalTime().Ticks
+    } | ConvertTo-Json -Compress)
+    $pidMetaTmp = '{0}.{1}.tmp' -f $pidMetaPath, [guid]::NewGuid().ToString('N')
+    try {
+        Write-Utf8NoBom -Path $pidMetaTmp -Content $pidMetaJson
+        Set-AtomicFile -TempPath $pidMetaTmp -Path $pidMetaPath
+    } finally {
+        if ([System.IO.File]::Exists($pidMetaTmp)) {
+            Remove-Item -LiteralPath $pidMetaTmp -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
@@ -889,8 +996,14 @@ foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
     }
 }
 
+$cappedStderr = ''
+if ($stderrText) {
+    $trimmedStderr = $stderrText.Trim()
+    $cappedStderr = $trimmedStderr.Substring(0, [Math]::Min(32768, $trimmedStderr.Length))
+}
+
 if ($timedOut) {
-    $timeoutMeta = @{ exit_code = $exitCode; stderr = $stderrText }
+    $timeoutMeta = @{ exit_code = $exitCode; stderr = $cappedStderr }
     if ($rateLimits.Count -gt 0) { $timeoutMeta['rate_limits'] = $rateLimits }
     return (Write-ResultJson -State 'timeout' -ChangedFiles @($changedFiles) -ErrorText "claude.exe timed out after ${TimeoutSec}s (process tree terminated)" -RawCliMeta $timeoutMeta)
 }
@@ -899,8 +1012,12 @@ if ($timedOut) {
 # 6. Parse Claude Code JSON Output & Classify State
 # =============================================================================
 $parsed = $cliOutput.result
+$sawResultFrame = [bool]$cliOutput.saw_result_frame
 
-$sessionId = $cliOutput.session_id
+$resolvedSessionId = if ($cliOutput.session_id -is [string] -and
+    $cliOutput.session_id -cmatch '\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z') {
+    $cliOutput.session_id
+} else { $null }
 $responseText = $cliOutput.last_text
 $isCliError = $null -eq $parsed -and $cliOutput.stream_error
 $rawMeta = [ordered]@{
@@ -923,13 +1040,13 @@ if ($parsed) {
     }
 }
 
-if ($stderrText) {
-    $rawMeta['stderr'] = $stderrText.Trim()
+if ($cappedStderr) {
+    $rawMeta['stderr'] = $cappedStderr
 }
 
 $structuredErrParts = New-Object System.Collections.Generic.List[string]
-if ($stderrText -and -not [string]::IsNullOrWhiteSpace($stderrText)) {
-    $structuredErrParts.Add($stderrText.Trim())
+if ($cappedStderr) {
+    $structuredErrParts.Add($cappedStderr)
 }
 if ($parsed) {
     foreach ($errKey in @('error', 'subtype')) {
@@ -952,25 +1069,32 @@ $finalState = 'completed'
 $errorMsg = ''
 
 if ($isCliError -or $exitCode -ne 0) {
-    $rawMeta['diagnostic'] = $cliErrorDiag.Substring(0, [Math]::Min(16384, $cliErrorDiag.Length))
+    $rawMeta['diagnostic'] = $cliErrorDiag.Substring(0, [Math]::Min(32768, $cliErrorDiag.Length))
     if ($null -eq $parsed -and $exitCode -ne 0 -and $cliOutput.rate_limit_rejected) {
         $finalState = 'rate_limited'
-        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { 'Claude Code reported a rejected rate limit.' }
+        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { 'Claude Code reported a rejected rate limit.' }
     } elseif (Test-AuthRequiredText -Text $cliErrorDiag) {
         $finalState = 'auth_required'
-        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
+        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { $cliErrorDiag }
     } elseif (Test-RateLimitText -Text $cliErrorDiag) {
         $finalState = 'rate_limited'
-        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { $cliErrorDiag }
+        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { $cliErrorDiag }
     } else {
         $finalState = 'error'
-        $errorMsg = if ($stderrText.Trim()) { $stderrText.Trim() } elseif ($responseText) { $responseText } else { "claude.exe exited with code $exitCode" }
+        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { "claude.exe exited with code $exitCode" }
     }
+    if ($errorMsg -and $errorMsg.Length -gt 32768) {
+        $errorMsg = $errorMsg.Substring(0, 32768)
+    }
+} elseif (-not $sawResultFrame) {
+    $finalState = 'error'
+    $errorMsg = 'Claude CLI exited without a valid terminal result frame.'
+    $resolvedSessionId = $null
 }
 
 return (Write-ResultJson `
     -State $finalState `
-    -SessionId $sessionId `
+    -SessionId $resolvedSessionId `
     -ResponseText $responseText `
     -ChangedFiles ([string[]]$changedFiles.ToArray()) `
     -ErrorText $errorMsg `

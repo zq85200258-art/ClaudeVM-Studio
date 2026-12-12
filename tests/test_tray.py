@@ -364,3 +364,27 @@ class StudioTrayTests(unittest.TestCase):
             threads[-1].join(3)
             self.assertEqual(self.backend.network_verify.call_count, 2)
             self.assertEqual(self.tray._action_threads_active, set())
+
+    def test_tray_prefers_tray_summary_when_available_and_forwards_snapshot_epoch_to_actions(self):
+        summary = snapshot()
+        summary["vm"]["name"] = "Summary VM"
+        summary["snapshot_epoch"] = "epoch_tray_123"
+        self.backend.tray_summary.reset_mock()
+        self.backend.tray_summary.return_value = summary
+        self.backend.snapshot.reset_mock()
+        self.timer.Tick.fire(self.timer, None)
+        self.assertIn("Summary VM", self.icon.Text)
+        self.backend.tray_summary.assert_called_once_with()
+        self.backend.snapshot.assert_not_called()
+
+        captured_epochs = []
+
+        def verify(*, expected_snapshot_epoch=None):
+            captured_epochs.append(expected_snapshot_epoch)
+
+        self.backend.network_verify = verify
+        threads = []
+        with patch("backend.tray.Thread", side_effect=lambda **kw: (threads.append(Thread(**kw)), threads[-1])[1]):
+            self.tray._run_background_action("network_verify")
+            threads[-1].join(2)
+        self.assertEqual(captured_epochs, ["epoch_tray_123"])

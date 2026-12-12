@@ -165,6 +165,102 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
             "-Trigger @($startup, $keepalive)",
         )
 
+    def test_v3_targeted_orphan_kill_active_stage_heartbeat_and_cold_start_contracts(self):
+        installer = source(INSTALLER)
+        daemon = source(DAEMON)
+        guest = source(GUEST)
+
+        # B01: Zero VM-wide claude.exe sweep; exact start_ticks + pinned Process handle kill
+        self.assertNotIn("Name = 'claude.exe'", daemon)
+        self.assert_order(
+            guest,
+            "$assigned = [ClaudeVMJobObject.NativeJob]::AssignProcess($hJob, $proc.Handle)",
+            "if (-not $assigned -and -not $proc.HasExited)",
+            "Failed to assign guest Claude process to Job Object.",
+            "claude-runner.pid.json",
+            "start_ticks",
+        )
+        self.assert_order(
+            function("Stop-GuestClaudeOrphans", daemon),
+            "[string]$GuestRunDir",
+            "claude-runner.pid.json",
+            "Get-Process -Id $targetPid",
+            "$null = $p.Handle",
+            "$p.ProcessName -ine 'claude'",
+            "[long]$p.StartTime.ToUniversalTime().Ticks -ne $expectedTicks",
+            "ParentProcessId = $targetPid",
+            "$null = $cp.Handle",
+            "ProcessId = $cPid",
+            "$p.Kill()",
+            "$p.Dispose()",
+        )
+        self.assertIn("Stop-GuestClaudeOrphans -Credential $Credential -GuestRunDir $guestRunDir", function("Invoke-QueuedJob", daemon))
+
+        # B02 + B12: Stateless pre-persisted PlannedBytes preservation & 32 MiB Read-RecoveryObject
+        self.assert_order(
+            function("Read-RecoveryObject", installer),
+            "[BridgeFileBoundary]::Read($Path, 33554432)",
+            "ConvertFrom-Json",
+        )
+        self.assertIn("4194304", function("Read-ConfigObject", installer))
+        self.assertIn("33554432", function("Save-Recovery", installer))
+        self.assertIn("Read-RecoveryObject $recoveryPath", installer)
+        self.assertIn("PREWRITE_CONFLICT:", function("Invoke-GuestDeployment", installer))
+        self.assertIn("MIDWRITE_CONFLICT:", function("Invoke-GuestDeployment", installer))
+        deployment = installer.split("if ($RuntimeHelpersOnly) { return }", 1)[1]
+        self.assert_order(
+            deployment,
+            "$sealedHostCred = New-SealedMachineCredential",
+            "(Get-RecoveryFile $dpapiPath -PlannedBytes $sealedHostCred.Protected)",
+            "(Get-RecoveryFile $entropyPath -PlannedBytes $sealedHostCred.Salt)",
+            "Save-Recovery $rollback",
+            "Stop-DeploymentTask -Roots $roots",
+            "if ($_.Exception.Message -match '(?:^|\\s)PREWRITE_CONFLICT:')",
+            "$rollback.GuestDirty = $false",
+            "Assert-HostEntryMatchesPrevious $recEntry",
+            "Write-AtomicBytes -Path $entropyPath",
+            "Write-AtomicBytes -Path $dpapiPath",
+            "Assert-HostEntryMatchesPrevious $recEntry",
+            "Write-AtomicBytes -Path $destPath",
+        )
+
+        # B04: Sliced wait ticks + active_job_id / active_job_stage across preparing/running/exporting
+        self.assert_order(
+            function("Invoke-BoundedPowerShell", installer),
+            "[scriptblock]$OnWaitTick = $null",
+            "[int]$WaitTickMs = 10000",
+            "[Math]::Min($WaitTickMs, $remainingMs)",
+            "& $OnWaitTick",
+        )
+        self.assert_order(
+            function("Update-Heartbeat", daemon),
+            "active_job_id          = $script:ActiveJobId",
+            "active_job_stage       = $script:ActiveJobStage",
+        )
+        self.assert_order(
+            function("Invoke-QueuedJob", daemon),
+            "$script:ActiveJobId = $jobId",
+            "$script:ActiveJobStage = 'preparing'",
+            "Update-Heartbeat",
+            "Ensure-GatewayHealthy -OnWaitTick { Update-Heartbeat }",
+            "Ensure-VMRunningAndSession -Credential $Credential -OnWaitTick { Update-Heartbeat }",
+            "$script:ActiveJobStage = 'running'",
+            "Update-Heartbeat",
+            "-OnWaitTick { Update-Heartbeat }",
+            "$script:ActiveJobStage = 'exporting'",
+            "Update-Heartbeat",
+            "Get-GuestTransfer -Session $session -RunDir $guestRunDir -OnWaitTick { Update-Heartbeat }",
+            "$script:ActiveJobId = $script:ActiveJobStage = $null",
+        )
+
+        # P03 + P04: Precompiled BridgeFileBoundary.dll, Ordinal VerifiedPaths cache, and deferred housekeeping
+        self.assertIn("BridgeFileBoundary.dll", function("Initialize-FileBoundary", installer))
+        self.assertIn("$files['BridgeFileBoundary.dll'] = Build-BridgeFileBoundary $candidate", installer)
+        self.assertNotIn("OrdinalIgnoreCase", function("Assert-ProtectedTree", installer))
+        self.assertIn("[StringComparer]::Ordinal", function("Assert-ProtectedTree", installer))
+        self.assertIn("[StringComparer]::Ordinal", daemon)
+        self.assertIn("$nextHousekeepingSec = 60.0", daemon)
+
 
 PS_FIXTURE = r"""
 $ErrorActionPreference = 'Stop'
@@ -351,7 +447,7 @@ $observation = Read-RouteEvent $ports $true
 Assert-Fixture (-not (Get-VerifiedRoute $observation $null 'session')) 'Failed trace supplied proof'
 $null = Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session'
 Assert-Fixture ($script:calls -eq 1) 'Ready route retried a failed trace'
-$expectedRoute = [pscustomobject]@{ VmId = $VmId.ToString(); ProbePorts = $GatewayProbePorts }
+$expectedRoute = [pscustomobject]@{ VmId = ('{' + $VmId.ToString().ToUpperInvariant() + '}'); ProbePorts = $GatewayProbePorts }
 $script:status = [pscustomobject]@{ Route = $expectedRoute; State = 'Online'; Generation = 'new';
     Time = [DateTimeOffset]::UtcNow.ToString('o'); ExitIP = '2001:0db8:0:0:0:0:0:2'; Country = 'gb' }
 $verified = Get-VerifiedRoute (Read-RouteEvent $ports $true) $null 'session'
@@ -616,7 +712,7 @@ function Get-Acl {
 function Set-Acl { param($LiteralPath, $AclObject) $calls.Add('restore-acl') }
 function Register-ScheduledTask { param($TaskPath, $TaskName, $Xml, [switch]$Force) $calls.Add("register-$Xml") }
 function Start-ScheduledTask { param($TaskPath, $TaskName) $calls.Add('start'); $script:taskState = 'Running' }
-$files = @(@{ Path = $daemonScript; Exists = $true; AclOnly = $false; Sddl = 'fixture-acl'; Bytes = 'b2xk' })
+$files = @(@{ Path = $daemonScript; Exists = $true; AclOnly = $false; Sddl = 'fixture-acl'; Bytes = 'b2xk'; HasPlanned = $true; PlannedBytes = 'bmV3' })
 Restore-Recovery @{ OldRoot = $dataRoot; NewRoot = $dataRoot; GuestDirty = $false; Files = $files
     Task = @{ Xml = 'fixture-xml'; Enabled = $true; Running = $true } }
 Assert-Fixture (($calls -join ',') -eq 'disable,stop,restore-acl,register-fixture-xml,disable,validate-runtime,enable,start') 'Rollback order changed'
@@ -1022,7 +1118,7 @@ function Set-Acl { param($LiteralPath, $AclObject) $calls.Add('restore-acl') }
 function Register-ScheduledTask { param($TaskPath, $TaskName, $Xml, [switch]$Force) $calls.Add("register-$Xml") }
 function Start-ScheduledTask { param($TaskPath, $TaskName) $calls.Add('start'); $script:taskState = 'Running' }
 
-$files = @(@{ Path = $daemonScript; Exists = $true; AclOnly = $false; Sddl = 'fixture-acl'; Bytes = 'b2xk' })
+$files = @(@{ Path = $daemonScript; Exists = $true; AclOnly = $false; Sddl = 'fixture-acl'; Bytes = 'b2xk'; HasPlanned = $true; PlannedBytes = 'bmV3' })
 $warnings = @(Restore-Recovery @{
     OldRoot = $dataRoot; NewRoot = $dataRoot; GuestDirty = $false; Files = $files
     Task = @{ Xml = 'legacy-v1-xml'; Enabled = $true; Running = $true }
@@ -1035,7 +1131,7 @@ Assert-Fixture (([IO.File]::ReadAllText($daemonScript)) -ceq 'old') 'Prior daemo
 # Verify guest-cred.xml accepts user, .\user, and COMPUTER\user and canonicalizes to COMPUTER\user
 $installerText = [IO.File]::ReadAllText((Join-Path $admin 'Install-Bridge.ps1'))
 $credStart = $installerText.IndexOf('$guestUser = "$($config.vm.guest_computer_name)\$($config.vm.guest_username)"')
-$credEnd = $installerText.IndexOf('if (-not $SkipGuestSetup -or $reenroll)', $credStart)
+$credEnd = $installerText.IndexOf('$sealedHostCred = New-SealedMachineCredential', $credStart)
 Assert-Fixture ($credStart -gt 0 -and $credEnd -gt $credStart) 'Could not locate credential XML enrollment block in Install-Bridge.ps1'
 $credEnroll = [scriptblock]::Create($installerText.Substring($credStart, $credEnd - $credStart))
 
@@ -1300,6 +1396,594 @@ Assert-Fixture ($health.official_usage.five_hour.used_percent -eq 42) 'Probe-Gue
 Assert-Fixture ([DateTimeOffset]::Parse($health.official_usage.five_hour.resets_at) -eq [DateTimeOffset]::Parse($liveFiveReset)) 'Probe-GuestHealth dropped unexpired statusline five_hour resets_at'
 Assert-Fixture ($health.official_usage.seven_day.used_percent -eq 33) 'Probe-GuestHealth did not pick newer Desktop seven_day percent'
 Assert-Fixture ([DateTimeOffset]::Parse($health.official_usage.seven_day.resets_at) -eq [DateTimeOffset]::Parse($liveWeekReset)) 'Probe-GuestHealth dropped unexpired statusline seven_day resets_at'
+""")
+
+    def test_targeted_orphan_cleanup_checks_pid_name_and_start_ticks_only(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Stop-GuestClaudeOrphans'))
+function Write-DaemonLog { param($Message, $Level) }
+function Get-BridgeVM { @{ State = 'Running'; Id = [guid]'00000000-0000-4000-8000-000000000001' } }
+function Open-DirectSession { param($VmId, $Credential) 'inproc-session' }
+function Close-DirectSession { param($Session) }
+
+$script:killedPids = [Collections.Generic.List[int]]::new()
+$script:disposedPids = [Collections.Generic.List[int]]::new()
+$script:pinnedHandles = [Collections.Generic.List[string]]::new()
+$script:procMap = @{}
+$script:childRecords = @()
+$script:recheckMap = @{}
+
+function New-MockProcess {
+    param([int]$Id, [string]$ProcessName, [DateTime]$StartTime, [bool]$HasExited = $false)
+    $obj = [pscustomobject]@{ Id = $Id; ProcessName = $ProcessName; StartTime = $StartTime; HasExited = $HasExited; IsPinned = $false }
+    $obj | Add-Member ScriptProperty Handle {
+        $this.IsPinned = $true
+        $script:pinnedHandles.Add("pin:$($this.Id)")
+        return [IntPtr]1234
+    }
+    $obj | Add-Member ScriptMethod Kill {
+        if (-not $this.IsPinned) { throw "Kill() called on unpinned Process handle $($this.Id)!" }
+        $script:killedPids.Add($this.Id)
+        $this.HasExited = $true
+    }
+    $obj | Add-Member ScriptMethod Dispose { $script:disposedPids.Add($this.Id) }
+    return $obj
+}
+function Invoke-DirectCommand {
+    param($Session, $ArgumentList, $ScriptBlock)
+    & $ScriptBlock @ArgumentList
+}
+function Get-Process {
+    param([int]$Id, $ErrorAction)
+    if ($script:procMap.ContainsKey($Id)) { return $script:procMap[$Id] }
+    return $null
+}
+function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter, $ErrorAction)
+    if ($Filter -like 'ParentProcessId = *') { return $script:childRecords }
+    if ($Filter -match '^ProcessId = (\d+)$') {
+        $queryPid = [int]$Matches[1]
+        $script:pinnedHandles.Add("recheck:$queryPid")
+        if ($script:recheckMap.ContainsKey($queryPid)) { return @($script:recheckMap[$queryPid]) }
+        return @()
+    }
+    return @()
+}
+
+$runDir = Join-Path $root 'guest-runs\job-20261212-010101-deadbeef'
+$null = [IO.Directory]::CreateDirectory($runDir)
+$pidMetaFile = Join-Path $runDir 'claude-runner.pid.json'
+$baseUtc = [DateTime]::SpecifyKind([DateTime]::Parse('2026-12-12T04:00:00Z').ToUniversalTime(), [DateTimeKind]::Utc)
+
+# 1. Empty GuestRunDir or missing claude-runner.pid.json kills nothing
+Stop-GuestClaudeOrphans -Credential $null -GuestRunDir ''
+Stop-GuestClaudeOrphans -Credential $null -GuestRunDir $runDir
+Assert-Fixture ($script:killedPids.Count -eq 0) 'Missing pid metadata triggered a process kill'
+
+# 2. Wrong process name (reused PID) pins handle, rejects name, kills nothing, and disposes handle
+$script:procMap = @{ 42424 = (New-MockProcess -Id 42424 -ProcessName 'notepad' -StartTime $baseUtc) }
+[IO.File]::WriteAllText($pidMetaFile, (@{ pid = 42424; start_ticks = $baseUtc.Ticks } | ConvertTo-Json -Compress), $utf8NoBom)
+Stop-GuestClaudeOrphans -Credential $null -GuestRunDir $runDir
+Assert-Fixture ($script:killedPids.Count -eq 0 -and $script:pinnedHandles.Contains('pin:42424') -and $script:disposedPids.Contains(42424)) 'Non-claude process was killed, unpinned, or not disposed'
+
+# 3. claude process with even 1 tick difference (non-exact start_ticks) is NOT killed
+$script:disposedPids.Clear()
+$script:pinnedHandles.Clear()
+$script:procMap = @{ 42424 = (New-MockProcess -Id 42424 -ProcessName 'claude' -StartTime ($baseUtc.AddTicks(1))) }
+Stop-GuestClaudeOrphans -Credential $null -GuestRunDir $runDir
+Assert-Fixture ($script:killedPids.Count -eq 0 -and $script:disposedPids.Contains(42424)) 'claude.exe with non-exact start_ticks was killed'
+
+# 4. Exact start_ticks pins parent + child handles BEFORE WMI ParentProcessId recheck, accepts BOTH real CIM [DateTime] CreationDate and DMTF string CreationDate, rejects PID-reused/reparented children, kills valid children then parent
+$script:disposedPids.Clear()
+$script:pinnedHandles.Clear()
+$childCimDtStart = $baseUtc.AddMilliseconds(40)
+$childOkStart = $baseUtc.AddMilliseconds(50)
+$childWmiMismatchStart = $baseUtc.AddMilliseconds(80)
+$childReparentedStart = $baseUtc.AddMilliseconds(90)
+$childOlderStart = $baseUtc.AddSeconds(-10)
+
+$script:procMap = @{
+    42424 = (New-MockProcess -Id 42424 -ProcessName 'claude' -StartTime $baseUtc)
+    50000 = (New-MockProcess -Id 50000 -ProcessName 'node' -StartTime $childCimDtStart)
+    50001 = (New-MockProcess -Id 50001 -ProcessName 'bash' -StartTime $childOkStart)
+    50002 = (New-MockProcess -Id 50002 -ProcessName 'older' -StartTime $childOlderStart)
+    50003 = (New-MockProcess -Id 50003 -ProcessName 'reused' -StartTime ($childWmiMismatchStart.AddMilliseconds(25)))
+    50004 = (New-MockProcess -Id 50004 -ProcessName 'reparented' -StartTime $childReparentedStart)
+}
+$script:childRecords = @(
+    [pscustomobject]@{ ProcessId = 50000; CreationDate = [DateTime]$childCimDtStart.ToLocalTime() },
+    [pscustomobject]@{ ProcessId = 50001; CreationDate = [Management.ManagementDateTimeConverter]::ToDmtfDateTime($childOkStart) },
+    [pscustomobject]@{ ProcessId = 50002; CreationDate = [DateTime]$childOlderStart },
+    [pscustomobject]@{ ProcessId = 50003; CreationDate = [DateTime]$childWmiMismatchStart },
+    [pscustomobject]@{ ProcessId = 50004; CreationDate = [DateTime]$childReparentedStart }
+)
+$script:recheckMap = @{
+    50000 = [pscustomobject]@{ ProcessId = 50000; ParentProcessId = 42424 }
+    50001 = [pscustomobject]@{ ProcessId = 50001; ParentProcessId = 42424 }
+    50004 = [pscustomobject]@{ ProcessId = 50004; ParentProcessId = 99999 }
+}
+Stop-GuestClaudeOrphans -Credential $null -GuestRunDir $runDir
+Assert-Fixture (($script:killedPids -join ',') -ceq '50000,50001,42424') "Expected CIM [DateTime] child 50000 + DMTF child 50001 + parent 42424 killed, got: $($script:killedPids -join ',')"
+$pinIdx0 = $script:pinnedHandles.IndexOf('pin:50000')
+$recheckIdx0 = $script:pinnedHandles.IndexOf('recheck:50000')
+Assert-Fixture ($pinIdx0 -ge 0 -and $recheckIdx0 -gt $pinIdx0) 'CIM DateTime child SafeProcessHandle was NOT pinned before WMI ParentProcessId recheck'
+$pinIdx = $script:pinnedHandles.IndexOf('pin:50001')
+$recheckIdx = $script:pinnedHandles.IndexOf('recheck:50001')
+Assert-Fixture ($pinIdx -ge 0 -and $recheckIdx -gt $pinIdx) 'Child SafeProcessHandle was NOT pinned before WMI ParentProcessId recheck'
+foreach ($expectedDisposed in @(42424, 50000, 50001, 50002, 50003, 50004)) {
+    Assert-Fixture ($script:disposedPids.Contains($expectedDisposed)) "Process handle $expectedDisposed was not disposed"
+}
+
+# 5. Guest-RunClaude.ps1 aborts and kills process if Job Object assignment returns false
+$runnerText = [IO.File]::ReadAllText((Join-Path $admin 'Guest-RunClaude.ps1'))
+Assert-Fixture ($runnerText -match 'Failed to assign guest Claude process to Job Object\.') 'Guest-RunClaude.ps1 missing mandatory Job Object assignment check'
+""")
+
+    def test_guest_rollback_preserves_concurrent_user_edits_and_recovery_supports_32mib(self):
+        self.run_ps(QUEUE_FIXTURE + r"""
+Set-StrictMode -Version Latest
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Initialize-FileBoundary', 'New-GuestEnrollment',
+    'Get-PlannedGuestEntries', 'Invoke-GuestDeployment', 'Write-AtomicBytes', 'Get-RecoveryFile',
+    'Assert-HostEntryMatchesPrevious', 'Get-CredentialEntropy', 'New-SealedMachineCredential',
+    'Save-Recovery', 'Read-ConfigObject', 'Read-RecoveryObject'))
+Add-Type -AssemblyName System.Security
+$assignment = (Read-ScriptAst 'Install-Bridge.ps1').Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$fileBoundarySource'
+}, $false)
+. ([scriptblock]::Create($assignment.Extent.Text))
+Initialize-FileBoundary
+function Set-BridgeLockedAcl { param($Path) }
+
+# 1. B12: Read-RecoveryObject reads >4 MiB snapshots (up to 32 MiB) while Read-ConfigObject keeps 4 MiB cap
+$recoveryPath = Join-Path $root 'install-recovery.json'
+$bigBlob = 'A' * (5 * 1024 * 1024)
+Save-Recovery ([pscustomobject]@{ Task = @{ Name = '\ClaudeVM-Bridge' }; Payload = $bigBlob })
+Assert-Throws { Read-ConfigObject $recoveryPath } '*within the byte limit*'
+$loadedRecovery = Read-RecoveryObject $recoveryPath
+Assert-Fixture ($loadedRecovery.Payload.Length -eq $bigBlob.Length) 'Read-RecoveryObject failed to read 5 MiB snapshot'
+
+$tooBigBlob = 'B' * (33 * 1024 * 1024)
+Assert-Throws { Save-Recovery ([pscustomobject]@{ Payload = $tooBigBlob }) } '*exceeds the 32 MiB byte limit*'
+
+# 2. B02 Guest: PREWRITE_CONFLICT vs MIDWRITE_CONFLICT & stateless Planned comparison
+$env:USERPROFILE = Join-Path $root 'guest-profile'
+$control = Join-Path $root 'guest-control'
+$vm = @{
+    guest_control_root = $control
+    guest_workspace_root = (Join-Path $control 'workspace')
+    guest_profile_dir = $env:USERPROFILE
+    guest_username = $env:USERNAME
+    guest_computer_name = $env:COMPUTERNAME
+}
+foreach ($dir in @('bin', 'state', 'workspace')) { $null = [IO.Directory]::CreateDirectory((Join-Path $control $dir)) }
+$null = [IO.Directory]::CreateDirectory((Join-Path $env:USERPROFILE '.claude'))
+$settingsPath = Join-Path $env:USERPROFILE '.claude\settings.json'
+$initialSettings = '{"theme":"dark"}'
+[IO.File]::WriteAllText($settingsPath, $initialSettings, $utf8NoBom)
+
+$files = @{
+    'Guest-StatusLine.ps1' = $utf8NoBom.GetBytes('status-v3 __BRIDGE_STATUS_CACHE__ __BRIDGE_CACHE_MUTEX__')
+    'Guest-RunClaude.ps1'  = $utf8NoBom.GetBytes('runner-v3')
+}
+$script:keyboard = 0
+function Invoke-DirectCommand {
+    param($Session, $TimeoutMs, $ArgumentList, $ScriptBlock)
+    & $ScriptBlock @ArgumentList
+}
+function Get-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [switch]$Force)
+    if ($LiteralPath -like 'HKLM:*') {
+        $item = [pscustomobject]@{}
+        $item | Add-Member ScriptMethod GetValue { $script:keyboard }
+        $item | Add-Member ScriptMethod GetValueKind { 'DWord' }
+        return $item
+    }
+    Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath -Force:$Force -ErrorAction Stop
+}
+function New-ItemProperty { param($LiteralPath, $Name, $Value, $PropertyType, [switch]$Force); $script:keyboard = $Value }
+function Get-Culture { [pscustomobject]@{ Name = 'en-US' } }
+function Get-WinSystemLocale { [pscustomobject]@{ Name = 'en-US' } }
+function Get-WinUILanguageOverride { 'en-US' }
+function Set-WinUILanguageOverride { param($Language) }
+
+$enrolled = New-GuestEnrollment
+$captured = Invoke-GuestDeployment -Mode Capture -GuestConfig $vm -Installation $enrolled -Adopt $false -LegacyRoot '' | ConvertFrom-Json
+$planned = Get-PlannedGuestEntries -GuestConfig $vm -Installation $enrolled -Previous $captured -Adopt $false -LegacyRoot ''
+
+# Case A: User edits settings.json concurrently right after Capture -> Apply throws PREWRITE_CONFLICT, and Restore preserves user's new edit!
+$concurrentEdit = '{"theme":"light","userEdited":true}'
+[IO.File]::WriteAllText($settingsPath, $concurrentEdit, $utf8NoBom)
+Assert-Throws {
+    Invoke-GuestDeployment -Mode Apply -GuestConfig $vm -Installation $enrolled -Previous $captured -Adopt $false -LegacyRoot ''
+} '*PREWRITE_CONFLICT:*'
+
+$restoreWarnings = @(Invoke-GuestDeployment -Mode Restore -GuestConfig $vm -Installation $enrolled -Previous $captured -Planned $planned -Adopt $false -LegacyRoot '' 3>&1)
+Assert-Fixture (([IO.File]::ReadAllText($settingsPath)) -ceq $concurrentEdit) 'Restore clobbered concurrent user edit in settings.json'
+Assert-Fixture (($restoreWarnings | Out-String) -like '*Preserving externally modified guest file*') 'Expected warning when preserving externally edited guest file'
+
+# Case B: Mid-write partial apply (files 0 & 1 written to Planned, file 2 settings.json mutated externally mid-write -> MIDWRITE_CONFLICT)
+# GuestDirty remains true -> Restore rolls back files 0 & 1 (which match pre-persisted $planned) while preserving file 2!
+$statusGuestPath = Join-Path $control ('bin\' + $enrolled.statusline_script)
+$runnerGuestPath = Join-Path $control ('bin\' + $enrolled.runner_script)
+[IO.File]::WriteAllBytes($statusGuestPath, [Convert]::FromBase64String($planned[0].Bytes))
+[IO.File]::WriteAllBytes($runnerGuestPath, [Convert]::FromBase64String($planned[1].Bytes))
+[IO.File]::WriteAllText($settingsPath, $concurrentEdit, $utf8NoBom)
+$midWarnings = @(Invoke-GuestDeployment -Mode Restore -GuestConfig $vm -Installation $enrolled -Previous $captured -Planned $planned -Adopt $false -LegacyRoot '' 3>&1)
+Assert-Fixture (-not [IO.File]::Exists($statusGuestPath) -and -not [IO.File]::Exists($runnerGuestPath)) 'Mid-write rollback did not clean up newly written files 0..1 matching pre-persisted PlannedBytes'
+Assert-Fixture (([IO.File]::ReadAllText($settingsPath)) -ceq $concurrentEdit) 'Mid-write rollback clobbered externally edited file k'
+Assert-Fixture (($midWarnings | Out-String) -like '*Preserving externally modified guest file*') 'Mid-write rollback did not warn on preserved external file'
+
+# Case C: Normal Apply succeeds, then Restore reverts planned settings.json back to exact original bytes
+[IO.File]::WriteAllText($settingsPath, $initialSettings, $utf8NoBom)
+$appliedJson = Invoke-GuestDeployment -Mode Apply -GuestConfig $vm -Installation $enrolled -Previous $captured -Adopt $false -LegacyRoot ''
+$appliedPlanned = ConvertFrom-Json -InputObject $appliedJson
+Assert-Fixture (([IO.File]::ReadAllText($settingsPath)) -ne $initialSettings) 'Apply did not update settings.json'
+
+Invoke-GuestDeployment -Mode Restore -GuestConfig $vm -Installation $enrolled -Previous $captured -Planned $appliedPlanned -Adopt $false -LegacyRoot '' | Out-Null
+Assert-Fixture (([IO.File]::ReadAllText($settingsPath)) -ceq $initialSettings) 'Restore did not revert unchanged planned settings.json back to original'
+
+# 3. B02 Host: Stateless pre-persisted PlannedBytes (including DPAPI cred & salt) without post-loop Applied flags
+$lockedDir = $root
+$lockedBin = Join-Path $root 'host-bin'
+$null = [IO.Directory]::CreateDirectory($lockedBin)
+$hostUnwritten = Join-Path $lockedBin 'unwritten.ps1'
+$hostApplied = Join-Path $lockedBin 'applied.ps1'
+$hostExternal = Join-Path $lockedBin 'external.ps1'
+$hostNoPlan = Join-Path $lockedBin 'noplan.ps1'
+$hostDpapi = Join-Path $lockedDir 'vm-cred.dpapi'
+$hostSalt = Join-Path $lockedDir 'entropy.bin'
+[IO.File]::WriteAllText($hostUnwritten, 'v1-old', $utf8NoBom)
+[IO.File]::WriteAllText($hostApplied, 'v1-old', $utf8NoBom)
+[IO.File]::WriteAllText($hostExternal, 'v1-old', $utf8NoBom)
+[IO.File]::WriteAllText($hostNoPlan, 'v1-old', $utf8NoBom)
+[IO.File]::WriteAllBytes($hostDpapi, [byte[]](9,9,9,9))
+[IO.File]::WriteAllBytes($hostSalt, [byte[]](1..32))
+
+function Assert-TrustedPath { param($Path) Assert-NoReparsePath $Path }
+function Get-Acl {
+    param($LiteralPath)
+    $acl = [pscustomobject]@{ Sddl = 'O:BAG:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)' }
+    $acl | Add-Member ScriptMethod SetSecurityDescriptorSddlForm { param($Sddl, $Sections) }
+    $acl
+}
+function Set-Acl { param($LiteralPath, $AclObject) }
+
+$plannedNewBytes = $utf8NoBom.GetBytes('v2-planned')
+$credObj = [pscredential]::new('SANDBOX-01\operator', (ConvertTo-SecureString 'SyntheticPass!1' -AsPlainText -Force))
+$sealedCred = New-SealedMachineCredential -VmId ([guid]'00000000-0000-4000-8000-000000000001') -GuestUser 'SANDBOX-01\operator' -Credential $credObj
+
+$entryUnwritten = Get-RecoveryFile $hostUnwritten -PlannedBytes $plannedNewBytes
+$entryApplied = Get-RecoveryFile $hostApplied -PlannedBytes $plannedNewBytes
+$entryExternal = Get-RecoveryFile $hostExternal -PlannedBytes $plannedNewBytes
+$entryNoPlan = Get-RecoveryFile $hostNoPlan
+$entryDpapi = Get-RecoveryFile $hostDpapi -PlannedBytes $sealedCred.Protected
+$entrySalt = Get-RecoveryFile $hostSalt -PlannedBytes $sealedCred.Salt
+Assert-Fixture (-not $entryNoPlan.HasPlanned -and $entryDpapi.HasPlanned -and $entrySalt.HasPlanned) 'Expected HasPlanned flags on recovery entries'
+
+# Pre-write check succeeds while disk matches Previous, and refuses if disk changed before write
+Assert-HostEntryMatchesPrevious $entryApplied
+[IO.File]::WriteAllText($hostExternal, 'operator-edit-before-write', $utf8NoBom)
+[IO.File]::WriteAllText($hostNoPlan, 'operator-edit-on-unplanned-entry', $utf8NoBom)
+Assert-Throws { Assert-HostEntryMatchesPrevious $entryExternal } '*host deployment file changed after recovery capture*'
+
+# Simulate crash mid-host-deployment: recovery JSON was already persisted BEFORE writes;
+# hostApplied, hostDpapi, and hostSalt were written to their PlannedBytes; hostUnwritten stayed at v1-old; hostExternal & hostNoPlan have operator edits!
+[IO.File]::WriteAllBytes($hostApplied, $plannedNewBytes)
+[IO.File]::WriteAllBytes($hostDpapi, $sealedCred.Protected)
+[IO.File]::WriteAllBytes($hostSalt, $sealedCred.Salt)
+
+$hostWarnings = @(Restore-Recovery @{
+    OldRoot = $dataRoot; NewRoot = $dataRoot; GuestDirty = $false
+    Files = @($entryUnwritten, $entryApplied, $entryExternal, $entryNoPlan, $entryDpapi, $entrySalt)
+    Task = @{ Xml = ''; Enabled = $false; Running = $false }
+} 3>&1)
+Assert-Fixture (([IO.File]::ReadAllText($hostUnwritten)) -ceq 'v1-old') 'Unwritten host file at Previous bytes was unexpectedly altered'
+Assert-Fixture (([IO.File]::ReadAllText($hostApplied)) -ceq 'v1-old') 'Host file matching PlannedBytes was not rolled back to Previous'
+Assert-Fixture (([IO.File]::ReadAllBytes($hostDpapi) -join ',') -ceq '9,9,9,9') 'DPAPI blob matching PlannedBytes was not rolled back to Previous'
+Assert-Fixture (([IO.File]::ReadAllBytes($hostSalt) -join ',') -ceq ((1..32) -join ',')) 'DPAPI salt matching PlannedBytes was not rolled back to Previous'
+Assert-Fixture (([IO.File]::ReadAllText($hostExternal)) -ceq 'operator-edit-before-write') 'Externally modified host file was clobbered during stateless rollback'
+Assert-Fixture (([IO.File]::ReadAllText($hostNoPlan)) -ceq 'operator-edit-on-unplanned-entry') 'Entry with HasPlanned=false clobbered external host file'
+Assert-Fixture (($hostWarnings | Out-String) -like '*Preserving externally modified host file*') 'Expected warning when preserving externally modified host file'
+""")
+
+    def test_orphan_recovery_preserves_existing_terminal_result_and_isolates_per_file_errors(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-LocalPath', 'Assert-NoReparsePath',
+    'Test-QueueId', 'Write-AtomicJson', 'Write-JobResult', 'Recover-OrphanedRunningJobs'))
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Initialize-FileBoundary'))
+$assignment = (Read-ScriptAst 'Install-Bridge.ps1').Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$fileBoundarySource'
+}, $false)
+. ([scriptblock]::Create($assignment.Extent.Text))
+Initialize-FileBoundary
+
+$Utf8NoBom = [Text.UTF8Encoding]::new($false, $true)
+$JobIdPattern = '\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,79}[A-Za-z0-9_-])?\z'
+$ProducedJobIdPattern = '\Ajob-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\z'
+$DefaultModel = 'opus'
+$RunningDir = Join-Path $root 'running'
+$CompletedDir = Join-Path $root 'completed'
+$StatusTempDir = Join-Path $root 'temp'
+foreach ($d in @($RunningDir, $CompletedDir, $StatusTempDir)) { $null = [IO.Directory]::CreateDirectory($d) }
+function Assert-TrustedPath { param($Path) Assert-NoReparsePath $Path }
+function Set-BridgeLockedAcl { param($Path, $ReadAccount) }
+function Write-DaemonLog { param($Message, $Level) }
+$usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+
+# Job 1: Already has a succeeded terminal result.json in completed/<id>/result.json
+$doneId = 'job-20261212-020000-11111111'
+$doneCompletedDir = Join-Path $CompletedDir $doneId
+$null = [IO.Directory]::CreateDirectory((Join-Path $doneCompletedDir 'outputs'))
+$doneResultPath = Join-Path $doneCompletedDir 'result.json'
+$originalSuccess = @{
+    job_id = $doneId
+    state = 'completed'
+    response_text = 'Important completed answer'
+    session_id = 'sess-keep-1'
+} | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($doneResultPath, $originalSuccess, $Utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $RunningDir "$doneId.json"), '{"job_id":"job-20261212-020000-11111111","model":"opus"}', $Utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $RunningDir "$doneId.prompt.txt"), 'prompt', $Utf8NoBom)
+
+# Job 2: Genuinely orphaned with NO result.json on disk -> recovered as state='error'
+$lostId = 'job-20261212-020001-22222222'
+[IO.File]::WriteAllText((Join-Path $RunningDir "$lostId.json"), '{"job_id":"job-20261212-020001-22222222","model":"sonnet"}', $Utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $RunningDir "$lostId.prompt.txt"), 'prompt2', $Utf8NoBom)
+
+# Job 3: Oversize (>4 MiB) or unreadable existing result.json -> NEVER overwritten and running/*.json left untouched
+$oversizeId = 'job-20261212-020002-33333333'
+$oversizeCompletedDir = Join-Path $CompletedDir $oversizeId
+$null = [IO.Directory]::CreateDirectory($oversizeCompletedDir)
+$oversizeResultPath = Join-Path $oversizeCompletedDir 'result.json'
+$oversizeBytes = $Utf8NoBom.GetBytes(('{"state":"completed","pad":"' + ('X' * (4 * 1024 * 1024 + 128)) + '"}'))
+[IO.File]::WriteAllBytes($oversizeResultPath, $oversizeBytes)
+$oversizeRunningJson = Join-Path $RunningDir "$oversizeId.json"
+[IO.File]::WriteAllText($oversizeRunningJson, '{"job_id":"job-20261212-020002-33333333"}', $Utf8NoBom)
+
+Recover-OrphanedRunningJobs
+
+# Verify Job 1 result.json was NOT overwritten, while stale running files were cleaned up
+$preserved = [IO.File]::ReadAllText($doneResultPath, $Utf8NoBom) | ConvertFrom-Json
+Assert-Fixture ($preserved.state -ceq 'completed' -and $preserved.response_text -ceq 'Important completed answer') 'Existing terminal result.json was overwritten by orphan recovery'
+Assert-Fixture (-not [IO.File]::Exists((Join-Path $RunningDir "$doneId.json")) -and -not [IO.File]::Exists((Join-Path $RunningDir "$doneId.prompt.txt"))) 'Running descriptors for preserved job were not removed'
+
+# Verify Job 2 (no result.json) was marked state='error' and cleaned from RunningDir
+$lostResult = [IO.File]::ReadAllText((Join-Path (Join-Path $CompletedDir $lostId) 'result.json'), $Utf8NoBom) | ConvertFrom-Json
+Assert-Fixture ($lostResult.state -ceq 'error' -and $lostResult.model -ceq 'sonnet') 'Orphaned job without result.json was not marked error'
+Assert-Fixture (-not [IO.File]::Exists((Join-Path $RunningDir "$lostId.json")) -and -not [IO.File]::Exists((Join-Path $RunningDir "$lostId.prompt.txt"))) 'Orphaned running files survived'
+
+# Verify Job 3 (oversize existing result.json) was NOT overwritten and running descriptor was preserved
+Assert-Fixture (([IO.File]::ReadAllBytes($oversizeResultPath).Length) -eq $oversizeBytes.Length) 'Oversize existing result.json was overwritten by orphan recovery'
+Assert-Fixture ([IO.File]::Exists($oversizeRunningJson)) 'Running descriptor was deleted despite unreadable existing result.json'
+""")
+
+    def test_wait_ticks_keep_heartbeat_alive_and_publish_active_job_stages(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Close-DirectRunspace', 'Invoke-BoundedPowerShell'))
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-LocalPath', 'Assert-NoReparsePath',
+    'Write-AtomicJson', 'Update-Heartbeat'))
+
+# 1. Invoke-BoundedPowerShell fires OnWaitTick slices during long operation and swallows tick exceptions
+$script:ticks = 0
+$out = Invoke-BoundedPowerShell -TimeoutMs 5000 -WaitTickMs 60 -OnWaitTick {
+    $script:ticks++
+    if ($script:ticks -eq 1) { throw 'Transient heartbeat write error' }
+} -Script {
+    Start-Sleep -Milliseconds 260
+    'finished-ok'
+}
+Assert-Fixture ($out -ceq 'finished-ok') 'Bounded PowerShell with OnWaitTick did not return script output'
+Assert-Fixture ($script:ticks -ge 2) "Expected >= 2 wait ticks during 260ms command, got $($script:ticks)"
+
+# Timeout still triggers cleanly when OnWaitTick is active — EVEN IF $pending.IsCompleted becomes true during a slow OnWaitTick after deadline!
+$script:timeoutTicks = 0
+Assert-Throws {
+    Invoke-BoundedPowerShell -TimeoutMs 150 -WaitTickMs 50 -OnWaitTick {
+        $script:timeoutTicks++
+        Start-Sleep -Milliseconds 200
+    } -Script {
+        Start-Sleep -Milliseconds 120
+        'late-completion-during-slow-tick'
+    }
+} '*exceeded its deadline*'
+Assert-Fixture ($script:timeoutTicks -ge 1) 'Expected OnWaitTick to fire before deadline expiration'
+
+# 2. Update-Heartbeat writes active_job_id and active_job_stage to status.json
+$Utf8NoBom = [Text.UTF8Encoding]::new($false, $true)
+$StatusTempDir = Join-Path $root 'temp'
+$QueuedDir = Join-Path $root 'queued'
+$RunningDir = Join-Path $root 'running'
+$CompletedDir = Join-Path $root 'completed'
+foreach ($d in @($StatusTempDir, $QueuedDir, $RunningDir, $CompletedDir)) { $null = [IO.Directory]::CreateDirectory($d) }
+$StatusPath = Join-Path $root 'status.json'
+$GatewayEnabled = $false
+$usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+$script:CachedGuestInfo = @{ guest_claude_installed = $true; guest_claude_logged_in = $true; official_usage = $null; probe_error = $null }
+$script:QuotaRefreshAck = $null
+function Assert-TrustedPath { param($Path) Assert-NoReparsePath $Path }
+function Set-BridgeLockedAcl { param($Path, $ReadAccount) }
+function Write-DaemonLog { param($Message, $Level) }
+function Get-BridgeVM { @{ State = 'Running' } }
+function Get-GatewayPortStates { [ordered]@{} }
+function Read-RouteEvent { param($Ports, $Running) @{ Available = $true; Ready = $true; Fresh = $false; Record = $null } }
+function Get-VerifiedRoute { param($Obs, $Cred) $null }
+
+$script:ActiveJobId = 'job-20261212-030000-abcdef01'
+foreach ($stage in @('preparing', 'running', 'exporting')) {
+    $script:ActiveJobStage = $stage
+    Update-Heartbeat
+    $statusObj = [IO.File]::ReadAllText($StatusPath, $Utf8NoBom) | ConvertFrom-Json
+    Assert-Fixture ($statusObj.active_job_id -ceq 'job-20261212-030000-abcdef01' -and $statusObj.active_job_stage -ceq $stage) "Heartbeat missed active job stage '$stage'"
+}
+$script:ActiveJobId = $script:ActiveJobStage = $null
+Update-Heartbeat
+$idleObj = [IO.File]::ReadAllText($StatusPath, $Utf8NoBom) | ConvertFrom-Json
+Assert-Fixture ($null -eq $idleObj.active_job_id -and $null -eq $idleObj.active_job_stage) 'Idle heartbeat did not clear active_job_id / active_job_stage'
+""")
+
+    def test_guest_requires_terminal_result_frame_caps_stderr_and_bounds_result_json_under_4mib(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+. (Import-FixtureFunctions 'Guest-RunClaude.ps1' @('Assert-GuestPath', 'Write-Utf8NoBom', 'Set-AtomicFile',
+    'Get-QuotaField', 'Convert-QuotaPercent', 'Convert-QuotaTime', 'Get-QuotaWindow', 'Convert-QuotaStatus',
+    'Test-SameQuotaWindow', 'Add-StreamQuotaWindow', 'Read-ClaudeOutput', 'Write-ResultJson',
+    'Test-RateLimitText', 'Test-AuthRequiredText'))
+
+$JobId = 'job-20261212-040000-12345678'
+$Model = 'opus'
+$GuestControlRoot = Join-Path $root 'control'
+$StreamCache = 'cli-rate-limits.json'
+$CacheMutex = 'ClaudeVMBridgeStreamQuota'
+$runDir = Join-Path $GuestControlRoot "runs\$JobId"
+$null = [IO.Directory]::CreateDirectory($runDir)
+$resultPath = Join-Path $runDir 'result.json'
+$stopwatch = [Diagnostics.Stopwatch]::StartNew()
+
+$runnerText = [IO.File]::ReadAllText((Join-Path $admin 'Guest-RunClaude.ps1'))
+$classifyStart = $runnerText.IndexOf('$cappedStderr = ''''')
+Assert-Fixture ($classifyStart -gt 0) 'Could not locate classification block in Guest-RunClaude.ps1'
+$classifyBlock = [scriptblock]::Create($runnerText.Substring($classifyStart))
+
+# 1. Exit code 0 with assistant frame OR bare {"type":"result"} lacking terminal fields -> error & null session_id
+$timedOut = $false
+$exitCode = 0
+$stderrText = ''
+$rateLimits = @{}
+$changedFiles = New-Object System.Collections.Generic.List[string]
+foreach ($badStream in @(
+    '{"type":"assistant","session_id":"11111111-2222-4333-8444-555555555555","message":{"content":[{"type":"text","text":"partial text"}]}}',
+    '{"type":"result","session_id":"11111111-2222-4333-8444-555555555555"}'
+)) {
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    $cliOutput = Read-ClaudeOutput -Text $badStream
+    Assert-Fixture (-not $cliOutput.saw_result_frame) "Incomplete stream falsely set saw_result_frame: $badStream"
+    $writtenBad = & $classifyBlock
+    Assert-Fixture ($writtenBad.state -ceq 'error') 'Missing/bare result frame did not fail closed as error'
+    Assert-Fixture ($writtenBad.error -ceq 'Claude CLI exited without a valid terminal result frame.') 'Unexpected error message for missing result frame'
+    Assert-Fixture ($null -eq $writtenBad.session_id) 'Unfinished session_id was leaked without valid terminal result frame'
+}
+
+# 2. Valid terminal type='result' frame with UUID session_id -> completed + stderr capped at 32768 chars; invalid session_id sanitized to $null
+$stopwatch = [Diagnostics.Stopwatch]::StartNew()
+$stderrText = 'W' * 50000
+$validUuid = 'a1b2c3d4-e5f6-4789-89ab-cdef01234567'
+$cliOutput = Read-ClaudeOutput -Text ('{"type":"assistant","session_id":"' + $validUuid + '","message":{"content":[{"type":"text","text":"hi"}]}}' + "`n" + '{"type":"result","subtype":"success","is_error":false,"session_id":"' + $validUuid + '","result":"Final verified answer","num_turns":2}')
+Assert-Fixture ([bool]$cliOutput.saw_result_frame) 'Valid result frame was not recognized'
+$written2 = & $classifyBlock
+Assert-Fixture ($written2.state -ceq 'completed' -and $written2.session_id -ceq $validUuid -and $written2.response_text -ceq 'Final verified answer') 'Valid result frame failed completion'
+Assert-Fixture ($written2['raw_cli_meta']['stderr'].Length -eq 32768) "Expected stderr capped at 32768 chars, got $($written2['raw_cli_meta']['stderr'].Length)"
+
+$stopwatch = [Diagnostics.Stopwatch]::StartNew()
+$cliOutput = Read-ClaudeOutput -Text '{"type":"result","subtype":"success","is_error":false,"session_id":"not-a-valid-uuid","result":"ok"}'
+$writtenInvalidSess = & $classifyBlock
+Assert-Fixture ($writtenInvalidSess.state -ceq 'completed' -and $null -eq $writtenInvalidSess.session_id) 'Non-UUID session_id was not sanitized to null'
+
+# 3. Huge >4 MiB response_text + metadata is trimmed under 3,984,588 UTF-8 bytes with raw_cli_meta.truncated = $true
+$stopwatch = [Diagnostics.Stopwatch]::StartNew()
+$hugeResponse = ('MultiByteSafeLine-' * 250000)
+$hugeMeta = [ordered]@{
+    exit_code = 0
+    stderr = ('E' * 32768)
+    permission_denials = @(1..500 | ForEach-Object { "denial-$_" + ('x' * 200) })
+}
+$null = Write-ResultJson -State 'completed' -SessionId $validUuid -ResponseText $hugeResponse -ChangedFiles @('a.py') -ErrorText '' -RawCliMeta $hugeMeta
+$rawBytes = [IO.File]::ReadAllBytes($resultPath)
+Assert-Fixture ($rawBytes.Length -lt 4194304 -and $rawBytes.Length -le 3984588) "result.json UTF-8 byte length $($rawBytes.Length) exceeded cap"
+$parsedHuge = ([Text.UTF8Encoding]::new($false)).GetString($rawBytes) | ConvertFrom-Json
+Assert-Fixture ($parsedHuge.state -ceq 'completed' -and $parsedHuge.raw_cli_meta.truncated -eq $true) 'Truncated result.json did not set raw_cli_meta.truncated = true'
+Assert-Fixture ($parsedHuge.response_text.Length -gt 3000000) 'Trimmed response_text discarded more content than necessary'
+
+# 4. PathologicalChangedFiles (>4 MiB fixed envelope) triggers unconditional <4 MiB minimal error fallback
+$stopwatch = [Diagnostics.Stopwatch]::StartNew()
+$massiveChanged = @(1..40000 | ForEach-Object { ('deep/nested/folder/path/segment/file_{0:D5}_' -f $_) + ('z' * 80) + '.txt' })
+$null = Write-ResultJson -State 'completed' -SessionId $validUuid -ResponseText 'short' -ChangedFiles $massiveChanged -ErrorText '' -RawCliMeta @{ exit_code = 0 }
+$fallbackBytes = [IO.File]::ReadAllBytes($resultPath)
+Assert-Fixture ($fallbackBytes.Length -lt 4194304) "Fallback result.json byte length $($fallbackBytes.Length) was not < 4 MiB"
+$parsedFallback = ([Text.UTF8Encoding]::new($false)).GetString($fallbackBytes) | ConvertFrom-Json
+Assert-Fixture ($parsedFallback.state -ceq 'error' -and $parsedFallback.raw_cli_meta.truncated -eq $true) 'Oversize fixed envelope did not fall back to minimal error payload'
+""")
+
+    def test_precompiled_file_boundary_dll_and_verified_paths_acl_cache(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Assert-LocalPath', 'Assert-NoReparsePath',
+    'Assert-TrustedPath', 'Assert-ProtectedTree', 'Initialize-FileBoundary',
+    'Build-CompiledCSharpAssembly', 'Build-BridgeFileBoundary'))
+$assignment = (Read-ScriptAst 'Install-Bridge.ps1').Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$fileBoundarySource'
+}, $false)
+. ([scriptblock]::Create($assignment.Extent.Text))
+
+# 0. Real Windows 11 csc.exe (TrustedInstaller owner) passes Assert-TrustedPath WITHOUT mocking Get-Acl!
+$realCsc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+Assert-Fixture ([IO.File]::Exists($realCsc)) "Expected real .NET Framework csc.exe at $realCsc"
+Assert-TrustedPath $realCsc
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-TrustedPath'))
+Assert-TrustedPath $realCsc
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Assert-TrustedPath'))
+
+# 1. VerifiedPaths Ordinal cache avoids O(N * D) redundant parent Get-Acl calls and distinguishes case-sensitive keys
+$treeRoot = Join-Path $root 'python-runtime\Lib\site-packages'
+$null = [IO.Directory]::CreateDirectory($treeRoot)
+for ($i = 0; $i -lt 25; $i++) {
+    [IO.File]::WriteAllText((Join-Path $treeRoot "mod_$i.py"), "x = $i", $utf8NoBom)
+}
+$sddlLocked = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+$sec = [Security.AccessControl.DirectorySecurity]::new()
+$sec.SetSecurityDescriptorSddlForm($sddlLocked)
+$script:aclCalls = 0
+function Get-Acl {
+    param([string]$LiteralPath)
+    $script:aclCalls++
+    return $sec
+}
+$cache = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+Assert-ProtectedTree (Join-Path $root 'python-runtime') -VerifiedPaths $cache
+Assert-Fixture ($script:aclCalls -lt 45) "Expected cached Get-Acl calls < 45 for 25 files, got $($script:aclCalls)"
+$beforeRepeat = $script:aclCalls
+Assert-TrustedPath (Join-Path $treeRoot 'mod_0.py') -VerifiedPaths $cache
+Assert-Fixture ($script:aclCalls -eq $beforeRepeat) 'Repeated Assert-TrustedPath with exact-case warm VerifiedPaths cache still called Get-Acl'
+Assert-TrustedPath (Join-Path $treeRoot 'MOD_0.PY') -VerifiedPaths $cache
+Assert-Fixture ($script:aclCalls -eq ($beforeRepeat + 1)) 'Ordinal VerifiedPaths cache falsely conflated distinct-case leafMOD_0.PY with mod_0.py'
+
+# 2. Build-BridgeFileBoundary compiles BridgeFileBoundary.dll via real csc.exe and loads from memory without locking disk file
+Initialize-FileBoundary
+$buildDir = Join-Path $root 'dll-build'
+$null = [IO.Directory]::CreateDirectory($buildDir)
+$dllBytes = Build-BridgeFileBoundary $buildDir
+Assert-Fixture ($dllBytes.Length -gt 2048) 'Build-BridgeFileBoundary did not produce valid DLL bytes'
+$deployedDll = Join-Path $buildDir 'BridgeFileBoundary.dll'
+[IO.File]::WriteAllBytes($deployedDll, $dllBytes)
+
+# Verify a fresh child PowerShell 5.1 process loads BridgeFileBoundary.dll from $PSScriptRoot without Add-Type and without locking the DLL on disk
+$childHelper = Join-Path $buildDir 'Test-LoadDll.ps1'
+$initFnText = (Import-FixtureFunctions 'Install-Bridge.ps1' @('Assert-LocalPath', 'Assert-NoReparsePath', 'Initialize-FileBoundary')).ToString()
+$childScript = @"
+`$ErrorActionPreference = 'Stop'
+`$devicePattern = '^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])$'
+`$fileBoundarySource = 'INVALID_CSHARP_IF_ADD_TYPE_CALLED'
+function Assert-TrustedPath { param([string]`$Path) Assert-NoReparsePath `$Path }
+$initFnText
+Initialize-FileBoundary
+if (-not ('BridgeFileBoundary' -as [type])) { throw 'BridgeFileBoundary type not loaded from DLL' }
+[IO.File]::Delete((Join-Path `$PSScriptRoot 'BridgeFileBoundary.dll'))
+if ([IO.File]::Exists((Join-Path `$PSScriptRoot 'BridgeFileBoundary.dll'))) { throw 'DLL remained locked on disk' }
+'DLL_LOAD_OK'
+"@
+[IO.File]::WriteAllText($childHelper, $childScript, $utf8NoBom)
+$psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$childOut = & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $childHelper 2>&1
+Assert-Fixture ($LASTEXITCODE -eq 0 -and ($childOut -join "`n") -match 'DLL_LOAD_OK') ("Child DLL load test failed: " + ($childOut -join "`n"))
 """)
 
 

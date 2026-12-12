@@ -736,6 +736,50 @@ class TestGateScanner(unittest.TestCase):
             self.assertEqual(v, [], f"Unexpected false positive for benign text {sample!r}: {v}")
 
 
+    def test_fast_screen_preserves_exact_violations_and_1mib_speed(self) -> None:
+        line_clean = "def compute_step(value: int) -> int:\n    return (value * 31 + 17) & 0xFFFF\n"
+        blob_1mib = (line_clean * ((1024 * 1024) // len(line_clean) + 1))[: 1024 * 1024].encode("ascii")
+        t0 = time.perf_counter()
+        v_clean = gate.scan_payload("Review clean arithmetic helpers.", "clean-proj", {"src/math_util.py": blob_1mib})
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(v_clean, [])
+        self.assertLess(elapsed_ms, 150.0, f"Expected <150ms for 1 MiB clean payload, took {elapsed_ms:.2f}ms")
+
+        # Verify bit-for-bit identical rule ordering, line numbers, and messages on mixed violations
+        fake_ant = "sk-" + "ant-" + "api03-FAKEVALUE1234567890"
+        mixed_text = (
+            "clean line one\n"
+            f"token={fake_ant} and __ENT_42__ and upload to bilibili\n"
+            "clean line three\n"
+            "Develop a novel algorithm to break RSA-2048 modulus.\n"
+        )
+
+        def legacy_scan(source: str, text: str) -> list[str]:
+            out: list[str] = []
+            for lineno, line_text in enumerate(text.splitlines(), start=1):
+                for rule_name, pattern in gate.SECRETS_PATTERNS:
+                    for _ in pattern.finditer(line_text):
+                        out.append(f"{source}:L{lineno}: blocked secret/credential pattern ({rule_name})")
+                for rule_name, pattern in gate.AUP_POLICY_PATTERNS:
+                    if pattern.search(line_text):
+                        out.append(
+                            f"{source}:L{lineno}: blocked by Anthropic Usage Policy pre-flight guard ({rule_name}); "
+                            f"do not reword or disguise prohibited tasks to bypass this check"
+                        )
+                for rule_name, pattern in gate.EVASION_PATTERNS:
+                    for m in pattern.finditer(line_text):
+                        out.append(
+                            f"{source}:L{lineno}: blocked redaction-evasion token {m.group(0)!r} "
+                            f"({rule_name}); use a realistic natural English name instead"
+                        )
+                for rule_name, pattern in gate.DENYLIST_PATTERNS:
+                    for m in pattern.finditer(line_text):
+                        out.append(f"{source}:L{lineno}: blocked denylist match {m.group(0)!r} ({rule_name})")
+            return out
+
+        self.assertEqual(gate._scan_text_rules("prompt", mixed_text), legacy_scan("prompt", mixed_text))
+
+
 class TestMCPServer(unittest.TestCase):
     def test_gateway_disabled_skips_all_tcp_probes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1695,6 +1739,598 @@ class TestMCPServer(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Unsafe Bridge transition lock"):
                         with mcp_server._lock_transition(state_dir):
                             pass
+
+    def test_unreleased_lock_prevents_self_deadlock_after_transient_unlink_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=root, cooldown_range=(0.0, 0.0), schtasks_enabled=False)
+            job1 = "job-20000101-000000-00000011"
+            job2 = "job-20000101-000000-00000012"
+            lock_path = srv._acquire_lock(job1)
+            self.assertTrue(lock_path.is_file())
+
+            # Simulate 5 transient sharing failures during _release_lock
+            sharing_err = PermissionError("sharing violation")
+            sharing_err.winerror = 32
+            with mock.patch.object(mcp_server, "_retry_sharing", side_effect=sharing_err):
+                srv._release_lock(lock_path, job1)
+
+            self.assertIsNone(srv._owned_lock)
+            self.assertIsNotNone(srv._unreleased_lock)
+            self.assertTrue(lock_path.is_file())
+
+            # Next _acquire_lock on the same server instance reaps its own unreleased lock instead of self-deadlocking
+            reacquired = srv._acquire_lock(job2)
+            self.assertEqual(reacquired, lock_path)
+            self.assertIsNone(srv._unreleased_lock)
+            srv._release_lock(lock_path, job2)
+            self.assertFalse(lock_path.exists())
+
+            # Also verify safety when lock_path was already replaced by a different descriptor before next acquire
+            lock_path = srv._acquire_lock(job1)
+            with mock.patch.object(mcp_server, "_retry_sharing", side_effect=sharing_err):
+                srv._release_lock(lock_path, job1)
+            other_record = {
+                "pid": os.getpid(),
+                "job_id": "job-20000101-000000-00000099",
+            }
+            lock_path.write_text(json.dumps(other_record), encoding="ascii")
+            with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                srv._acquire_lock(job2)
+            self.assertEqual(ctx.exception.payload["error"], "single_flight_locked")
+            self.assertIsNone(srv._unreleased_lock)
+
+    def test_circuit_breaker_writes_both_until_fields_and_blocks_stale_auth_status_and_rechecks_post_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = mcp_server.ClaudeVMBridgeServer(
+                bridge_root=root,
+                cooldown_range=(0.0, 0.0),
+                poll_interval=0.02,
+                schtasks_enabled=False,
+                rate_limit_cooldown_sec=1800.0,
+            )
+            srv._ensure_dirs()
+
+            # 1. rate_limited writes both blocked_until (float) and until (ISO Z) matching exact expiry
+            srv._trip_circuit_breaker("rate_limited", "job-20000101-000000-00000021")
+            cb_rl = json.loads((srv.state_dir / "circuit_breaker.json").read_text(encoding="utf-8"))
+            self.assertIsInstance(cb_rl["blocked_until"], float)
+            self.assertTrue(cb_rl["until"].endswith("Z"))
+            parsed_until = mcp_server._parse_iso_utc(cb_rl["until"])
+            self.assertIsNotNone(parsed_until)
+            self.assertAlmostEqual(parsed_until.timestamp(), cb_rl["blocked_until"], places=3)
+
+            # Non-timed breaker sets both blocked_until and until to None
+            srv._trip_circuit_breaker("auth_required", "job-20000101-000000-00000022")
+            cb_auth = json.loads((srv.state_dir / "circuit_breaker.json").read_text(encoding="utf-8"))
+            self.assertIsNone(cb_auth["blocked_until"])
+            self.assertIsNone(cb_auth["until"])
+            tripped_ts = float(cb_auth["tripped_ts"])
+
+            # 2. A healthy status.json sampled BEFORE or AT tripped_ts must NOT clear auth_required
+            before_iso = dt.datetime.fromtimestamp(tripped_ts - 2.0, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            equal_iso = dt.datetime.fromtimestamp(tripped_ts, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            for stale_login_ts in (before_iso, equal_iso):
+                (srv.state_dir / "status.json").write_text(
+                    json.dumps(
+                        {
+                            "daemon": "running",
+                            "updated_at": stale_login_ts,
+                            "guest_claude_logged_in": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                    srv._check_circuit_breaker()
+                self.assertEqual(ctx.exception.payload["error"], "circuit_breaker_open")
+                self.assertEqual(ctx.exception.payload["reason"], "auth_required")
+
+            # A status.json sampled AFTER tripped_ts with healthy daemon + logged_in=True DOES clear auth_required
+            after_iso = dt.datetime.fromtimestamp(tripped_ts + 1.0, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            (srv.state_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "daemon": "running",
+                        "updated_at": after_iso,
+                        "guest_claude_logged_in": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            srv._check_circuit_breaker()
+            cleared_cb = json.loads((srv.state_dir / "circuit_breaker.json").read_text(encoding="utf-8"))
+            self.assertFalse(cleared_cb["tripped"])
+
+            # 3. Breaker tripped while acquiring lock is caught by post-lock recheck and releases client.lock
+            real_acquire = srv._acquire_lock
+
+            def acquire_and_trip(job_id: str) -> Path:
+                lp = real_acquire(job_id)
+                srv._trip_circuit_breaker("policy_blocked", "job-20000101-000000-00000023")
+                return lp
+
+            with mock.patch.object(srv, "_acquire_lock", side_effect=acquire_and_trip):
+                with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                    srv.claude_ask("Check post-lock breaker.", timeout_sec=30)
+            self.assertEqual(ctx.exception.payload["error"], "circuit_breaker_open")
+            self.assertEqual(ctx.exception.payload["reason"], "policy_blocked")
+            self.assertFalse((srv.state_dir / "client.lock").exists())
+
+    def test_sessions_json_locking_corrupt_preservation_and_reset_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = mcp_server.ClaudeVMBridgeServer(
+                bridge_root=root,
+                cooldown_range=(0.0, 0.0),
+                poll_interval=0.02,
+                schtasks_enabled=False,
+            )
+            srv._ensure_dirs()
+            sessions_path = srv.state_dir / "sessions.json"
+
+            # 1. Corrupt existing sessions.json must NOT be overwritten and wipe other projects
+            corrupt_raw = '{"other-proj": {"session_id": "' + TEST_UUID_1 + '"}, broken'
+            sessions_path.write_text(corrupt_raw, encoding="utf-8")
+            srv._save_session_id("demo-proj", TEST_UUID_2)
+            self.assertEqual(sessions_path.read_text(encoding="utf-8"), corrupt_raw)
+
+            # 2. If resumed_from_id was auto-resolved and user deleted project entry in Studio while job ran,
+            #    completion must NOT resurrect the deleted project entry.
+            sessions_path.write_text(
+                json.dumps(
+                    {
+                        "demo-proj": {"session_id": TEST_UUID_1, "updated_at": mcp_server._utc_iso()},
+                        "keep-proj": {"session_id": TEST_UUID_2, "updated_at": mcp_server._utc_iso()},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def reset_during_daemon() -> threading.Thread:
+                queued_dir = root / "jobs" / "queued"
+                completed_dir = root / "jobs" / "completed"
+                (srv.state_dir / "status.json").write_text(
+                    json.dumps({"daemon": "running", "updated_at": mcp_server._utc_iso()}),
+                    encoding="utf-8",
+                )
+
+                def worker() -> None:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        jobs = list(queued_dir.glob("*.json")) if queued_dir.is_dir() else []
+                        if jobs:
+                            jf = jobs[0]
+                            job = json.loads(jf.read_text(encoding="utf-8"))
+                            # Simulate user resetting "demo-proj" session in Studio while job runs
+                            with mcp_server._lock_transition(srv.state_dir):
+                                cur = json.loads(sessions_path.read_text(encoding="utf-8"))
+                                cur.pop("demo-proj", None)
+                                mcp_server._atomic_write_json(sessions_path, cur)
+                            out_dir = completed_dir / job["job_id"] / "outputs"
+                            out_dir.mkdir(parents=True, exist_ok=True)
+                            (completed_dir / job["job_id"] / "result.json").write_text(
+                                json.dumps(
+                                    {
+                                        "job_id": job["job_id"],
+                                        "state": "completed",
+                                        "model": job["model"],
+                                        "session_id": TEST_UUID_1,
+                                        "response_text": "Done",
+                                        "changed_files": [],
+                                        "duration_ms": 50,
+                                        "error": None,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            jf.unlink(missing_ok=True)
+                            return
+                        time.sleep(0.02)
+
+                t = threading.Thread(target=worker, daemon=True)
+                t.start()
+                return t
+
+            t_auto = reset_during_daemon()
+            res_auto = srv.claude_ask("Continue work.", project_slug="demo-proj", resume_session_id="auto", timeout_sec=30)
+            t_auto.join(timeout=5)
+            self.assertEqual(res_auto["state"], "completed")
+            saved_after_reset = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertNotIn("demo-proj", saved_after_reset)
+            self.assertIn("keep-proj", saved_after_reset)
+
+            # 3. With resume_session_id="new", the fresh session IS saved in canonical {"schema_version": 1, "sessions": ...}
+            t_new = self._spawn_mock_daemon(root, session_id=TEST_UUID_2)
+            res_new = srv.claude_ask("Start new.", project_slug="demo-proj", resume_session_id="new", timeout_sec=30)
+            t_new.join(timeout=5)
+            self.assertEqual(res_new["session_id"], TEST_UUID_2)
+            saved_after_new = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_after_new["schema_version"], 1)
+            self.assertEqual(saved_after_new["sessions"]["demo-proj"]["session_id"], TEST_UUID_2)
+            self.assertEqual(saved_after_new["sessions"]["keep-proj"]["session_id"], TEST_UUID_2)
+
+    def test_wait_for_result_extends_deadline_when_daemon_actively_owns_job(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Base window: 30 + (-29.85) = 0.15s; extended ceiling reaches well beyond 0.35s
+            srv = mcp_server.ClaudeVMBridgeServer(
+                bridge_root=root,
+                cooldown_range=(0.0, 0.0),
+                poll_interval=0.03,
+                schtasks_enabled=False,
+                poll_grace_sec=-29.85,
+            )
+            srv._ensure_dirs()
+
+            def slow_active_daemon() -> threading.Thread:
+                queued_dir = root / "jobs" / "queued"
+                completed_dir = root / "jobs" / "completed"
+
+                def worker() -> None:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        jobs = list(queued_dir.glob("*.json")) if queued_dir.is_dir() else []
+                        if jobs:
+                            jf = jobs[0]
+                            job = json.loads(jf.read_text(encoding="utf-8"))
+                            job_id = job["job_id"]
+                            # Advertise active_job_id in status.json during VM cold-start/preparing
+                            (srv.state_dir / "status.json").write_text(
+                                json.dumps(
+                                    {
+                                        "daemon": "running",
+                                        "updated_at": mcp_server._utc_iso(),
+                                        "active_job_id": job_id,
+                                        "active_job_stage": "preparing",
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            time.sleep(0.35)  # Exceeds 0.15s base poll limit
+                            out_dir = completed_dir / job_id / "outputs"
+                            out_dir.mkdir(parents=True, exist_ok=True)
+                            (completed_dir / job_id / "result.json").write_text(
+                                json.dumps(
+                                    {
+                                        "job_id": job_id,
+                                        "state": "completed",
+                                        "model": job["model"],
+                                        "session_id": TEST_UUID_1,
+                                        "response_text": "Finished after cold start.",
+                                        "changed_files": [],
+                                        "duration_ms": 350,
+                                        "error": None,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            jf.unlink(missing_ok=True)
+                            return
+                        time.sleep(0.02)
+
+                t = threading.Thread(target=worker, daemon=True)
+                t.start()
+                return t
+
+            t = slow_active_daemon()
+            res = srv.claude_ask("Run across cold-start setup.", timeout_sec=30)
+            t.join(timeout=5)
+            self.assertEqual(res["state"], "completed")
+            self.assertEqual(res["response_text"], "Finished after cold start.")
+
+            # When daemon is NOT running this job_id, base deadline still times out promptly
+            (srv.state_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "daemon": "running",
+                        "updated_at": mcp_server._utc_iso(),
+                        "active_job_id": "job-20000101-000000-deadbeef",
+                        "active_job_stage": "preparing",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                srv.claude_ask("Should time out fast.", timeout_sec=30)
+            self.assertEqual(ctx.exception.payload["error"], "timeout")
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_collect_files_enforces_max_context_files_and_early_byte_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "workspace"
+            src.mkdir()
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=root, cooldown_range=(0.0, 0.0), schtasks_enabled=False)
+
+            # 1. File count cap (> 256) rejected immediately with airlock_rejected
+            too_many_inline = [
+                {"path": f"dir/f_{i}.txt", "content": "x\n"}
+                for i in range(mcp_server.MAX_CONTEXT_FILES + 1)
+            ]
+            with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                srv.claude_ask("Check many files.", inline_files=too_many_inline, timeout_sec=30)
+            self.assertEqual(ctx.exception.payload["error"], "airlock_rejected")
+            self.assertTrue(any("file_count" in v for v in ctx.exception.payload["violations"]))
+
+            # 2. Multi-file cumulative 4 MiB budget aborts BEFORE reading subsequent files
+            f1 = src / "part1.txt"
+            f2 = src / "part2.txt"
+            f3 = src / "never_read.txt"
+            chunk_2_5m = b"a" * (2 * 1024 * 1024 + 512 * 1024)
+            f1.write_bytes(chunk_2_5m)
+            f2.write_bytes(chunk_2_5m)
+            f3.write_bytes(b"clean\n")
+
+            opened_files: list[str] = []
+            orig_open = Path.open
+
+            def tracking_open(path_obj: Path, *args, **kwargs):
+                opened_files.append(path_obj.name)
+                return orig_open(path_obj, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", tracking_open):
+                with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                    srv.claude_code(
+                        "Review multi-file payload.",
+                        files=["part1.txt", "part2.txt", "never_read.txt"],
+                        target_root=str(src),
+                        timeout_sec=30,
+                    )
+            self.assertEqual(ctx.exception.payload["error"], "airlock_rejected")
+            self.assertNotIn("never_read.txt", opened_files)
+            self.assertNotIn("part2.txt", opened_files)
+
+    def test_acquire_lock_initial_observation_failure_recovers_via_owner_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=root, cooldown_range=(0.0, 0.0), schtasks_enabled=False)
+            job1 = "job-20000101-000000-00000031"
+            job2 = "job-20000101-000000-00000032"
+            lock_path = srv.state_dir / "client.lock"
+
+            # Case A: Post-creation _observe_descriptor fails AND immediate unlink fails (e.g. AV sharing lock)
+            orig_observe = mcp_server._observe_descriptor
+            orig_unlink = Path.unlink
+
+            def fail_initial_observe_and_unlink(path: Path, *args, **kwargs):
+                if path == lock_path:
+                    raise OSError("transient AV scan during initial observation")
+                return orig_observe(path, *args, **kwargs)
+
+            def fail_immediate_unlink(path_obj: Path, *args, **kwargs):
+                if path_obj == lock_path:
+                    raise PermissionError("sharing violation during immediate cleanup")
+                return orig_unlink(path_obj, *args, **kwargs)
+
+            with (
+                mock.patch.object(mcp_server, "_observe_descriptor", side_effect=fail_initial_observe_and_unlink),
+                mock.patch.object(Path, "unlink", fail_immediate_unlink),
+            ):
+                with self.assertRaises(OSError):
+                    srv._acquire_lock(job1)
+
+            # Orphaned lock file from this living PID + owner_token remains on disk and recorded in _unreleased_lock
+            self.assertTrue(lock_path.is_file())
+            self.assertIsNone(srv._owned_lock)
+            self.assertIsNotNone(srv._unreleased_lock)
+            record = json.loads(lock_path.read_text(encoding="ascii"))
+            self.assertEqual(record["owner_token"], srv._owner_token)
+            self.assertFalse(srv.claude_vm_status()["client_lock_active"])
+
+            # Next _acquire_lock reaps its own orphaned lock via owner_token/payload without self-deadlocking
+            acquired = srv._acquire_lock(job2)
+            self.assertEqual(acquired, lock_path)
+            self.assertIsNone(srv._unreleased_lock)
+            srv._release_lock(lock_path, job2)
+            self.assertFalse(lock_path.exists())
+
+            # Case B: Even if _unreleased_lock was cleared, an unowned client.lock carrying this instance's
+            # (pid, owner_token) is recognized as self-orphaned by _reap_stale_lock, whereas a DIFFERENT
+            # living server instance's owner_token in the same PID is NOT reaped!
+            other_srv = mcp_server.ClaudeVMBridgeServer(bridge_root=root, cooldown_range=(0.0, 0.0), schtasks_enabled=False)
+            other_lock = other_srv._acquire_lock(job1)
+            self.assertTrue(other_lock.is_file())
+            with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                srv._acquire_lock(job2)
+            self.assertEqual(ctx.exception.payload["error"], "single_flight_locked")
+            other_srv._release_lock(other_lock, job1)
+
+    def test_circuit_breaker_fails_closed_when_timestamps_missing_or_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=root, cooldown_range=(0.0, 0.0), schtasks_enabled=False)
+            srv._ensure_dirs()
+            cb_path = srv.state_dir / "circuit_breaker.json"
+            status_path = srv.state_dir / "status.json"
+
+            # 1. auth_required with missing/corrupt tripped_ts & tripped_at MUST NOT auto-clear
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "daemon": "running",
+                        "updated_at": mcp_server._utc_iso(),
+                        "guest_claude_logged_in": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for bad_auth_cb in (
+                {"tripped": True, "reason": "auth_required"},
+                {"tripped": True, "reason": "auth_required", "tripped_ts": "bad", "tripped_at": "not-iso"},
+                {"tripped": True, "reason": "auth_required", "tripped_ts": float("nan")},
+            ):
+                cb_path.write_text(json.dumps(bad_auth_cb), encoding="utf-8")
+                with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                    srv._check_circuit_breaker()
+                self.assertEqual(ctx.exception.payload["error"], "circuit_breaker_open")
+                self.assertEqual(ctx.exception.payload["reason"], "auth_required")
+                self.assertTrue(json.loads(cb_path.read_text(encoding="utf-8"))["tripped"])
+
+            # 2. rate_limited with missing/invalid blocked_until AND until MUST NOT auto-clear as cooldown_expired
+            for bad_rl_cb in (
+                {"tripped": True, "reason": "rate_limited"},
+                {"tripped": True, "reason": "rate_limited", "blocked_until": None, "until": None},
+                {"tripped": True, "reason": "rate_limited", "blocked_until": "invalid", "until": "not-a-date"},
+                {"tripped": True, "reason": "rate_limited", "blocked_until": True},
+            ):
+                cb_path.write_text(json.dumps(bad_rl_cb), encoding="utf-8")
+                with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+                    srv._check_circuit_breaker()
+                self.assertEqual(ctx.exception.payload["error"], "circuit_breaker_open")
+                self.assertEqual(ctx.exception.payload["reason"], "rate_limited")
+                self.assertTrue(json.loads(cb_path.read_text(encoding="utf-8"))["tripped"])
+
+            # Valid past ISO `until` (even without `blocked_until`) DOES expire and clear rate_limited cleanly
+            past_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+            cb_path.write_text(
+                json.dumps({"tripped": True, "reason": "rate_limited", "until": past_iso}),
+                encoding="utf-8",
+            )
+            srv._check_circuit_breaker()
+            self.assertFalse(json.loads(cb_path.read_text(encoding="utf-8"))["tripped"])
+
+    def test_sessions_json_wrapper_disambiguation_preserves_project_named_sessions_and_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = mcp_server.ClaudeVMBridgeServer(bridge_root=root, cooldown_range=(0.0, 0.0), schtasks_enabled=False)
+            srv._ensure_dirs()
+            sessions_path = srv.state_dir / "sessions.json"
+
+            # 1. Flat map containing projects literally named "schema_version" (dict value) and "sessions" together
+            test_uuid_3 = "33333333-4444-5555-6666-777777777777"
+            flat_payload = {
+                "schema_version": {"session_id": TEST_UUID_1, "updated_at": "2026-12-11T00:00:00Z"},
+                "sessions": {"session_id": TEST_UUID_2, "updated_at": "2026-12-11T00:00:00Z"},
+            }
+            sessions_path.write_text(json.dumps(flat_payload), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("schema_version", "auto"), TEST_UUID_1)
+            self.assertEqual(srv._resolve_session_id("sessions", "auto"), TEST_UUID_2)
+
+            srv._save_session_id("third", test_uuid_3)
+            after_flat = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_flat["schema_version"], 1)
+            self.assertEqual(after_flat["sessions"]["schema_version"]["session_id"], TEST_UUID_1)
+            self.assertEqual(after_flat["sessions"]["sessions"]["session_id"], TEST_UUID_2)
+            self.assertEqual(after_flat["sessions"]["third"]["session_id"], test_uuid_3)
+
+            # 2. Sequential wrapper test: start with {"schema_version": 1, "sessions": {"alpha": ...}},
+            #    save project "id", then save project "sessions", and verify "alpha", "id", and "sessions"
+            #    ALL remain intact inside the canonical wrapper envelope!
+            wrapped_dict = {
+                "schema_version": 1,
+                "sessions": {
+                    "alpha": {"session_id": TEST_UUID_1, "updated_at": "2026-12-11T00:00:00Z"},
+                },
+            }
+            sessions_path.write_text(json.dumps(wrapped_dict), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("alpha", "auto"), TEST_UUID_1)
+
+            srv._save_session_id("id", TEST_UUID_2)
+            srv._save_session_id("sessions", test_uuid_3)
+
+            after_seq = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_seq["schema_version"], 1)
+            self.assertEqual(set(after_seq["sessions"].keys()), {"alpha", "id", "sessions"})
+            self.assertEqual(after_seq["sessions"]["alpha"]["session_id"], TEST_UUID_1)
+            self.assertEqual(after_seq["sessions"]["id"]["session_id"], TEST_UUID_2)
+            self.assertEqual(after_seq["sessions"]["sessions"]["session_id"], test_uuid_3)
+
+            self.assertEqual(srv._resolve_session_id("alpha", "auto"), TEST_UUID_1)
+            self.assertEqual(srv._resolve_session_id("id", "auto"), TEST_UUID_2)
+            self.assertEqual(srv._resolve_session_id("sessions", "auto"), test_uuid_3)
+
+            status_sessions = srv.claude_vm_status()["sessions"]
+            self.assertEqual(status_sessions["alpha"]["session_id"], TEST_UUID_1)
+            self.assertEqual(status_sessions["id"]["session_id"], TEST_UUID_2)
+            self.assertEqual(status_sessions["sessions"]["session_id"], test_uuid_3)
+
+            # 3. Unversioned wrapper {"sessions": {"id": "<uuid1>"}} (bare UUID string under slug "id")
+            #    followed by saving project "sessions" -> upgrades to schema_version: 1 and keeps both "id" and "sessions"!
+            unversioned_bare_id = {
+                "sessions": {
+                    "id": TEST_UUID_1,
+                },
+            }
+            sessions_path.write_text(json.dumps(unversioned_bare_id), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("id", "auto"), TEST_UUID_1)
+            srv._save_session_id("sessions", TEST_UUID_2)
+            after_unver = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_unver["schema_version"], 1)
+            self.assertEqual(after_unver["sessions"]["id"]["session_id"], TEST_UUID_1)
+            self.assertEqual(after_unver["sessions"]["sessions"]["session_id"], TEST_UUID_2)
+            self.assertEqual(srv._resolve_session_id("id", "auto"), TEST_UUID_1)
+            self.assertEqual(srv._resolve_session_id("sessions", "auto"), TEST_UUID_2)
+
+            # 4. True wrapper list (`sessions` is a list of `{slug, session_id}` rows, including legacy non-UUID)
+            wrapped_list = {
+                "sessions": [
+                    {"slug": "alpha", "session_id": TEST_UUID_1, "updated_at": "2026-12-11T00:00:00Z"},
+                    {"slug": "legacy-list", "session_id": "demo-list-one", "updated_at": "2026-12-11T00:00:00Z"},
+                ],
+            }
+            sessions_path.write_text(json.dumps(wrapped_list), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("alpha", "auto"), TEST_UUID_1)
+            srv._save_session_id("beta", TEST_UUID_2)
+            after_list = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_list["schema_version"], 1)
+            self.assertEqual(after_list["sessions"]["alpha"]["session_id"], TEST_UUID_1)
+            self.assertEqual(after_list["sessions"]["legacy-list"]["session_id"], "demo-list-one")
+            self.assertEqual(after_list["sessions"]["beta"]["session_id"], TEST_UUID_2)
+
+            # 5. Versioned wrapper {"version": 1, "sessions": {"old": {"session_id": uuid1}, "legacy": "demo-one"}}
+            #    -> MCP saves "new" -> "old", "legacy", and "new" ALL preserved under {"schema_version": 1, "sessions": ...}
+            versioned_legacy = {
+                "version": 1,
+                "sessions": {
+                    "old": {"session_id": TEST_UUID_1, "updated_at": "2026-12-11T00:00:00Z"},
+                    "legacy": "demo-one",
+                },
+            }
+            sessions_path.write_text(json.dumps(versioned_legacy), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("old", "auto"), TEST_UUID_1)
+            srv._save_session_id("new", TEST_UUID_2)
+            after_ver = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_ver["schema_version"], 1)
+            self.assertEqual(after_ver["sessions"]["old"]["session_id"], TEST_UUID_1)
+            self.assertEqual(after_ver["sessions"]["legacy"]["session_id"], "demo-one")
+            self.assertEqual(after_ver["sessions"]["new"]["session_id"], TEST_UUID_2)
+            self.assertEqual(srv._resolve_session_id("old", "auto"), TEST_UUID_1)
+
+            # 6. Flat dict containing projects named "version" (dict value, NOT int) and "sessions",
+            #    plus non-UUID metadata noise ("ordinary": "fixture-marker") -> both valid UUID projects preserved
+            #    and non-UUID flat metadata noise dropped cleanly!
+            flat_version_project = {
+                "version": {"session_id": TEST_UUID_1, "updated_at": "2026-12-11T00:00:00Z"},
+                "sessions": {"session_id": TEST_UUID_2, "updated_at": "2026-12-11T00:00:00Z"},
+                "ordinary": "fixture-marker",
+            }
+            sessions_path.write_text(json.dumps(flat_version_project), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("version", "auto"), TEST_UUID_1)
+            self.assertEqual(srv._resolve_session_id("sessions", "auto"), TEST_UUID_2)
+            srv._save_session_id("added", test_uuid_3)
+            after_flat_ver = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_flat_ver["schema_version"], 1)
+            self.assertEqual(set(after_flat_ver["sessions"].keys()), {"version", "sessions", "added"})
+            self.assertEqual(after_flat_ver["sessions"]["version"]["session_id"], TEST_UUID_1)
+            self.assertEqual(after_flat_ver["sessions"]["sessions"]["session_id"], TEST_UUID_2)
+            self.assertEqual(after_flat_ver["sessions"]["added"]["session_id"], test_uuid_3)
+
+            # 7. Single flat project named "sessions" with whitespace-padded UUID (e.g. after Studio reset_session("other"))
+            #    must NOT be misclassified as an unversioned wrapper by MCP!
+            padded_flat_sessions = {
+                "sessions": {"session_id": f"  {TEST_UUID_2}  ", "updated_at": "2026-12-11T00:00:00Z"},
+            }
+            sessions_path.write_text(json.dumps(padded_flat_sessions), encoding="utf-8")
+            self.assertEqual(srv._resolve_session_id("sessions", "auto"), TEST_UUID_2)
+            srv._save_session_id("added", test_uuid_3)
+            after_padded = json.loads(sessions_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_padded["schema_version"], 1)
+            self.assertEqual(set(after_padded["sessions"].keys()), {"sessions", "added"})
+            self.assertEqual(after_padded["sessions"]["sessions"]["session_id"], TEST_UUID_2)
+            self.assertEqual(after_padded["sessions"]["added"]["session_id"], test_uuid_3)
 
 
 if __name__ == "__main__":

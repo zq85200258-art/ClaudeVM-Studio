@@ -1,10 +1,18 @@
 """Transport-independent API and response envelopes."""
 
+import inspect
+import re
 from functools import wraps
 from math import isfinite
 
 from .common import BackendError, iso_utc
 from .config_store import EFFORT_LEVELS, MAX_REVISION, identifier, nonempty, profile_id
+
+AUDIT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$", re.ASCII)
+
+
+def _valid_audit_id(value):
+    return isinstance(value, str) and AUDIT_ID_RE.fullmatch(value) is not None
 
 
 ACTIONS = frozenset({
@@ -53,6 +61,12 @@ def _one_of(*allowed):
 
 def _bool(value):
     return type(value) is bool
+
+
+def _optional_epoch(payload):
+    if "expected_snapshot_epoch" not in payload or payload["expected_snapshot_epoch"] is None:
+        return None
+    return _field(payload, "expected_snapshot_epoch", nonempty)
 
 
 def _layout(payload):
@@ -111,15 +125,19 @@ class BackendAPI:
 
     @endpoint
     def vm_connect(self, payload: dict | None = None):
-        return self._backend.vm_connect()
+        epoch = _optional_epoch(payload)
+        return self._backend.vm_connect() if epoch is None else self._backend.vm_connect(expected_snapshot_epoch=epoch)
 
     @endpoint
     def vm_disconnect(self, payload: dict | None = None):
-        return self._backend.vm_disconnect()
+        epoch = _optional_epoch(payload)
+        return self._backend.vm_disconnect() if epoch is None else self._backend.vm_disconnect(expected_snapshot_epoch=epoch)
 
     @endpoint
     def vm_power(self, payload: dict | None = None):
-        return self._backend.vm_power(_field(payload, "action", _one_of("start", "stop", "restart")))
+        action = _field(payload, "action", _one_of("start", "stop", "restart"))
+        epoch = _optional_epoch(payload)
+        return self._backend.vm_power(action) if epoch is None else self._backend.vm_power(action, expected_snapshot_epoch=epoch)
 
     @endpoint
     def vm_apply_memory_preset(self, payload: dict | None = None):
@@ -127,11 +145,18 @@ class BackendAPI:
         allow_restart = payload.get("allow_restart")
         if allow_restart and not _bool(allow_restart):
             raise BackendError("INVALID_PAYLOAD", "allow_restart must be a boolean.")
-        return self._backend.vm_apply_memory_preset(preset, bool(allow_restart))
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.vm_apply_memory_preset(preset, bool(allow_restart))
+        return self._backend.vm_apply_memory_preset(preset, bool(allow_restart), expected_snapshot_epoch=epoch)
 
     @endpoint
     def vm_toggle_clipboard(self, payload: dict | None = None):
-        return self._backend.vm_toggle_clipboard(_field(payload, "enabled", _bool))
+        enabled = _field(payload, "enabled", _bool)
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.vm_toggle_clipboard(enabled)
+        return self._backend.vm_toggle_clipboard(enabled, expected_snapshot_epoch=epoch)
 
     @endpoint
     def update_rdp_layout(self, payload: dict | None = None):
@@ -189,52 +214,102 @@ class BackendAPI:
     def studio_run_audit(self, payload: dict | None = None):
         key = _field(payload, "profile_id", profile_id)
         revision = _field(payload, "catalog_revision", lambda v: type(v) is int and 0 <= v <= MAX_REVISION)
+        if "audit_id" in payload and payload["audit_id"] is not None:
+            audit_id = _field(payload, "audit_id", _valid_audit_id)
+            return self._backend.studio_run_audit(key, revision, audit_id=audit_id)
         return self._backend.studio_run_audit(key, revision)
 
     @endpoint
     def studio_cancel_audit(self, payload: dict | None = None):
-        return self._backend.studio_cancel_audit()
+        has_key = "audit_id" in payload or "expected_audit_id" in payload
+        raw_id = payload.get("audit_id", payload.get("expected_audit_id"))
+        if not has_key or raw_id is None:
+            return self._backend.studio_cancel_audit()
+        if not _valid_audit_id(raw_id):
+            raise BackendError("INVALID_PAYLOAD", "The audit_id field has an invalid value.")
+        return self._backend.studio_cancel_audit(expected_audit_id=raw_id)
 
     @endpoint
     def network_verify(self, payload: dict | None = None):
-        return self._backend.network_verify()
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.network_verify()
+        fn = self._backend.network_verify
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "expected_snapshot_epoch" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return fn(expected_snapshot_epoch=epoch)
+        return fn()
 
     @endpoint
     def network_restart_gateway(self, payload: dict | None = None):
-        return self._backend.network_restart_gateway()
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.network_restart_gateway()
+        return self._backend.network_restart_gateway(expected_snapshot_epoch=epoch)
 
     @endpoint
     def service_action(self, payload: dict | None = None):
         service_id = _field(payload, "id", identifier)
         action = _field(payload, "action", _one_of("inspect", "start", "stop"))
-        return self._backend.service_action(service_id, action)
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.service_action(service_id, action)
+        return self._backend.service_action(service_id, action, expected_snapshot_epoch=epoch)
 
     @endpoint
     def bridge_reset_breaker(self, payload: dict | None = None):
-        return self._backend.bridge_reset_breaker()
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.bridge_reset_breaker()
+        return self._backend.bridge_reset_breaker(expected_snapshot_epoch=epoch)
 
     @endpoint
     def bridge_reset_session(self, payload: dict | None = None):
-        return self._backend.bridge_reset_session(_field(payload, "slug", lambda value: value == "*" or identifier(value)))
+        slug = _field(payload, "slug", lambda value: value == "*" or identifier(value))
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.bridge_reset_session(slug)
+        return self._backend.bridge_reset_session(slug, expected_snapshot_epoch=epoch)
 
     @endpoint
     def bridge_restart_daemon(self, payload: dict | None = None):
-        return self._backend.bridge_restart_daemon()
+        force = payload.get("force", False)
+        if not _bool(force):
+            raise BackendError("INVALID_PAYLOAD", "force must be a boolean.")
+        epoch = _optional_epoch(payload)
+        options = {}
+        if force:
+            options["force"] = True
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
+        return self._backend.bridge_restart_daemon(**options)
 
     @endpoint
     def bridge_refresh_quota(self, payload: dict | None = None):
-        return self._backend.bridge_refresh_quota()
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.bridge_refresh_quota()
+        return self._backend.bridge_refresh_quota(expected_snapshot_epoch=epoch)
 
     @endpoint
     def bridge_update_plan_settings(self, payload: dict | None = None):
         effort = _field(payload, "default_effort", _one_of(*EFFORT_LEVELS)) if "default_effort" in payload else None
         revision = _field(payload, "effort_revision", identifier) if "effort_revision" in payload else None
+        epoch = _optional_epoch(payload)
         fields = ("has_five_hour_limit", "has_weekly_limit", "has_weekly_opus_limit")
         plan = {}
         if effort is None or any(key in payload for key in ("plan_label", *fields)):
             plan = {"label": _field(payload, "plan_label", nonempty), **{
                 key: _field(payload, key, _bool) for key in fields
             }}
+        options = {}
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
         if effort is None:
-            return self._backend.bridge_update_plan_settings(plan)
-        return self._backend.bridge_update_plan_settings(plan, effort=effort, effort_revision=revision)
+            return self._backend.bridge_update_plan_settings(plan, **options)
+        return self._backend.bridge_update_plan_settings(plan, effort=effort, effort_revision=revision, **options)

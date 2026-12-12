@@ -65,6 +65,8 @@ SESSION_RESET_TOKENS = frozenset({"new", "none", "fresh", "reset"})
 DAEMON_HEARTBEAT_MAX_AGE_SEC = 90.0
 LOCK_MIN_STALE_AGE_SEC = 2.0
 POLL_GRACE_SEC = 45.0
+ACTIVE_STAGE_EXTRA_GRACE_SEC = 120.0
+MAX_CONTEXT_FILES = 256
 RATE_LIMIT_COOLDOWN_SEC = 1800.0
 CALL_WINDOW_1H_SEC = 3600.0
 CALL_WINDOW_5H_SEC = 18000.0
@@ -83,7 +85,7 @@ def _utc_now() -> dt.datetime:
 
 
 def _utc_iso() -> str:
-    return _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _parse_iso_utc(ts: Any) -> dt.datetime | None:
@@ -557,7 +559,9 @@ class ClaudeVMBridgeServer:
         self.rate_limit_cooldown_sec = rate_limit_cooldown_sec
         self.max_calls_1h = policy["budget_1h_max"] if max_calls_1h is None else max_calls_1h
         self.max_calls_5h = policy["budget_5h_max"] if max_calls_5h is None else max_calls_5h
+        self._owner_token = secrets.token_hex(16)
         self._owned_lock = None
+        self._unreleased_lock: tuple[str, Any] | None = None
         self._next_staged_sweep = 0.0
 
     def _ensure_dirs(self) -> None:
@@ -594,7 +598,7 @@ class ClaudeVMBridgeServer:
         """Return (daemon_healthy, daemon_stale, heartbeat_age_sec)."""
         if not isinstance(status_json, dict):
             return False, True, None
-        updated_dt = _parse_iso_utc(status_json.get("updated_at"))
+        updated_dt = _parse_iso_utc(status_json.get("heartbeat_at")) or _parse_iso_utc(status_json.get("updated_at"))
         if updated_dt is None:
             return False, True, None
         age = round(max(0.0, (_utc_now() - updated_dt).total_seconds()), 2)
@@ -619,12 +623,37 @@ class ClaudeVMBridgeServer:
         status_json = _read_json_safe(self.state_dir / "status.json")
         daemon_healthy, daemon_stale, heartbeat_age_sec = self._evaluate_daemon_status(status_json)
         last_call = _read_json_safe(self.state_dir / "last_call.json")
-        sessions = _read_json_safe(self.state_dir / "sessions.json")
+        raw_sessions = _read_json_safe(self.state_dir / "sessions.json")
+        if self._is_sessions_wrapper(raw_sessions) and isinstance(raw_sessions, dict):
+            inner_sessions = raw_sessions.get("sessions")
+            if isinstance(inner_sessions, dict):
+                sessions: dict[str, Any] = inner_sessions
+            elif isinstance(inner_sessions, list):
+                sessions = {
+                    row["slug"]: {k: v for k, v in row.items() if k != "slug"}
+                    for row in inner_sessions
+                    if isinstance(row, dict) and isinstance(row.get("slug"), str)
+                }
+            else:
+                sessions = {}
+        elif isinstance(raw_sessions, list):
+            sessions = {
+                row["slug"]: {k: v for k, v in row.items() if k != "slug"}
+                for row in raw_sessions
+                if isinstance(row, dict) and isinstance(row.get("slug"), str)
+            }
+        elif isinstance(raw_sessions, dict):
+            sessions = raw_sessions
+        else:
+            sessions = {}
         circuit_breaker = _read_json_safe(self.state_dir / "circuit_breaker.json")
         try:
             self.state_dir.lstat()
             _, lock_bytes = _observe_descriptor(self.state_dir / "client.lock", 4096)
-            lock_active = _lock_owner_liveness(json.loads(lock_bytes)) is not False
+            if self._owned_lock is None and self._lock_belongs_to_this_instance(lock_bytes):
+                lock_active = False
+            else:
+                lock_active = _lock_owner_liveness(json.loads(lock_bytes)) is not False
         except FileNotFoundError:
             lock_active = False
         except (OSError, ValueError, RecursionError):
@@ -767,6 +796,9 @@ class ClaudeVMBridgeServer:
         files: list[str] | None,
         inline_files: list[dict[str, Any]] | None,
         target_root: str | None = None,
+        *,
+        prompt: str = "",
+        project_slug: str = "",
     ) -> dict[str, bytes]:
         collected: dict[str, bytes] = {}
         file_list = files or []
@@ -777,6 +809,38 @@ class ClaudeVMBridgeServer:
         if not isinstance(inline_list, list):
             raise ToolExecutionError(
                 {"error": "invalid_argument", "message": "inline_files must be a list of {path, content} objects"}
+            )
+        for item in inline_list:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("content"), str):
+                raise ToolExecutionError(
+                    {"error": "invalid_argument", "message": "Each inline_files item must be {path: str, content: str}"}
+                )
+
+        total_file_count = len(file_list) + len(inline_list)
+        if total_file_count > MAX_CONTEXT_FILES:
+            raise ToolExecutionError(
+                {
+                    "error": "airlock_rejected",
+                    "message": f"Too many context files ({total_file_count} > {MAX_CONTEXT_FILES} max)",
+                    "violation_count": 1,
+                    "violations": [
+                        f"file_count: {total_file_count} files exceeds limit ({MAX_CONTEXT_FILES} max)"
+                    ],
+                }
+            )
+
+        prompt_bytes = len(prompt.encode("utf-8", errors="replace")) if isinstance(prompt, str) else 0
+        remaining_bytes = gate.MAX_PAYLOAD_BYTES - prompt_bytes
+        if remaining_bytes < 0 and (file_list or inline_list):
+            raise ToolExecutionError(
+                {
+                    "error": "airlock_rejected",
+                    "message": f"Total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)",
+                    "violation_count": 1,
+                    "violations": [
+                        f"payload_size: total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                    ],
+                }
             )
 
         root_path: Path | None = None
@@ -820,34 +884,94 @@ class ClaudeVMBridgeServer:
                     }
                 )
 
+            if remaining_bytes < 0:
+                raise ToolExecutionError(
+                    {
+                        "error": "airlock_rejected",
+                        "message": f"Total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)",
+                        "violation_count": 1,
+                        "violations": [
+                            f"payload_size: total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                        ],
+                    }
+                )
+
             try:
                 size = resolved.stat().st_size
             except OSError as exc:
                 raise ToolExecutionError({"error": "file_read_error", "message": f"Cannot stat {entry}: {exc}"})
-            if size > gate.MAX_PAYLOAD_BYTES:
+            if size > remaining_bytes:
+                msg = (
+                    f"File {rel_key!r} ({size} bytes) exceeds 4 MiB payload limit"
+                    if size > gate.MAX_PAYLOAD_BYTES
+                    else f"Total payload with {rel_key!r} ({size} bytes) exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                )
+                violation = (
+                    f"file({rel_key}): {size} bytes exceeds 4 MiB limit"
+                    if size > gate.MAX_PAYLOAD_BYTES
+                    else f"payload_size: total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                )
                 raise ToolExecutionError(
                     {
                         "error": "airlock_rejected",
-                        "message": f"File {rel_key!r} ({size} bytes) exceeds 4 MiB payload limit",
-                        "violations": [f"file({rel_key}): {size} bytes exceeds 4 MiB limit"],
+                        "message": msg,
+                        "violation_count": 1,
+                        "violations": [violation],
                     }
                 )
             try:
-                collected[rel_key] = resolved.read_bytes()
+                with resolved.open("rb") as stream:
+                    chunk = stream.read(remaining_bytes + 1)
             except OSError as exc:
                 raise ToolExecutionError({"error": "file_read_error", "message": f"Cannot read {entry}: {exc}"})
+            if len(chunk) > remaining_bytes:
+                raise ToolExecutionError(
+                    {
+                        "error": "airlock_rejected",
+                        "message": f"Total payload with {rel_key!r} exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)",
+                        "violation_count": 1,
+                        "violations": [
+                            f"payload_size: total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                        ],
+                    }
+                )
+            remaining_bytes -= len(chunk)
+            collected[rel_key] = chunk
 
         for item in inline_list:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("content"), str):
-                raise ToolExecutionError(
-                    {"error": "invalid_argument", "message": "Each inline_files item must be {path: str, content: str}"}
-                )
             rel_key = item["path"]
             if rel_key in collected:
                 raise ToolExecutionError(
                     {"error": "duplicate_file_path", "message": f"Duplicate staged relative path {rel_key!r}"}
                 )
-            collected[rel_key] = item["content"].encode("utf-8", errors="surrogatepass")
+            raw_inline = item["content"].encode("utf-8", errors="surrogatepass")
+            if len(raw_inline) > remaining_bytes:
+                raise ToolExecutionError(
+                    {
+                        "error": "airlock_rejected",
+                        "message": f"Total payload with inline file {rel_key!r} exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)",
+                        "violation_count": 1,
+                        "violations": [
+                            f"payload_size: total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                        ],
+                    }
+                )
+            remaining_bytes -= len(raw_inline)
+            collected[rel_key] = raw_inline
+
+        if (file_list or inline_list) and isinstance(project_slug, str) and (
+            remaining_bytes - len(project_slug.encode("utf-8", errors="replace")) < 0
+        ):
+            raise ToolExecutionError(
+                {
+                    "error": "airlock_rejected",
+                    "message": f"Total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)",
+                    "violation_count": 1,
+                    "violations": [
+                        f"payload_size: total payload exceeds 4 MiB limit ({gate.MAX_PAYLOAD_BYTES} bytes)"
+                    ],
+                }
+            )
 
         return collected
 
@@ -869,6 +993,49 @@ class ClaudeVMBridgeServer:
                 }
             )
 
+    def _lock_belongs_to_this_instance(self, data: bytes) -> bool:
+        try:
+            record = json.loads(data)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(record, dict):
+            return False
+        return record.get("pid") == os.getpid() and record.get("owner_token") == self._owner_token
+
+    def _clear_unreleased_lock_locked(self, lock_path: Path) -> bool:
+        """Under _lock_transition, reap any leftover lock owned by this instance whose unlink previously failed."""
+        unreleased = self._unreleased_lock
+        try:
+            current = _observe_descriptor(lock_path, 4096)
+        except FileNotFoundError:
+            self._unreleased_lock = None
+            return True
+        except (OSError, ValueError):
+            return False
+
+        expected = unreleased[1] if unreleased is not None else None
+        matches_unreleased = False
+        if isinstance(expected, tuple) and current == expected:
+            matches_unreleased = True
+        elif isinstance(expected, (bytes, bytearray)) and current[1] == bytes(expected):
+            matches_unreleased = True
+        elif self._lock_belongs_to_this_instance(current[1]):
+            matches_unreleased = True
+
+        if not matches_unreleased:
+            self._unreleased_lock = None
+            return False
+        try:
+            removed = _retry_sharing(_unlink_observed_descriptor, lock_path, current, 4096)
+        except FileNotFoundError:
+            self._unreleased_lock = None
+            return True
+        except (OSError, ValueError):
+            return False
+        if removed:
+            self._unreleased_lock = None
+        return bool(removed)
+
     def _acquire_lock(self, job_id: str) -> Path:
         if not PRODUCED_JOB_ID.fullmatch(job_id):
             raise ValueError("Expected a producer job ID.")
@@ -883,11 +1050,14 @@ class ClaudeVMBridgeServer:
             "pid": pid,
             "process_creation_time_100ns": creation,
             "ownership_token": secrets.token_hex(16),
+            "owner_token": self._owner_token,
             "job_id": job_id,
             "acquired_at": _utc_iso(),
         }).encode("ascii")
 
         with _lock_transition(self.state_dir):
+            if self._unreleased_lock is not None:
+                self._clear_unreleased_lock_locked(lock_path)
             for attempt in range(2):
                 try:
                     with lock_path.open("xb") as stream:
@@ -899,7 +1069,27 @@ class ClaudeVMBridgeServer:
                         "error": "single_flight_locked",
                         "message": "Another claude-vm job owns state/client.lock. Wait for it to finish.",
                     }) from None
-                observation = _observe_descriptor(lock_path, 4096)
+                try:
+                    observation = _observe_descriptor(lock_path, 4096)
+                except FileNotFoundError:
+                    raise OSError("The newly created Bridge client lock disappeared.") from None
+                except (OSError, ValueError):
+                    unlinked = False
+                    try:
+                        # Best-effort immediate cleanup ONLY if we can verify our exact payload or owner_token.
+                        info = _plain_stat(lock_path)
+                        if stat.S_ISREG(info.st_mode) and info.st_size <= 4096:
+                            raw = lock_path.read_bytes()
+                            if raw == payload or self._lock_belongs_to_this_instance(raw):
+                                lock_path.unlink()
+                                unlinked = True
+                    except FileNotFoundError:
+                        unlinked = True
+                    except (OSError, ValueError):
+                        pass
+                    if not unlinked:
+                        self._unreleased_lock = (job_id, payload)
+                    raise
                 if observation[1] != payload:
                     raise OSError("The newly created Bridge client lock changed.")
                 self._owned_lock = job_id, observation
@@ -913,17 +1103,25 @@ class ClaudeVMBridgeServer:
         return lock_path
 
     def _reap_stale_lock(self, lock_path: Path) -> bool:
+        if self._unreleased_lock is not None and self._clear_unreleased_lock_locked(lock_path):
+            return True
         try:
             observation = _observe_descriptor(lock_path, 4096)
             identity, data = observation
             if not data:
                 # A legacy client can briefly expose an empty lock while writing it.
                 stale = time.time() - identity[3] / 1e9 >= self.lock_min_stale_age_sec
+            elif self._owned_lock is None and self._lock_belongs_to_this_instance(data):
+                stale = True
             else:
                 stale = _lock_owner_liveness(json.loads(data)) is False
             if stale:
-                return _retry_sharing(_unlink_observed_descriptor, lock_path, observation, 4096)
+                removed = _retry_sharing(_unlink_observed_descriptor, lock_path, observation, 4096)
+                if removed and self._unreleased_lock is not None:
+                    self._unreleased_lock = None
+                return removed
         except FileNotFoundError:
+            self._unreleased_lock = None
             return True
         except (OSError, ValueError, RecursionError):
             pass
@@ -939,15 +1137,27 @@ class ClaudeVMBridgeServer:
     def _release_lock(self, lock_path: Path | None, job_id: str) -> None:
         if lock_path is None:
             return
+        owned = self._owned_lock if (self._owned_lock and self._owned_lock[0] == job_id) else None
+        unlinked = False
         try:
             with _lock_transition(self.state_dir):
-                owned = self._owned_lock
-                if owned and owned[0] == job_id:
-                    _retry_sharing(_unlink_observed_descriptor, lock_path, owned[1], 4096)
+                if owned is not None:
+                    removed = _retry_sharing(_unlink_observed_descriptor, lock_path, owned[1], 4096)
+                    unlinked = bool(removed)
+        except FileNotFoundError:
+            unlinked = True
         except (OSError, ValueError):
             pass
         finally:
-            if self._owned_lock and self._owned_lock[0] == job_id:
+            if owned is not None:
+                if not unlinked:
+                    try:
+                        if _observe_descriptor(lock_path, 4096) == owned[1]:
+                            self._unreleased_lock = owned
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError):
+                        self._unreleased_lock = owned
                 self._owned_lock = None
 
     def _job_is_inactive(self, job_id: str) -> bool:
@@ -1020,6 +1230,38 @@ class ClaudeVMBridgeServer:
         except OSError:
             pass
 
+    @staticmethod
+    def _extract_breaker_tripped_ts(cb: dict[str, Any]) -> float | None:
+        raw_ts = cb.get("tripped_ts")
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(float(raw_ts)):
+            return float(raw_ts)
+        parsed = _parse_iso_utc(cb.get("tripped_at"))
+        return parsed.timestamp() if parsed is not None else None
+
+    @staticmethod
+    def _extract_status_ts(status_json: Any) -> float | None:
+        if not isinstance(status_json, dict):
+            return None
+        parsed = _parse_iso_utc(status_json.get("heartbeat_at")) or _parse_iso_utc(status_json.get("updated_at"))
+        return parsed.timestamp() if parsed is not None else None
+
+    @staticmethod
+    def _status_strictly_newer_than_breaker(status_ts: float | None, tripped_ts: float | None) -> bool:
+        if status_ts is None or tripped_ts is None:
+            return False
+        # ISO timestamps truncate to microsecond resolution (1e-6s), whereas time.time() float64
+        # can have sub-microsecond bits; compare with microsecond quantization so equal microsecond
+        # timestamps never falsely appear newer due to float rounding.
+        return round(status_ts * 1_000_000) > round(tripped_ts * 1_000_000)
+
+    @staticmethod
+    def _extract_breaker_blocked_until(cb: dict[str, Any]) -> float | None:
+        raw_until = cb.get("blocked_until")
+        if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool) and math.isfinite(float(raw_until)):
+            return float(raw_until)
+        parsed = _parse_iso_utc(cb.get("until"))
+        return parsed.timestamp() if parsed is not None else None
+
     def _check_circuit_breaker(self) -> None:
         cb_path = self.state_dir / "circuit_breaker.json"
         cb = _read_json_safe(cb_path)
@@ -1030,15 +1272,20 @@ class ClaudeVMBridgeServer:
         if reason == "auth_required":
             status_json = _read_json_safe(self.state_dir / "status.json")
             daemon_healthy, _, _ = self._evaluate_daemon_status(status_json)
+            status_ts = self._extract_status_ts(status_json)
+            tripped_ts = self._extract_breaker_tripped_ts(cb)
             if (
                 daemon_healthy
                 and isinstance(status_json, dict)
                 and status_json.get("guest_claude_logged_in") is True
+                and self._status_strictly_newer_than_breaker(status_ts, tripped_ts)
             ):
                 _atomic_write_json(
                     cb_path,
                     {
                         "tripped": False,
+                        "until": None,
+                        "blocked_until": None,
                         "cleared_at": _utc_iso(),
                         "cleared_reason": "status_confirmed_logged_in",
                     },
@@ -1057,10 +1304,22 @@ class ClaudeVMBridgeServer:
             )
 
         if reason == "rate_limited":
-            blocked_until = cb.get("blocked_until")
+            blocked_until = self._extract_breaker_blocked_until(cb)
+            if blocked_until is None:
+                raise ToolExecutionError(
+                    {
+                        "error": "circuit_breaker_open",
+                        "reason": "rate_limited",
+                        "retryable": False,
+                        "message": (
+                            "Circuit breaker is open due to rate_limited (expiry timestamp missing or invalid). "
+                            "Clear state/circuit_breaker.json to resume."
+                        ),
+                    }
+                )
             now = time.time()
-            if isinstance(blocked_until, (int, float)) and not isinstance(blocked_until, bool) and now < float(blocked_until):
-                remaining = round(float(blocked_until) - now, 1)
+            if now < blocked_until:
+                remaining = round(blocked_until - now, 1)
                 raise ToolExecutionError(
                     {
                         "error": "circuit_breaker_open",
@@ -1077,6 +1336,8 @@ class ClaudeVMBridgeServer:
                 cb_path,
                 {
                     "tripped": False,
+                    "until": None,
+                    "blocked_until": None,
                     "cleared_at": _utc_iso(),
                     "cleared_reason": "cooldown_expired",
                 },
@@ -1095,6 +1356,11 @@ class ClaudeVMBridgeServer:
     def _trip_circuit_breaker(self, reason: str, job_id: str) -> None:
         now = time.time()
         blocked_until = (now + self.rate_limit_cooldown_sec) if reason == "rate_limited" else None
+        until_iso = (
+            dt.datetime.fromtimestamp(blocked_until, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            if blocked_until is not None
+            else None
+        )
         _atomic_write_json(
             self.state_dir / "circuit_breaker.json",
             {
@@ -1104,6 +1370,7 @@ class ClaudeVMBridgeServer:
                 "tripped_at": _utc_iso(),
                 "tripped_ts": now,
                 "blocked_until": blocked_until,
+                "until": until_iso,
             },
         )
 
@@ -1176,26 +1443,104 @@ class ClaudeVMBridgeServer:
         if elapsed < target:
             time.sleep(target - elapsed)
 
-    def _resolve_session_id(self, project_slug: str, resume_session_id: str | None) -> str | None:
+    @staticmethod
+    def _is_sessions_wrapper(raw: Any) -> bool:
+        if not isinstance(raw, dict):
+            return False
+        if type(raw.get("schema_version")) is int and isinstance(raw.get("sessions"), (dict, list)):
+            return True
+        if "schema_version" in raw:
+            return False
+        if type(raw.get("version")) is int and isinstance(raw.get("sessions"), (dict, list)):
+            return True
+        if "version" in raw:
+            return False
+        inner = raw.get("sessions")
+        if isinstance(inner, list):
+            return True
+        if isinstance(inner, dict) and set(raw.keys()) <= {"sessions", "updated_at"}:
+            if (
+                isinstance(inner.get("session_id"), str)
+                and bool(gate.UUID_RE.fullmatch(inner["session_id"].strip()))
+                and set(inner.keys()) <= {"session_id", "updated_at", "timestamp", "model"}
+            ):
+                return False
+            return True
+        return False
+
+    def _read_sessions_locked(self) -> tuple[Any | None, str | None]:
+        """Read sessions.json while holding _lock_transition.
+
+        Returns (parsed_json_or_None_on_unreadable_existing_file, wrapper_key_or_None).
+        """
+        sessions_path = self.state_dir / "sessions.json"
+        try:
+            raw_text = _retry_sharing(sessions_path.read_text, "utf-8")
+        except FileNotFoundError:
+            return {}, None
+        except OSError:
+            return None, None
+        try:
+            parsed = json.loads(raw_text)
+        except (ValueError, RecursionError):
+            return None, None
+        if not isinstance(parsed, (dict, list)):
+            return None, None
+        if self._is_sessions_wrapper(parsed):
+            return parsed, "sessions"
+        return parsed, None
+
+    @staticmethod
+    def _lookup_session_in_collection(collection: Any, project_slug: str) -> tuple[bool, str | None]:
+        """Return (slug_present, valid_uuid_or_None) for dict or list session collections."""
+        if isinstance(collection, dict):
+            if project_slug not in collection:
+                return False, None
+            entry = collection[project_slug]
+            candidate_id: str | None = None
+            if isinstance(entry, dict):
+                raw_id = entry.get("session_id", entry.get("id"))
+                if isinstance(raw_id, str):
+                    candidate_id = raw_id.strip()
+            elif isinstance(entry, str):
+                candidate_id = entry.strip()
+            if candidate_id and gate.UUID_RE.fullmatch(candidate_id):
+                return True, candidate_id
+            return True, None
+        if isinstance(collection, list):
+            for item in collection:
+                if isinstance(item, dict) and item.get("slug") == project_slug:
+                    raw_id = item.get("session_id", item.get("id"))
+                    candidate_id = raw_id.strip() if isinstance(raw_id, str) else None
+                    if candidate_id and gate.UUID_RE.fullmatch(candidate_id):
+                        return True, candidate_id
+                    return True, None
+        return False, None
+
+    def _resolve_session_id_with_origin(
+        self, project_slug: str, resume_session_id: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        """Return (resolved_session_id, resumed_from_id, explicit_reset)."""
         if resume_session_id is None:
-            return None
+            return None, None, False
         if not isinstance(resume_session_id, str):
             raise ToolExecutionError({"error": "invalid_argument", "message": "resume_session_id must be a string"})
         cleaned = resume_session_id.strip()
         if not cleaned or cleaned.lower() in SESSION_RESET_TOKENS:
-            return None
+            return None, None, bool(cleaned and cleaned.lower() in SESSION_RESET_TOKENS)
         if cleaned.lower() == "auto":
-            sessions = _read_json_safe(self.state_dir / "sessions.json")
-            if isinstance(sessions, dict):
-                entry = sessions.get(project_slug)
-                candidate_id: str | None = None
-                if isinstance(entry, dict) and isinstance(entry.get("session_id"), str):
-                    candidate_id = entry["session_id"].strip()
-                elif isinstance(entry, str):
-                    candidate_id = entry.strip()
-                if candidate_id and gate.UUID_RE.fullmatch(candidate_id):
-                    return candidate_id
-            return None
+            self._ensure_dirs()
+            with _lock_transition(self.state_dir):
+                raw_sessions, wrapper = self._read_sessions_locked()
+            collection = (
+                raw_sessions[wrapper]
+                if (isinstance(raw_sessions, dict) and wrapper is not None)
+                else raw_sessions
+            )
+            _, candidate_id = self._lookup_session_in_collection(collection, project_slug)
+            if candidate_id:
+                return candidate_id, candidate_id, False
+            return None, None, False
         if not gate.UUID_RE.fullmatch(cleaned):
             raise ToolExecutionError(
                 {
@@ -1203,17 +1548,121 @@ class ClaudeVMBridgeServer:
                     "message": "resume_session_id must be 'auto', 'new'/'none'/'fresh'/'reset', or a valid UUID",
                 }
             )
-        return cleaned
+        return cleaned, None, False
 
-    def _save_session_id(self, project_slug: str, session_id: str) -> None:
+    def _resolve_session_id(self, project_slug: str, resume_session_id: str | None) -> str | None:
+        resolved, _, _ = self._resolve_session_id_with_origin(project_slug, resume_session_id)
+        return resolved
+
+    @staticmethod
+    def _normalize_sessions_map(target: Any, *, wrapped_or_list: bool = False) -> dict[str, Any]:
+        """Convert dict or list session collections into a canonical project_slug -> record dict."""
+        sessions_map: dict[str, Any] = {}
+        if isinstance(target, dict):
+            for slug, entry in target.items():
+                if not isinstance(slug, str) or not slug:
+                    continue
+                if not wrapped_or_list:
+                    if not gate.PROJECT_SLUG_RE.fullmatch(slug) or ".." in slug:
+                        continue
+                    raw_id = entry if isinstance(entry, str) else (
+                        entry.get("session_id", entry.get("id")) if isinstance(entry, dict) else None
+                    )
+                    if not isinstance(raw_id, str) or not gate.UUID_RE.fullmatch(raw_id.strip()):
+                        continue
+                    sid = raw_id.strip()
+                    if isinstance(entry, dict):
+                        rec = dict(entry)
+                        rec["session_id"] = sid
+                        sessions_map[slug] = rec
+                    else:
+                        sessions_map[slug] = {"session_id": sid, "updated_at": ""}
+                else:
+                    if isinstance(entry, str) and entry.strip():
+                        sessions_map[slug] = {"session_id": entry.strip(), "updated_at": ""}
+                    elif isinstance(entry, dict):
+                        raw_id = entry.get("session_id", entry.get("id"))
+                        if isinstance(raw_id, str) and raw_id.strip():
+                            rec = dict(entry)
+                            rec["session_id"] = raw_id.strip()
+                            sessions_map[slug] = rec
+        elif isinstance(target, list):
+            for item in target:
+                if not isinstance(item, dict):
+                    continue
+                slug = item.get("slug")
+                if not isinstance(slug, str) or not slug:
+                    continue
+                raw_id = item.get("session_id", item.get("id"))
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    continue
+                rec = {k: v for k, v in item.items() if k != "slug"}
+                rec["session_id"] = raw_id.strip()
+                sessions_map[slug] = rec
+        return sessions_map
+
+    def _save_session_id(
+        self,
+        project_slug: str,
+        session_id: str,
+        *,
+        resumed_from_id: str | None = None,
+        resume_mode: str | None = None,
+    ) -> None:
         if not gate.UUID_RE.fullmatch(session_id):
             return
-        sessions = _read_json_safe(self.state_dir / "sessions.json")
-        if not isinstance(sessions, dict):
-            sessions = {}
-        sessions[project_slug] = {"session_id": session_id, "updated_at": _utc_iso()}
-        _atomic_write_json(self.state_dir / "sessions.json", sessions)
+        self._ensure_dirs()
+        sessions_path = self.state_dir / "sessions.json"
+        explicit_new = isinstance(resume_mode, str) and resume_mode.strip().lower() in SESSION_RESET_TOKENS
+        with _lock_transition(self.state_dir):
+            raw_sessions, wrapper = self._read_sessions_locked()
+            if raw_sessions is None:
+                # Existing sessions.json could not be safely read or parsed; refuse to overwrite and wipe other projects.
+                if sessions_path.exists():
+                    return
+                raw_sessions, wrapper = {}, None
+            target = raw_sessions[wrapper] if (isinstance(raw_sessions, dict) and wrapper is not None) else raw_sessions
+            slug_present, _ = self._lookup_session_in_collection(target, project_slug)
+            if resumed_from_id is not None and not explicit_new and not slug_present:
+                # Project entry was deleted/reset externally (e.g. Studio reset_session) while this job ran.
+                return
+            now_iso = _utc_iso()
+            wrapped_or_list = wrapper is not None or isinstance(target, list)
+            sessions_map = self._normalize_sessions_map(target, wrapped_or_list=wrapped_or_list)
+            sessions_map[project_slug] = {"session_id": session_id, "updated_at": now_iso}
+            _atomic_write_json(sessions_path, {"schema_version": 1, "sessions": sessions_map})
 
+    def _daemon_actively_owns_job(self, job_id: str) -> bool:
+        status_json = _read_json_safe(self.state_dir / "status.json")
+        daemon_healthy, _, _ = self._evaluate_daemon_status(status_json)
+        if not daemon_healthy or not isinstance(status_json, dict):
+            return False
+        return status_json.get("active_job_id") == job_id
+
+    def _wait_for_result(self, job_id: str, result_path: Path, timeout_sec: int) -> tuple[dict[str, Any] | None, float]:
+        start = time.monotonic()
+        base_limit = max(0.0, float(timeout_sec) + float(self.poll_grace_sec))
+        max_limit = max(base_limit, float(timeout_sec) + float(self.poll_grace_sec) + ACTIVE_STAGE_EXTRA_GRACE_SEC)
+        deadline = start + base_limit
+        max_deadline = start + max_limit
+        reported_limit = max(0.0, float(timeout_sec) + float(self.poll_grace_sec))
+
+        while True:
+            if result_path.is_file():
+                parsed = _read_json_safe(result_path)
+                if isinstance(parsed, dict):
+                    return parsed, reported_limit
+            now_mono = time.monotonic()
+            if now_mono >= deadline:
+                if now_mono < max_deadline and self._daemon_actively_owns_job(job_id):
+                    deadline = min(max_deadline, now_mono + max(self.poll_interval, 5.0))
+                    reported_limit = deadline - start
+                else:
+                    return None, reported_limit
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            time.sleep(min(self.poll_interval, remaining))
     def _record_last_call(self, job_id: str) -> None:
         _atomic_write_json(
             self.state_dir / "last_call.json",
@@ -1316,7 +1765,13 @@ class ClaudeVMBridgeServer:
         effort = self._effective_effort(effort)
 
         # 1. Collect files & run deterministic Zero-CN + Anthropic Usage Policy Airlock BEFORE touching queue or lock.
-        collected = self._collect_files(files=files, inline_files=inline_files, target_root=target_root)
+        collected = self._collect_files(
+            files=files,
+            inline_files=inline_files,
+            target_root=target_root,
+            prompt=prompt,
+            project_slug=project_slug,
+        )
         violations = gate.scan_payload(prompt=prompt, project_slug=project_slug, files=collected, config=self.config)
         if violations:
             policy_categories = gate.extract_policy_categories(violations)
@@ -1367,14 +1822,17 @@ class ClaudeVMBridgeServer:
         queued_record = None
         result_data: dict[str, Any] | None = None
         try:
-            # 3. Single-flight lock and configured pacing.
+            # 3. Single-flight lock, post-lock circuit breaker / budget re-verification, and configured pacing.
             lock_path = self._acquire_lock(job_id)
+            self._check_circuit_breaker()
             self._sweep_staging(job_id)
             self._check_call_budget()
             self._enforce_cooldown()
 
             # 4. Resolve session_id ('auto', 'new'/'none'/'fresh'/'reset', or strict UUID).
-            resolved_session = self._resolve_session_id(project_slug, resume_session_id)
+            resolved_session, resumed_from_id, _ = self._resolve_session_id_with_origin(
+                project_slug, resume_session_id
+            )
 
             # 5. Stage clean ASCII files.
             job_staged_dir.mkdir()
@@ -1424,22 +1882,10 @@ class ClaudeVMBridgeServer:
 
             self._record_call_history(job_id, mode)
 
-            # 8. Poll jobs/completed/<job_id>/result.json up to timeout_sec + poll_grace_sec (default +45s).
+            # 8. Poll jobs/completed/<job_id>/result.json up to timeout_sec + poll_grace_sec (extended up to +165s while daemon actively owns job_id).
             result_path = self.completed_dir / job_id / "result.json"
             outputs_dir = self.completed_dir / job_id / "outputs"
-            poll_limit = float(timeout_sec) + float(self.poll_grace_sec)
-            deadline = time.monotonic() + poll_limit
-
-            while time.monotonic() < deadline:
-                if result_path.is_file():
-                    parsed = _read_json_safe(result_path)
-                    if isinstance(parsed, dict):
-                        result_data = parsed
-                        break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(self.poll_interval, remaining))
+            result_data, poll_limit = self._wait_for_result(job_id, result_path, timeout_sec)
 
             self._record_last_call(job_id)
 
@@ -1519,7 +1965,12 @@ class ClaudeVMBridgeServer:
 
             # Save session ONLY after verifying clean completion and valid UUID.
             if isinstance(session_id, str) and session_id.strip():
-                self._save_session_id(project_slug, session_id.strip())
+                self._save_session_id(
+                    project_slug,
+                    session_id.strip(),
+                    resumed_from_id=resumed_from_id,
+                    resume_mode=resume_session_id,
+                )
 
             return response_payload
         finally:

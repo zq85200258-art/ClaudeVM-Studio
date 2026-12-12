@@ -64,6 +64,10 @@ export function BridgeView({
   const cooldown = remainingSeconds(guard.cooldown_until, guard.cooldown_remaining_sec, now);
   const heartbeatAge = elapsedSeconds(bridge.heartbeat_at, bridge.heartbeat_age_sec, now);
   const daemonOnline = bridge.daemon_healthy && !bridge.daemon_stale;
+  const daemonBusy =
+    !bridge.daemon_stale &&
+    ((bridge.queues?.running ?? 0) > 0 || Boolean(bridge.active_job_id));
+  const isSwitchingProfile = pendingAction === 'switch_profile';
   const bridgeErrorText = translateBridgeError(bridge.last_error);
 
   const [showPlanConfig, setShowPlanConfig] = useState(false);
@@ -99,6 +103,22 @@ export function BridgeView({
         : '本地桥接统计';
   const sampleAgeText = quota.source === 'official_sync' ? formatSampleAge(quota.sampled_at) : '';
   const sampleStale = quota.source === 'official_sync' && isSampleStale(quota.sampled_at, 15);
+  const overallFresh =
+    quota.source === 'official_sync' &&
+    Boolean(quota.sampled_at) &&
+    !sampleStale;
+  const fiveHourStaleHint =
+    overallFresh &&
+    Boolean(quota.five_hour.sampled_at) &&
+    isSampleStale(quota.five_hour.sampled_at, 15)
+      ? formatSampleAge(quota.five_hour.sampled_at)
+      : '';
+  const weeklyStaleHint =
+    overallFresh &&
+    Boolean(quota.weekly.sampled_at) &&
+    isSampleStale(quota.weekly.sampled_at, 15)
+      ? formatSampleAge(quota.weekly.sampled_at)
+      : '';
 
   const effortSource = { bridge: '桥接配置', studio: '仅 Studio', unavailable: '桥接配置不可用' }[bridge.effort_source];
   const effortLabel = '默认思考强度（' + effortSource + '）';
@@ -144,7 +164,7 @@ export function BridgeView({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={pendingAction === 'bridge_refresh_quota'}
+              disabled={pendingAction === 'bridge_refresh_quota' || isSwitchingProfile}
               onClick={onRefreshQuota}
               title="触发桥接守护进程立即复读客机本地原生额度缓存"
             >
@@ -157,6 +177,7 @@ export function BridgeView({
               className={`btn btn-sm ${showPlanConfig ? 'btn-active-icon' : ''}`}
               aria-expanded={showPlanConfig}
               aria-haspopup="dialog"
+              disabled={isSwitchingProfile}
               onClick={() => setShowPlanConfig((v) => !v)}
             >
               <SlidersHorizontal size={13} />
@@ -194,7 +215,7 @@ export function BridgeView({
                 key={p.label}
                 type="button"
                 className={`btn btn-sm ${quota.plan_label === p.label ? 'btn-primary' : ''}`}
-                disabled={pendingAction === 'bridge_update_plan_settings'}
+                disabled={pendingAction === 'bridge_update_plan_settings' || isSwitchingProfile}
                 onClick={() =>
                   applyPlanPatch({
                     plan_label: p.label,
@@ -217,7 +238,7 @@ export function BridgeView({
               <select
                 className="btn btn-sm"
                 value={bridge.default_effort}
-                disabled={!canEditEffort || pendingAction === 'bridge_update_plan_settings'}
+                disabled={!canEditEffort || pendingAction === 'bridge_update_plan_settings' || isSwitchingProfile}
                 onChange={(event) => onUpdatePlanSettings({
                   default_effort: event.target.value as ThinkingEffort,
                   ...(bridge.effort_revision ? { effort_revision: bridge.effort_revision } : {}),
@@ -236,7 +257,7 @@ export function BridgeView({
                 role="switch"
                 aria-checked={quota.five_hour.enabled}
                 className={`ios-switch ${quota.five_hour.enabled ? 'on' : ''}`}
-                disabled={pendingAction === 'bridge_update_plan_settings'}
+                disabled={pendingAction === 'bridge_update_plan_settings' || isSwitchingProfile}
                 onClick={() => applyPlanPatch({ has_five_hour_limit: !quota.five_hour.enabled })}
               />
             </div>
@@ -251,7 +272,7 @@ export function BridgeView({
                 role="switch"
                 aria-checked={quota.weekly.enabled}
                 className={`ios-switch ${quota.weekly.enabled ? 'on' : ''}`}
-                disabled={pendingAction === 'bridge_update_plan_settings'}
+                disabled={pendingAction === 'bridge_update_plan_settings' || isSwitchingProfile}
                 onClick={() => applyPlanPatch({ has_weekly_limit: !quota.weekly.enabled })}
               />
             </div>
@@ -266,7 +287,7 @@ export function BridgeView({
                 role="switch"
                 aria-checked={quota.weekly.opus_enabled}
                 className={`ios-switch ${quota.weekly.opus_enabled ? 'on' : ''}`}
-                disabled={pendingAction === 'bridge_update_plan_settings'}
+                disabled={pendingAction === 'bridge_update_plan_settings' || isSwitchingProfile}
                 onClick={() => applyPlanPatch({ has_weekly_opus_limit: !quota.weekly.opus_enabled })}
               />
             </div>
@@ -278,15 +299,25 @@ export function BridgeView({
           <div className="inner-tile">
             <div className="card-head">
               <span style={{ fontWeight: 650, fontSize: 13.5 }}>5 小时滚动限额</span>
-              {quota.five_hour.enabled ? (
-                <span className="badge accent tabular">
-                  {quota.five_hour.used_percent !== null ? `已用 ${quota.five_hour.used_percent}%` : '未同步百分比'}
-                </span>
-              ) : (
-                <span className="badge ok">
-                  <InfinityIcon size={13} /> 无 5 小时限制
-                </span>
-              )}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {quota.five_hour.enabled && fiveHourStaleHint && (
+                  <span
+                    className="badge warn tabular"
+                    title="该窗口采样时间早于整体额度同步时间，可能尚未被最新落盘刷新"
+                  >
+                    窗口采样 · {fiveHourStaleHint}
+                  </span>
+                )}
+                {quota.five_hour.enabled ? (
+                  <span className="badge accent tabular">
+                    {quota.five_hour.used_percent !== null ? `已用 ${quota.five_hour.used_percent}%` : '未同步百分比'}
+                  </span>
+                ) : (
+                  <span className="badge ok">
+                    <InfinityIcon size={13} /> 无 5 小时限制
+                  </span>
+                )}
+              </span>
             </div>
 
             {quota.five_hour.enabled ? (
@@ -325,15 +356,25 @@ export function BridgeView({
           <div className="inner-tile">
             <div className="card-head">
               <span style={{ fontWeight: 650, fontSize: 13.5 }}>每周总额度（7 天）</span>
-              {quota.weekly.enabled ? (
-                <span className="badge info tabular">
-                  {quota.weekly.used_percent !== null ? `已用 ${quota.weekly.used_percent}%` : '未同步百分比'}
-                </span>
-              ) : (
-                <span className="badge ok">
-                  <InfinityIcon size={13} /> 未启用周限制
-                </span>
-              )}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {quota.weekly.enabled && weeklyStaleHint && (
+                  <span
+                    className="badge warn tabular"
+                    title="该窗口采样时间早于整体额度同步时间，可能尚未被最新落盘刷新"
+                  >
+                    窗口采样 · {weeklyStaleHint}
+                  </span>
+                )}
+                {quota.weekly.enabled ? (
+                  <span className="badge info tabular">
+                    {quota.weekly.used_percent !== null ? `已用 ${quota.weekly.used_percent}%` : '未同步百分比'}
+                  </span>
+                ) : (
+                  <span className="badge ok">
+                    <InfinityIcon size={13} /> 未启用周限制
+                  </span>
+                )}
+              </span>
             </div>
 
             {quota.weekly.enabled ? (
@@ -397,12 +438,21 @@ export function BridgeView({
             <div className="card-title">
               <Activity size={17} color="var(--accent)" />
               <span>VMBus 守护进程与登录态</span>
+              {daemonBusy && (
+                <span
+                  className="badge warn"
+                  title="有桥接任务正在执行，完成后才可重启守护"
+                >
+                  任务执行中{bridge.active_job_stage ? ` · ${bridge.active_job_stage}` : ''}
+                </span>
+              )}
             </div>
             <button
               type="button"
               className="btn btn-sm"
               onClick={onRestartDaemon}
-              disabled={pendingAction === 'bridge_restart_daemon'}
+              disabled={pendingAction === 'bridge_restart_daemon' || daemonBusy || isSwitchingProfile}
+              title={daemonBusy ? '有桥接任务正在执行，完成后才可重启守护' : '重启 VMBus 桥接守护进程'}
             >
               <RotateCcw size={13} className={pendingAction === 'bridge_restart_daemon' ? 'spin' : undefined} />
               <span>重启守护</span>
@@ -467,7 +517,7 @@ export function BridgeView({
                 type="button"
                 className="btn btn-sm btn-danger"
                 onClick={onResetBreaker}
-                disabled={pendingAction === 'bridge_reset_breaker'}
+                disabled={pendingAction === 'bridge_reset_breaker' || isSwitchingProfile}
               >
                 <RotateCcw size={13} /> 复位熔断器
               </button>
@@ -558,7 +608,7 @@ export function BridgeView({
               <button
                 type="button"
                 className="btn btn-sm btn-danger-solid"
-                disabled={pendingAction === 'bridge_reset_breaker'}
+                disabled={pendingAction === 'bridge_reset_breaker' || isSwitchingProfile}
                 onClick={() => {
                   setShowBreakerDetail(false);
                   onResetBreaker();
@@ -586,6 +636,7 @@ export function BridgeView({
               className={`btn btn-sm btn-danger ${confirmClearAll ? 'btn-active-danger' : ''}`}
               aria-expanded={confirmClearAll}
               aria-haspopup="dialog"
+              disabled={isSwitchingProfile}
               onClick={() => setConfirmClearAll((v) => !v)}
             >
               <Trash2 size={13} /> 清空全部会话
@@ -606,6 +657,7 @@ export function BridgeView({
           align="end"
           placement="top"
           width={272}
+          disabled={isSwitchingProfile}
         />
 
         {bridge.sessions.length === 0 ? (
@@ -633,7 +685,7 @@ export function BridgeView({
                   type="button"
                   className="btn btn-sm"
                   onClick={() => onResetSession(s.slug)}
-                  disabled={pendingAction === `session:${s.slug}`}
+                  disabled={pendingAction === `session:${s.slug}` || isSwitchingProfile}
                 >
                   重置
                 </button>

@@ -96,30 +96,39 @@ class BridgeAdapterTests(unittest.TestCase):
             self.adapter.update_effort("max", old["effort_revision"])
         self.assertEqual(read_json(protected)["policy"]["default_effort"], "high")
 
-    def test_refresh_exits_on_each_status_signature_change(self):
+    def test_refresh_waits_for_matching_ack_and_ignores_ordinary_heartbeat_or_unacked_sampled_at(self):
         self.config["status_file"] = "daemon/status.json"
-        for changed in ("mtime", "updated_at", "sampled_at"):
-            with self.subTest(changed=changed):
-                official = {"sampled_at": self.now - 60, "five_hour": {"used_percent": 12}}
-                status = {"updated_at": iso_utc(self.now - 30), "official_usage": official}
-                status_path = self.put("status_file", status)
-                before = status_path.stat()
+        req_stamp = iso_utc(self.now)
 
-                def update_status():
-                    self.assertEqual(set(read_json(self.refresh_request)), {"requested_at"})
-                    official["five_hour"]["used_percent"] = 34
-                    if changed == "updated_at":
-                        status["updated_at"] = iso_utc(self.now)
-                    if changed == "sampled_at":
-                        official["sampled_at"] = self.now
-                    atomic_json(status_path, status)
-                    mtime_ns = before.st_mtime_ns + (1_000_000_000 if changed == "mtime" else 0)
-                    utime(status_path, ns=(before.st_atime_ns, mtime_ns))
+        # 1. Ordinary heartbeat OR newer sampled_at WITHOUT matching quota_refresh_ack must NOT return "sampled"!
+        official = {"sampled_at": self.now + 10, "five_hour": {"used_percent": 12}}
+        status = {"updated_at": iso_utc(self.now - 30), "official_usage": official}
+        status_path = self.put("status_file", status)
+        before = status_path.stat()
 
-                snapshot, delays = self.refresh_with_poll(update_status)
-                self.assertEqual(delays, [0.15])
-                self.assertEqual(snapshot["quota"]["five_hour"]["used_percent"], 34)
-                self.assertTrue(self.refresh_request.exists())
+        def heartbeat_only():
+            self.assertEqual(set(read_json(self.refresh_request)), {"requested_at"})
+            status["updated_at"] = iso_utc(self.now)
+            atomic_json(status_path, status)
+            utime(status_path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+
+        with patch("backend.adapters.bridge.iso_utc", return_value=req_stamp):
+            snapshot, delays = self.refresh_with_poll(heartbeat_only, timeout_sec=0.4)
+        self.assertEqual(len(delays), 3)
+        self.assertEqual(snapshot["quota_refresh_state"], "timeout")
+
+        # 2. Matching requested_at with missing/invalid state resolves to "failed", never defaulting to "sampled"!
+        def invalid_ack_state():
+            req = read_json(self.refresh_request)
+            atomic_json(status_path, {
+                "updated_at": iso_utc(self.now + 1),
+                "quota_refresh_ack": {"requested_at": req["requested_at"], "state": "bogus"},
+            })
+
+        with patch("backend.adapters.bridge.iso_utc", return_value=req_stamp):
+            snapshot, delays = self.refresh_with_poll(invalid_ack_state)
+        self.assertEqual(delays, [0.15])
+        self.assertEqual(snapshot["quota_refresh_state"], "failed")
 
     def test_refresh_waits_for_status_after_daemon_consumes_trigger(self):
         def update():
@@ -128,11 +137,15 @@ class BridgeAdapterTests(unittest.TestCase):
                 self.assertEqual(request["requested_at"], iso_utc(self.now))
                 self.refresh_request.unlink()
             else:
-                self.put("status_file", {"official_usage": {"five_hour": {"used_percent": 34}}})
+                self.put("status_file", {
+                    "quota_refresh_ack": {"requested_at": iso_utc(self.now), "state": "sampled"},
+                    "official_usage": {"five_hour": {"used_percent": 34}},
+                })
 
         with patch("backend.adapters.bridge.iso_utc", return_value=iso_utc(self.now)):
             snapshot, delays = self.refresh_with_poll(update)
         self.assertEqual(delays, [0.15, 0.15])
+        self.assertEqual(snapshot["quota_refresh_state"], "sampled")
         self.assertEqual(snapshot["quota"]["five_hour"]["used_percent"], 34)
         self.assertFalse(self.refresh_request.exists())
 
@@ -145,7 +158,8 @@ class BridgeAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(delays[-1], 0.1)
         self.assertAlmostEqual(sum(delays), 0.4)
         self.assertTrue(snapshot["daemon_stale"])
-        self.assertEqual(snapshot, self.adapter.snapshot())
+        self.assertEqual(snapshot["quota_refresh_state"], "timeout")
+        self.assertEqual({k: v for k, v in snapshot.items() if k != "quota_refresh_state"}, self.adapter.snapshot())
         self.assertEqual(snapshot["quota"]["five_hour"]["used_percent"], 9)
         self.assertFalse(self.refresh_request.exists())
         self.assertEqual(list(self.base.rglob("*.tmp")), [])
@@ -154,7 +168,8 @@ class BridgeAdapterTests(unittest.TestCase):
         snapshot, delays = self.refresh_with_poll(timeout_sec=0)
         self.assertEqual(delays, [])
         self.assertTrue(self.refresh_request.exists())
-        self.assertEqual(snapshot, self.adapter.snapshot())
+        self.assertEqual(snapshot["quota_refresh_state"], "timeout")
+        self.assertEqual({k: v for k, v in snapshot.items() if k != "quota_refresh_state"}, self.adapter.snapshot())
 
     def test_refresh_rejects_disabled_bridge(self):
         self.config["enabled"] = False
@@ -410,7 +425,7 @@ class BridgeAdapterTests(unittest.TestCase):
     def test_real_sharing_retries_write_and_keeps_only_last_good_input_on_read(self):
         import _winapi
 
-        heartbeat = iso_utc(self.now - 55)
+        heartbeat = iso_utc(self.now - 85)
         status = self.put("status_file", {"heartbeat_at": heartbeat, "queues": {"queued": 2}})
         self.put("call_history_file", {"calls": [{"ts": self.now - 30}]})
         self.assertTrue(self.adapter.snapshot()["daemon_healthy"])
@@ -427,7 +442,7 @@ class BridgeAdapterTests(unittest.TestCase):
                 snapshot = self.adapter.snapshot()
             self.assertEqual([call.args[0] for call in delay.call_args_list], [0.02, 0.03, 0.04, 0.05])
             self.assertTrue(snapshot["daemon_stale"])
-            self.assertEqual(snapshot["heartbeat_age_sec"], 61)
+            self.assertEqual(snapshot["heartbeat_age_sec"], 91)
             self.assertEqual(snapshot["queues"]["queued"], 3)
             self.assertEqual(snapshot["quota"]["five_hour"]["calls_count"], 2)
         finally:
@@ -604,3 +619,213 @@ class BridgeAdapterTests(unittest.TestCase):
         self.put("status_file", {"local_guard": {"cooldown_min_sec": 5, "cooldown_max_sec": 20}})
         explicit = self.adapter.snapshot()["quota"]["local_guard"]
         self.assertEqual((explicit["cooldown_min_sec"], explicit["cooldown_max_sec"]), (5, 20))
+
+    def test_heartbeat_stale_at_90s_and_active_job_fields_and_blocked_until_fallback(self):
+        self.put("status_file", {
+            "heartbeat_at": self.now - 75,
+            "active_job_id": "job-123",
+            "active_job_stage": "running",
+        })
+        self.put("circuit_breaker_file", {"tripped": True, "blocked_until": self.now + 120})
+        snap = self.adapter.snapshot()
+        self.assertFalse(snap["daemon_stale"])
+        self.assertTrue(snap["daemon_healthy"])
+        self.assertEqual(snap["active_job_id"], "job-123")
+        self.assertEqual(snap["active_job_stage"], "running")
+        self.assertTrue(snap["circuit_breaker"]["tripped"])
+        self.assertEqual(snap["circuit_breaker"]["until"], iso_utc(self.now + 120))
+
+        self.put("status_file", {"heartbeat_at": self.now - 91, "active_job_id": 123, "active_job_stage": ""})
+        stale = self.adapter.snapshot()
+        self.assertTrue(stale["daemon_stale"])
+        self.assertIsNone(stale["active_job_id"])
+        self.assertIsNone(stale["active_job_stage"])
+
+    def test_project_slug_named_sessions_is_not_swallowed_as_wrapper_and_reset_uses_transition_lock(self):
+        sid_sessions = "00000000-0000-4000-8000-000000000011"
+        sid_other = "00000000-0000-4000-8000-000000000022"
+        path = self.put("sessions_file", {
+            "sessions": {"session_id": sid_sessions, "updated_at": iso_utc(self.now)},
+            "other": {"session_id": sid_other, "updated_at": iso_utc(self.now)},
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"sessions": sid_sessions, "other": sid_other})
+
+        lock_path = path.parent / "client.transition.lock"
+        self.adapter.reset_session("sessions")
+        self.assertTrue(lock_path.is_file())
+        self.assertEqual(set(read_json(path)), {"other"})
+
+        # B09: In a schema_version wrapper containing BOTH project "id" (a dict!) and project "sessions",
+        # checking UUID value rather than `"id" in raw["sessions"]` keeps raw as a wrapper and returns both rows!
+        sid_id = "00000000-0000-4000-8000-000000000033"
+        path = self.put("sessions_file", {
+            "schema_version": 1,
+            "sessions": {
+                "id": {"session_id": sid_id, "updated_at": iso_utc(self.now)},
+                "sessions": {"session_id": sid_sessions, "updated_at": iso_utc(self.now)},
+            },
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"id": sid_id, "sessions": sid_sessions})
+
+        # Even without schema_version, a wrapper holding project "id": {"session_id": uuid} or bare UUID is NOT mistaken for flat!
+        path = self.put("sessions_file", {
+            "sessions": {"id": sid_id},
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"id": sid_id})
+        self.adapter.reset_session("id")
+        self.assertEqual(read_json(path), {"schema_version": 1, "sessions": {}})
+
+        # Flat map containing project slugs literally named "schema_version" (a dict!) and "sessions" (a dict!):
+        sid_schema = "00000000-0000-4000-8000-000000000044"
+        path = self.put("sessions_file", {
+            "schema_version": {"session_id": sid_schema, "updated_at": iso_utc(self.now)},
+            "sessions": {"session_id": sid_sessions, "updated_at": iso_utc(self.now)},
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"schema_version": sid_schema, "sessions": sid_sessions})
+
+        # Single flat project literally named "sessions" with no siblings:
+        path = self.put("sessions_file", {
+            "sessions": {"session_id": sid_sessions, "updated_at": iso_utc(self.now)},
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"sessions": sid_sessions})
+
+        # Flat map containing project slug literally named "version" (a dict, NOT int!) alongside "sessions":
+        sid_ver = "00000000-0000-4000-8000-000000000055"
+        path = self.put("sessions_file", {
+            "version": {"session_id": sid_ver, "updated_at": iso_utc(self.now)},
+            "sessions": {"session_id": sid_sessions, "updated_at": iso_utc(self.now)},
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"version": sid_ver, "sessions": sid_sessions})
+
+        # Deleting a sibling from flat {"sessions": {"session_id": uuid1, "id": uuid1}, "other": {"session_id": uuid2}, "updated_at": ...}
+        # upgrades to canonical {"schema_version": 1, "sessions": ...} while dropping non-session "updated_at"!
+        path = self.put("sessions_file", {
+            "sessions": {"session_id": f"  {sid_sessions}  ", "id": sid_sessions, "updated_at": iso_utc(self.now)},
+            "other": {"session_id": sid_other, "updated_at": iso_utc(self.now)},
+            "updated_at": iso_utc(self.now),
+        })
+        self.adapter.reset_session("other")
+        saved = read_json(path)
+        self.assertEqual(saved["schema_version"], 1)
+        self.assertNotIn("updated_at", saved["sessions"])
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"sessions": sid_sessions})
+        self.adapter.reset_session("sessions")
+        self.assertEqual(read_json(path), {"schema_version": 1, "sessions": {}})
+
+        # Whitespace-padded UUID session_ids match mcp_server.py: snapshot() strips session_id and
+        # reset_session("other") preserves "padded" untouched!
+        sid_padded = "00000000-0000-4000-8000-000000000088"
+        path = self.put("sessions_file", {
+            "padded": {"session_id": f"  {sid_padded}  ", "updated_at": iso_utc(self.now)},
+            "other": {"session_id": sid_other, "updated_at": iso_utc(self.now)},
+        })
+        rows = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows, {"padded": sid_padded, "other": sid_other})
+        self.adapter.reset_session("other")
+        disk_padded = read_json(path)
+        self.assertIn("padded", disk_padded)
+        self.assertNotIn("other", disk_padded)
+        rows_after = {row["slug"]: row["session_id"] for row in self.adapter.snapshot()["sessions"]}
+        self.assertEqual(rows_after, {"padded": sid_padded})
+
+        # Valid sibling project slugs like "tokenizer" or "cookie-parser" MUST remain intact on disk
+        # when resetting another project in a flat map (and during wrapper upgrade)!
+        sid_tok = "00000000-0000-4000-8000-000000000066"
+        sid_cookie = "00000000-0000-4000-8000-000000000077"
+        path = self.put("sessions_file", {
+            "tokenizer": {"session_id": sid_tok, "updated_at": iso_utc(self.now)},
+            "cookie-parser": {"session_id": sid_cookie, "updated_at": iso_utc(self.now)},
+            "other": {"session_id": sid_other, "updated_at": iso_utc(self.now)},
+        })
+        self.adapter.reset_session("other")
+        disk_after = read_json(path)
+        self.assertEqual(set(disk_after), {"tokenizer", "cookie-parser"})
+        self.assertEqual(disk_after["tokenizer"]["session_id"], sid_tok)
+        self.assertEqual(disk_after["cookie-parser"]["session_id"], sid_cookie)
+
+    def test_hold_restart_guard_maps_lock_contention_and_permission_error_to_action_busy(self):
+        self.put("status_file", {"heartbeat_at": self.now - 200, "queues": {"queued": 0, "running": 0, "completed": 0}})
+        state_dir = (self.base / self.config["root_dir"] / self.config["status_file"]).parent
+
+        # 1. Lock contention inside `with lock_cm:` (__enter__ raising BackendError("CONFIG_CONFLICT")) -> ACTION_BUSY
+        with self.adapter._lock_state_transition(state_dir):
+            with patch("backend.adapters.bridge.monotonic", side_effect=(0.0, 3.0)):
+                with self.assertRaises(BackendError) as busy_lock:
+                    with self.adapter.hold_restart_guard():
+                        pass
+        self.assertEqual(busy_lock.exception.code, "ACTION_BUSY")
+
+        # 2. PermissionError during lock entry -> ACTION_BUSY (never INTERNAL_ERROR)
+        from contextlib import contextmanager
+
+        @contextmanager
+        def denied_lock(_dir):
+            raise PermissionError("lock file access denied")
+            yield
+
+        with patch.object(self.adapter, "_lock_state_transition", side_effect=denied_lock):
+            with self.assertRaises(BackendError) as busy_perm:
+                with self.adapter.hold_restart_guard():
+                    pass
+        self.assertEqual(busy_perm.exception.code, "ACTION_BUSY")
+
+        # 2b. PermissionError from Path.lstat on state_dir inside _state_path("status_file") -> ACTION_BUSY (never CONFIG_INVALID)
+        orig_lstat = Path.lstat
+        with patch.object(
+            Path, "lstat", autospec=True,
+            side_effect=lambda p: (_ for _ in ()).throw(PermissionError("Access denied")) if p == state_dir else orig_lstat(p),
+        ):
+            with self.assertRaises(BackendError) as busy_lstat:
+                with self.adapter.hold_restart_guard():
+                    pass
+        self.assertEqual(busy_lstat.exception.code, "ACTION_BUSY")
+
+        # 2c. Disabled bridge still raises CONFIG_INVALID before entering try
+        with patch.dict(self.config, {"enabled": False}):
+            with self.assertRaises(BackendError) as disabled_err:
+                with self.adapter.hold_restart_guard():
+                    pass
+        self.assertEqual(disabled_err.exception.code, "CONFIG_INVALID")
+
+        # 3. Exception raised by caller body inside `yield` (e.g. restart_task COMMAND_FAILED) is NOT swallowed as ACTION_BUSY!
+        with self.assertRaises(BackendError) as cmd_err:
+            with self.adapter.hold_restart_guard() as recheck:
+                recheck()
+                raise BackendError("COMMAND_FAILED", "Task scheduler failure")
+        self.assertEqual(cmd_err.exception.code, "COMMAND_FAILED")
+
+    def test_per_window_sampled_at_and_quota_refresh_ack_matching(self):
+        five_ts = self.now - 900
+        week_ts = self.now - 30
+        self.put("status_file", {
+            "official_usage": {
+                "sampled_at": week_ts,
+                "five_hour": {"used_percent": 42, "sampled_at": five_ts},
+                "weekly": {"used_percent": 15, "sampled_at": week_ts},
+            },
+        })
+        quota = self.adapter.snapshot()["quota"]
+        self.assertEqual(quota["five_hour"]["sampled_at"], iso_utc(five_ts))
+        self.assertEqual(quota["weekly"]["sampled_at"], iso_utc(week_ts))
+
+        for ack_state in ("sampled", "deferred", "failed"):
+            with self.subTest(ack_state=ack_state):
+                req_time = iso_utc(self.now)
+
+                def write_ack():
+                    req = read_json(self.refresh_request)
+                    self.put("status_file", {
+                        "updated_at": iso_utc(self.now),
+                        "quota_refresh_ack": {"requested_at": req["requested_at"], "state": ack_state},
+                    })
+
+                with patch("backend.adapters.bridge.iso_utc", return_value=req_time):
+                    result, _ = self.refresh_with_poll(write_ack)
+                self.assertEqual(result["quota_refresh_state"], ack_state)

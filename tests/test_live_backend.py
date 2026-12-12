@@ -109,10 +109,13 @@ class LiveBackendTests(unittest.TestCase):
             (api.save_config, {"ui": {"theme": "dark"}}),
             (api.window_fullscreen, {"fullscreen": True}),
             (api.update_rdp_layout, {"visible": True}),
+            (api.vm_connect, {}),
+            (api.network_verify, {}),
         ):
             self.assertEqual(method({**payload, "expected_snapshot_epoch": old_epoch})["error"]["code"], "PROFILE_CHANGED")
+            self.assertEqual(method(payload)["error"]["code"], "PROFILE_CHANGED")
         with patch("backend.live_backend.HyperVAdapter.power") as power, patch("backend.live_backend.tcp_open", return_value=True):
-            self.assertTrue(api.vm_connect()["ok"])
+            self.assertTrue(api.vm_connect({"expected_snapshot_epoch": fresh["snapshot_epoch"]})["ok"])
         power.assert_called_once_with("start")
         self.assertEqual(dock.connect.call_args.args[0]["vm_id"], second_id)
         self.assertEqual(backend.snapshot()["vm"]["rdp_state"], "connected")
@@ -276,11 +279,15 @@ class LiveBackendTests(unittest.TestCase):
         def daemon_refresh(_delay):
             self.assertFalse(backend._blocks["bridge"].locked())
             self.assertTrue(request_path.exists())
-            atomic_json(status_path, {"official_usage": {
-                "sampled_at": sampled_at,
-                "source_kind": "claude_local_cache",
-                "five_hour": {"used_percentage": 26},
-            }})
+            req = read_json(request_path)
+            atomic_json(status_path, {
+                "quota_refresh_ack": {"requested_at": req["requested_at"], "state": "sampled"},
+                "official_usage": {
+                    "sampled_at": sampled_at,
+                    "source_kind": "claude_local_cache",
+                    "five_hour": {"used_percentage": 26},
+                },
+            })
 
         with (
             patch.object(backend, "_action_lock", None),
@@ -298,7 +305,7 @@ class LiveBackendTests(unittest.TestCase):
         bridge["quota"]["five_hour"]["used_percent"] = 99
         self.assertEqual(backend.snapshot()["bridge"]["quota"]["five_hour"]["used_percent"], 26)
 
-    def test_bridge_actions_take_action_lock_before_bridge_lock(self):
+    def test_bridge_lock_acquired_before_action_lock_in_plan_settings(self):
         backend = LiveBackend(self.store, dock=Mock())
         backend.close()
         action_lock = Lock()
@@ -680,7 +687,11 @@ class LiveBackendTests(unittest.TestCase):
             release.wait(2)
             adapter = backend._bridge_adapter
             status = adapter.root / adapter.config["status_file"]
-            atomic_json(status, {"official_usage": {"sampled_at": iso_utc(), "five_hour": {"used_percent": 27}}})
+            req = read_json(status.parent / "quota_refresh_request.json")
+            atomic_json(status, {
+                "quota_refresh_ack": {"requested_at": req["requested_at"], "state": "sampled"},
+                "official_usage": {"sampled_at": iso_utc(), "five_hour": {"used_percent": 27}},
+            })
 
         with patch("backend.live_backend.sleep", side_effect=acknowledge):
             concurrent = Thread(target=lambda: results.append(backend.bridge_refresh_quota()), daemon=True)
@@ -740,7 +751,7 @@ class LiveBackendTests(unittest.TestCase):
         now = int(time())
         status = adapter.root / adapter.config["status_file"]
         atomic_json(status, {
-            "heartbeat_at": iso_utc(now - 55), "queues": {"queued": 3},
+            "heartbeat_at": iso_utc(now - 85), "queues": {"queued": 3},
             "local_guard": {"cooldown_until": iso_utc(now + 4)},
         })
         backend._bridge_action(lambda _: None)
@@ -770,7 +781,7 @@ class LiveBackendTests(unittest.TestCase):
         config = backend._config
         adapter = backend._bridge_adapter
         atomic_json(adapter.root / adapter.config["status_file"], {
-            "heartbeat_at": iso_utc(now - 54),
+            "heartbeat_at": iso_utc(now - 84),
             "local_guard": {"cooldown_until": iso_utc(now + 5)},
         })
         backend._publish("bridge", adapter.snapshot(), 0, bridge_adapter=adapter)
@@ -916,3 +927,234 @@ class LiveBackendTests(unittest.TestCase):
             })
         self.assertTrue(created["ok"], created)
         self.assertEqual([p["id"] for p in created["data"]["profiles"]], ["default", "second"])
+
+    def test_expected_snapshot_epoch_fencing_and_forbid_mixed_bound_effort_and_plan_save(self):
+        path = self.base / "bridge.config.local.json"
+        atomic_json(path, {"policy": {"default_effort": "low"}})
+        self.store.save({"bridge": {"enabled": True, "config_path": path.name, "daemon_task_name": "FixtureDaemon"}})
+        backend = self.backend_with_manual_sampling()
+        api = BackendAPI(backend)
+        epoch = api.get_snapshot()["data"]["snapshot_epoch"]
+
+        # Stale epoch rejected before calling any external adapter
+        with (
+            patch("backend.live_backend.HyperVAdapter.power", side_effect=AssertionError("Must not run")),
+            patch("backend.live_backend.restart_task", side_effect=AssertionError("Must not run")),
+            patch("backend.live_backend.EgressAdapter.probe", side_effect=AssertionError("Must not run")),
+        ):
+            for method, payload in (
+                (api.vm_connect, {}),
+                (api.vm_disconnect, {}),
+                (api.vm_power, {"action": "start"}),
+                (api.vm_apply_memory_preset, {"preset_id": "balanced", "allow_restart": True}),
+                (api.vm_toggle_clipboard, {"enabled": False}),
+                (api.network_verify, {}),
+                (api.network_restart_gateway, {}),
+                (api.service_action, {"id": "example-service", "action": "inspect"}),
+                (api.bridge_reset_breaker, {}),
+                (api.bridge_reset_session, {"slug": "*"}),
+                (api.bridge_restart_daemon, {}),
+                (api.bridge_refresh_quota, {}),
+                (api.bridge_update_plan_settings, {"default_effort": "high", "effort_revision": "rev"}),
+            ):
+                with self.subTest(method=method.__name__):
+                    res = method({**payload, "expected_snapshot_epoch": "stale"})
+                    self.assertEqual(res["error"]["code"], "PROFILE_CHANGED")
+
+        # A05: Mixed bound-effort + Studio plan save in one call is explicitly forbidden (CONFIG_INVALID)
+        cursor = backend._refresh_bridge(backend._config, self.base)
+        _, studio_path, _ = self.store.current()
+        before_studio = studio_path.read_bytes()
+        failed = api.bridge_update_plan_settings({
+            "plan_label": "New Plan",
+            "has_five_hour_limit": True,
+            "has_weekly_limit": True,
+            "has_weekly_opus_limit": False,
+            "default_effort": "high",
+            "effort_revision": cursor["effort_revision"],
+            "expected_snapshot_epoch": epoch,
+        })
+        self.assertEqual(failed["error"]["code"], "CONFIG_INVALID")
+        self.assertEqual(read_json(path)["policy"]["default_effort"], "low")
+        self.assertEqual(studio_path.read_bytes(), before_studio)
+
+    def test_bridge_restart_daemon_rejects_busy_running_job_or_running_dir_descriptor_unless_forced(self):
+        self.store.save({"bridge": {"enabled": True, "daemon_task_name": "FixtureDaemon"}})
+        backend = self.backend_with_manual_sampling()
+        api = BackendAPI(backend)
+        status_path = backend._bridge_adapter.root / backend._bridge_adapter.config["status_file"]
+        atomic_json(status_path, {
+            "heartbeat_at": iso_utc(),
+            "active_job_id": "job-42",
+            "active_job_stage": "running",
+            "queues": {"queued": 0, "running": 1, "completed": 0},
+        })
+        with patch("backend.live_backend.restart_task") as restart:
+            busy = api.bridge_restart_daemon({})
+            self.assertEqual(busy["error"]["code"], "ACTION_BUSY")
+            restart.assert_not_called()
+
+            # Even when heartbeat is >90s stale and status.json shows 0 running, an active
+            # jobs/running/*.json descriptor on disk MUST block unforced restart!
+            atomic_json(status_path, {
+                "heartbeat_at": iso_utc(time() - 300),
+                "queues": {"queued": 0, "running": 0, "completed": 0},
+            })
+            running_job = backend._bridge_adapter.root / "jobs" / "running" / "job-coldboot.json"
+            atomic_json(running_job, {"job_id": "job-coldboot"})
+            busy_stale = api.bridge_restart_daemon({})
+            self.assertEqual(busy_stale["error"]["code"], "ACTION_BUSY")
+            restart.assert_not_called()
+
+            forced = api.bridge_restart_daemon({"force": True})
+            self.assertTrue(forced["ok"], forced)
+            restart.assert_called_once_with("FixtureDaemon")
+
+            running_job.unlink()
+
+            # B05: Active client.lock owned by a live PID, jobs/queued/*.json, or OSError on running dir
+            # must all fail closed with ACTION_BUSY while holding client.transition.lock!
+            queued_job = backend._bridge_adapter.root / "jobs" / "queued" / "job-queued.json"
+            atomic_json(queued_job, {"job_id": "job-queued"})
+            self.assertEqual(api.bridge_restart_daemon({})["error"]["code"], "ACTION_BUSY")
+            queued_job.unlink()
+
+            import os as _os
+            client_lock = status_path.parent / "client.lock"
+            atomic_json(client_lock, {"pid": _os.getpid()})
+            self.assertEqual(api.bridge_restart_daemon({})["error"]["code"], "ACTION_BUSY")
+            client_lock.unlink()
+
+            running_dir = backend._bridge_adapter.root / "jobs" / "running"
+            orig_iterdir = Path.iterdir
+            with patch.object(
+                Path, "iterdir", autospec=True,
+                side_effect=lambda p: (_ for _ in ()).throw(PermissionError("denied")) if p == running_dir else orig_iterdir(p),
+            ):
+                self.assertEqual(api.bridge_restart_daemon({})["error"]["code"], "ACTION_BUSY")
+
+            # Verify lock contention / PermissionError via BackendAPI also returns ACTION_BUSY (never CONFIG_CONFLICT or INTERNAL_ERROR)
+            with backend._bridge_adapter._lock_state_transition(status_path.parent):
+                with patch("backend.adapters.bridge.monotonic", side_effect=(0.0, 3.0)):
+                    self.assertEqual(api.bridge_restart_daemon({})["error"]["code"], "ACTION_BUSY")
+
+            # Verify client.transition.lock is actively held DURING restart_task(...)!
+            transition_lock = status_path.parent / "client.transition.lock"
+            lock_observed_held = []
+
+            def assert_transition_lock_held(_task_name):
+                with self.assertRaises(BackendError) as conflict:
+                    with patch("backend.adapters.bridge.monotonic", side_effect=(0.0, 3.0)):
+                        with backend._bridge_adapter._lock_state_transition(status_path.parent):
+                            pass
+                self.assertEqual(conflict.exception.code, "CONFIG_CONFLICT")
+                self.assertTrue(transition_lock.is_file())
+                lock_observed_held.append(True)
+
+            restart.reset_mock()
+            restart.side_effect = assert_transition_lock_held
+            idle_stale = api.bridge_restart_daemon({})
+            self.assertTrue(idle_stale["ok"], idle_stale)
+            self.assertEqual(lock_observed_held, [True])
+            restart.assert_called_once_with("FixtureDaemon")
+
+    def test_gateway_telemetry_enforces_route_vm_id_guid_match(self):
+        vm_one = "00000000-0000-4000-8000-000000000001"
+        vm_two = "00000000-0000-4000-8000-000000000002"
+        self.store.save({"vm": {"vm_id": vm_one}})
+        backend = self.backend_with_manual_sampling(trace=True)
+        adapter = EgressAdapter(backend._config["network"], self.base)
+        endpoints = [
+            {"host": port["host"], "port": port["port"]}
+            for port in adapter.config["probe_ports"] if port["id"] in ("socks", "vm_relay")
+        ]
+        path = self.base / "gateway.json"
+        atomic_json(path, {
+            "State": "Online", "ExitIP": "203.0.113.42", "Country": "GB", "Time": iso_utc(),
+            "Generation": 1, "Route": {"VmId": f"{{{vm_two.upper()}}}", "ProbePorts": endpoints},
+        })
+        with patch("backend.adapters.egress.tcp_open", return_value=True), patch(
+            "backend.adapters.egress.fetch_trace", return_value={},
+        ):
+            self.sample_network(backend, adapter)
+            self.assertFalse(backend.snapshot()["network"]["exit_verified"])
+
+            atomic_json(path, {
+                "State": "Online", "ExitIP": "203.0.113.42", "Country": "GB", "Time": iso_utc(),
+                "Generation": 2, "Route": {"VmId": f"{{{vm_one.upper()}}}", "ProbePorts": endpoints},
+            })
+            self.sample_network(backend, adapter)
+            self.assertTrue(backend.snapshot()["network"]["exit_verified"])
+
+    def test_audit_cancel_fences_audit_id_and_cosmetic_ui_save_skips_inventory_and_tray_summary_skips_sessions(self):
+        first_id = "00000000-0000-4000-8000-000000000001"
+        second_id = "00000000-0000-4000-8000-000000000002"
+        self.store.save({"vm": {"vm_id": first_id, "credential_ref": "first.xml"}, "bridge": {"enabled": True}})
+        self.store.catalog_edit("migrate", 0)
+        self.store.catalog_edit("update", 1, key="default", confirm_binding=True, patch={
+            "account_label": "First",
+            "bridge": {"enabled": False},
+            "identity": {"static_mac": "020000000001", "guest_computer_name": "DESKTOP-AAAAAAA", "guest_username": "UserA"},
+        })
+        self.store.catalog_edit("create", 2, key="second", patch={
+            "account_label": "Second", "profile_name": "Second",
+            "vm": {"vm_id": second_id, "vm_name": "Second VM", "credential_ref": "second.xml", "rdp": {"port": 13390}},
+            "identity": {"static_mac": "020000000002", "guest_computer_name": "DESKTOP-BBBBBBB", "guest_username": "UserB"},
+            "network": {"probe_ports": []},
+            "bridge": {"enabled": False},
+        })
+        inventory = [
+            {"vm_id": first_id, "vm_name": "Example VM", "static_macs": ["020000000001"]},
+            {"vm_id": second_id, "vm_name": "Second VM", "static_macs": ["020000000002"]},
+        ]
+        with patch("backend.live_backend.HyperVAdapter.inventory", return_value=inventory) as inv_mock:
+            backend = self.backend_with_manual_sampling()
+            self.assertEqual(inv_mock.call_count, 1)
+            api = BackendAPI(backend)
+            epoch = api.get_snapshot()["data"]["snapshot_epoch"]
+            saved = api.save_config({
+                "ui": {"theme": "dark"}, "sampling": {"fast_visible_sec": 5}, "expected_snapshot_epoch": epoch,
+            })
+            self.assertTrue(saved["ok"], saved)
+            # P06: UI / sampling saves must NOT re-run 6s HyperVAdapter.inventory()
+            self.assertEqual(inv_mock.call_count, 1)
+
+        # P08: tray_summary returns lightweight fields without sessions list
+        backend._bridge_sample = (
+            {**backend._config["bridge"], "enabled": True},
+            ({"heartbeat_at": iso_utc(), "guest_claude_logged_in": True}, [], {}, [{"slug": "s1", "session_id": "id1", "updated_at": ""}]),
+            None,
+        )
+        summary = backend.tray_summary()
+        self.assertNotIn("sessions", summary["bridge"])
+        self.assertTrue(summary["bridge"]["guest_claude_logged_in"])
+
+        # L01: Client-supplied audit_id + catalog cancel requires non-empty matching audit_id
+        started, release = Event(), Event()
+        responses = []
+
+        def slow_inspect(_binding, _profile, op, _installed):
+            started.set()
+            release.wait(2)
+            op.record("rdp_locks", "RDP_LOCKED")
+
+        client_audit_id = "audit_client_supplied_001"
+        req = {
+            "profile_id": "default",
+            "catalog_revision": self.store.profile_list()["catalog_revision"],
+            "audit_id": client_audit_id,
+        }
+        self.assertEqual(api.studio_run_audit({**req, "audit_id": "short"})["error"]["code"], "INVALID_PAYLOAD")
+        with patch("backend.live_backend.inspect_isolation", side_effect=slow_inspect):
+            worker = Thread(target=lambda: responses.append(api.studio_run_audit(req)), daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(1))
+            self.assertEqual(backend._audit_operation.audit_id, client_audit_id)
+            # In catalog mode, empty / omitted audit_id on cancel is rejected with CONFIG_INVALID!
+            self.assertEqual(api.studio_cancel_audit({})["error"]["code"], "CONFIG_INVALID")
+            self.assertEqual(api.studio_cancel_audit({"audit_id": "wrong_audit_id"})["data"], {"cancelled": False})
+            self.assertIsNone(backend._audit_operation.reason)
+            self.assertEqual(api.studio_cancel_audit({"audit_id": client_audit_id})["data"], {"cancelled": True})
+            release.set()
+            worker.join(1)
+        self.assertEqual(responses[0]["error"]["code"], "AUDIT_CANCELLED")

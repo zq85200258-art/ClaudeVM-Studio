@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from re import _parser as _re_parser
 import stat
 import sys
 from typing import Any, Iterable, Mapping
@@ -368,6 +369,81 @@ DENYLIST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     )),
 )
 
+_ALL_FIXED_RULE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    pattern
+    for group in (SECRETS_PATTERNS, AUP_POLICY_PATTERNS, EVASION_PATTERNS, DENYLIST_PATTERNS)
+    for _, pattern in group
+)
+_FAST_CS_RE: re.Pattern[str] = re.compile(
+    "|".join(f"(?:{p.pattern})" for p in _ALL_FIXED_RULE_PATTERNS if not (p.flags & re.IGNORECASE)),
+    re.MULTILINE,
+)
+_FAST_CI_RE: re.Pattern[str] = re.compile(
+    "|".join(f"(?:{p.pattern})" for p in _ALL_FIXED_RULE_PATTERNS if p.flags & re.IGNORECASE),
+    re.IGNORECASE | re.MULTILINE,
+)
+_WIN_KEY_PREFILTER_RE: re.Pattern[str] = re.compile(
+    r"(?:[BCDFGHJKMNPQRTVWXY2346789]{5}-){4}[BCDFGHJKMNPQRTVWXY2346789]{5}"
+)
+
+
+def _extract_mandatory_anchors(parsed: Any, *, lower: bool) -> set[str] | None:
+    """Derive literal substrings guaranteed to appear in any match of a parsed regex AST."""
+    items = list(parsed)
+    runs: list[str] = []
+    cur: list[str] = []
+    for op, av in items:
+        if op == _re_parser.LITERAL:
+            ch = chr(av).lower() if lower else chr(av)
+            cur.append(ch)
+        else:
+            if cur:
+                runs.append("".join(cur))
+                cur = []
+    if cur:
+        runs.append("".join(cur))
+    top_runs = [r for r in runs if len(r) >= 2]
+    candidates: list[set[str]] = [{max(top_runs, key=len)}] if top_runs else []
+
+    for op, av in items:
+        if op == _re_parser.SUBPATTERN:
+            sub = _extract_mandatory_anchors(av[3], lower=lower)
+            if sub:
+                candidates.append(sub)
+        elif op == _re_parser.BRANCH:
+            branch_union: set[str] | None = set()
+            for branch in av[1]:
+                sub = _extract_mandatory_anchors(branch, lower=lower)
+                if not sub:
+                    branch_union = None
+                    break
+                branch_union |= sub
+            if branch_union:
+                candidates.append(branch_union)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda s: (min(len(x) for x in s), -len(s)))
+
+
+def _compile_rule_anchors() -> tuple[
+    tuple[tuple[re.Pattern[str], tuple[str, ...] | None], ...],
+    tuple[tuple[re.Pattern[str], tuple[str, ...] | None], ...],
+]:
+    cs_list: list[tuple[re.Pattern[str], tuple[str, ...] | None]] = []
+    ci_list: list[tuple[re.Pattern[str], tuple[str, ...] | None]] = []
+    for p in _ALL_FIXED_RULE_PATTERNS:
+        is_ci = bool(p.flags & re.IGNORECASE)
+        anc = _extract_mandatory_anchors(_re_parser.parse(p.pattern, p.flags), lower=is_ci)
+        entry = (p, tuple(sorted(anc)) if anc else None)
+        if is_ci:
+            ci_list.append(entry)
+        else:
+            cs_list.append(entry)
+    return tuple(cs_list), tuple(ci_list)
+
+
+_CS_ANCHORED_RULES, _CI_ANCHORED_RULES = _compile_rule_anchors()
+
 
 GENERIC_HOST_IDENTIFIERS = frozenset({
     "user", "admin", "administrator", "root", "system", "default", "localhost", "desktop", "runner",
@@ -406,6 +482,10 @@ def build_runtime_denylist(
 def _scan_runtime_rules(
     source: str, text: str, patterns: tuple[re.Pattern[str], ...]
 ) -> list[str]:
+    if not patterns:
+        return []
+    if not any(pattern.search(text) for pattern in patterns):
+        return []
     return [
         f"{source}:L{lineno}: blocked deployment identifier (host_vm_id)"
         for lineno, line in enumerate(text.splitlines(), start=1)
@@ -448,6 +528,19 @@ def has_reparse_in_hierarchy(path: Path, stop_at: Path | None = None) -> bool:
 
 
 def _scan_ascii_bytes(source: str, data: bytes, max_reports: int = 8) -> list[str]:
+    if data.isascii():
+        bad = False
+        for ctrl in (
+            b"\x00", b"\x01", b"\x02", b"\x03", b"\x04", b"\x05", b"\x06", b"\x07", b"\x08",
+            b"\x0b", b"\x0c", b"\x0e", b"\x0f", b"\x10", b"\x11", b"\x12", b"\x13", b"\x14",
+            b"\x15", b"\x16", b"\x17", b"\x18", b"\x19", b"\x1a", b"\x1b", b"\x1c", b"\x1d",
+            b"\x1e", b"\x1f", b"\x7f",
+        ):
+            if ctrl in data:
+                bad = True
+                break
+        if not bad:
+            return []
     violations: list[str] = []
     line = 1
     col = 1
@@ -472,6 +565,19 @@ def _scan_ascii_bytes(source: str, data: bytes, max_reports: int = 8) -> list[st
 
 
 def _scan_ascii_str(source: str, text: str, max_reports: int = 8) -> list[str]:
+    if text.isascii():
+        bad = False
+        for ctrl in (
+            "\x00", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08",
+            "\x0b", "\x0c", "\x0e", "\x0f", "\x10", "\x11", "\x12", "\x13", "\x14",
+            "\x15", "\x16", "\x17", "\x18", "\x19", "\x1a", "\x1b", "\x1c", "\x1d",
+            "\x1e", "\x1f", "\x7f",
+        ):
+            if ctrl in text:
+                bad = True
+                break
+        if not bad:
+            return []
     violations: list[str] = []
     line = 1
     col = 1
@@ -497,8 +603,34 @@ def _scan_ascii_str(source: str, text: str, max_reports: int = 8) -> list[str]:
 
 
 def _scan_text_rules(source: str, text: str) -> list[str]:
+    if not text:
+        return []
+    if len(text) > 4096:
+        text_lower = text.lower()
+        cand_cs = [
+            pat
+            for pat, anc in _CS_ANCHORED_RULES
+            if (anc is None and ("-" in text and bool(_WIN_KEY_PREFILTER_RE.search(text))))
+            or (anc is not None and any(a in text for a in anc))
+        ]
+        cand_ci = [
+            pat
+            for pat, anc in _CI_ANCHORED_RULES
+            if anc is None or any(a in text_lower for a in anc)
+        ]
+        cs_hit = any(p.search(text) for p in cand_cs)
+        ci_hit = any(p.search(text) for p in cand_ci)
+    else:
+        cs_hit = bool(_FAST_CS_RE.search(text))
+        ci_hit = bool(_FAST_CI_RE.search(text))
+    if not cs_hit and not ci_hit:
+        return []
     violations: list[str] = []
     for lineno, line_text in enumerate(text.splitlines(), start=1):
+        line_cs = cs_hit and bool(_FAST_CS_RE.search(line_text))
+        line_ci = ci_hit and bool(_FAST_CI_RE.search(line_text))
+        if not line_cs and not line_ci:
+            continue
         for rule_name, pattern in SECRETS_PATTERNS:
             for _ in pattern.finditer(line_text):
                 violations.append(

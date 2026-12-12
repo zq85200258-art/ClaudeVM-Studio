@@ -972,7 +972,12 @@ class ConfigStore:
                 previous, profile = _active(self._document), _active(next_catalog)
                 topology_changed = _topology(previous) != _topology(profile)
                 enforce_pins = len(next_catalog["profiles"]) > 1
-                if verify is not None and (enforce_pins or topology_changed or self._source == self._example):
+                cosmetic_only = bool(patch) and set(patch).issubset({"ui", "sampling", "polling"})
+                if verify is not None and (
+                    (enforce_pins and not (cosmetic_only and self._source != self._example))
+                    or topology_changed
+                    or self._source == self._example
+                ):
                     verify(next_catalog, profile, enforce_pins=enforce_pins)
                 if topology_changed:
                     if next_catalog["topology_revision"] >= MAX_REVISION:

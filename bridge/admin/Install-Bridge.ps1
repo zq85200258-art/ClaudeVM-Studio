@@ -52,7 +52,13 @@ function Assert-NoReparsePath {
 }
 
 function Assert-TrustedPath {
-    param([string]$Path, [switch]$AncestorOnly, [switch]$AllowIngress, [string]$IngressParent)
+    param(
+        [string]$Path,
+        [switch]$AncestorOnly,
+        [switch]$AllowIngress,
+        [string]$IngressParent,
+        [System.Collections.Generic.HashSet[string]]$VerifiedPaths = $null
+    )
     Assert-NoReparsePath $Path
     $rights = [Security.AccessControl.FileSystemRights]
     $genericWrite = [uint32]0x10000000 -bor [uint32]0x40000000 -bor [uint32]0x02000000
@@ -66,9 +72,12 @@ function Assert-TrustedPath {
     $childProtected = $false
     while ($current) {
         $parent = [IO.Path]::GetDirectoryName($current)
+        $cacheKey = if ($null -ne $VerifiedPaths) {
+            '{0}|L={1}|AI={2}|IP={3}|CP={4}' -f $current.TrimEnd('\'), [int]$leaf, [int][bool]$AllowIngress, [string]$IngressParent, [int]$childProtected
+        } else { '' }
+        if ($null -ne $VerifiedPaths -and $VerifiedPaths.Contains($cacheKey)) { break }
         $acl = Get-Acl -LiteralPath $current
-        $trusted = @($adminSid.Value, $systemSid.Value)
-        if (-not $leaf) { $trusted += $servicingSid }
+        $trusted = @($adminSid.Value, $systemSid.Value, $servicingSid)
         if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
             throw "Untrusted path owner: $current"
         }
@@ -106,6 +115,7 @@ function Assert-TrustedPath {
                 throw "Untrusted path write or replacement rights: $current"
             }
         }
+        if ($null -ne $VerifiedPaths) { $null = $VerifiedPaths.Add($cacheKey) }
         if ($acl.AreAccessRulesProtected) { $childProtected = $true }
         $leaf = $false
         $current = $parent
@@ -259,6 +269,15 @@ public static class BridgeFileBoundary {
 
 function Initialize-FileBoundary {
     if (-not ('BridgeFileBoundary' -as [type])) {
+        if ($PSScriptRoot) {
+            $dllPath = Join-Path $PSScriptRoot 'BridgeFileBoundary.dll'
+            if ([IO.File]::Exists($dllPath)) {
+                Assert-NoReparsePath $dllPath
+                Assert-TrustedPath $dllPath
+                $null = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dllPath))
+                if ('BridgeFileBoundary' -as [type]) { return }
+            }
+        }
         Add-Type -TypeDefinition $fileBoundarySource -Language CSharp
     }
 }
@@ -280,12 +299,15 @@ function Get-CanonicalLocalPath {
 }
 
 function Assert-ProtectedTree {
-    param([string]$Root)
-    Assert-TrustedPath $Root
+    param([string]$Root, [System.Collections.Generic.HashSet[string]]$VerifiedPaths = $null)
+    if ($null -eq $VerifiedPaths) {
+        $VerifiedPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    }
+    Assert-TrustedPath $Root -VerifiedPaths $VerifiedPaths
     foreach ($item in Get-ChildItem -LiteralPath $Root -Force) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in protected tree.' }
-        if ($item.PSIsContainer) { Assert-ProtectedTree $item.FullName }
-        else { Assert-TrustedPath $item.FullName }
+        if ($item.PSIsContainer) { Assert-ProtectedTree $item.FullName -VerifiedPaths $VerifiedPaths }
+        else { Assert-TrustedPath $item.FullName -VerifiedPaths $VerifiedPaths }
     }
 }
 
@@ -305,7 +327,7 @@ function Test-Descendant {
 }
 
 function Assert-BridgeLayout {
-    param([string]$Locked, [string]$Source, [string]$Data)
+    param([string]$Locked, [string]$Source, [string]$Data, [System.Collections.Generic.HashSet[string]]$VerifiedPaths = $null)
     if ($Locked.TrimEnd('\') -ieq [IO.Path]::GetPathRoot($Locked).TrimEnd('\')) {
         throw 'Use a dedicated locked directory.'
     }
@@ -335,7 +357,10 @@ function Resolve-TransferPath {
 }
 
 function Assert-PythonRuntime {
-    param([string]$Path, [string]$Locked)
+    param([string]$Path, [string]$Locked, [System.Collections.Generic.HashSet[string]]$VerifiedPaths = $null)
+    if ($null -eq $VerifiedPaths) {
+        $VerifiedPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    }
     Assert-LocalPath $Path
     if ($Path -ine (Get-CanonicalLocalPath $Path) -or [IO.Path]::GetFileName($Path) -ine 'python.exe') {
         throw 'Specify the canonical absolute python.exe path.'
@@ -350,8 +375,8 @@ function Assert-PythonRuntime {
         [IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($runtime)) 'pyvenv.cfg'))) {
         throw 'Use a protected machine Python or administrator-staged embeddable runtime.'
     }
-    Assert-TrustedPath $Path
-    Assert-ProtectedTree $runtime
+    Assert-TrustedPath $Path -VerifiedPaths $VerifiedPaths
+    Assert-ProtectedTree $runtime -VerifiedPaths $VerifiedPaths
     foreach ($pathFile in Get-ChildItem -LiteralPath $runtime -Filter '*._pth' -File -Force) {
         foreach ($raw in [IO.File]::ReadAllLines($pathFile.FullName)) {
             $line = $raw.Trim()
@@ -543,9 +568,8 @@ function Get-InstalledCredential {
     return Read-MachineCredential $VmId $GuestUser $dpapiPath $entropyPath
 }
 
-function Save-MachineCredential {
-    param([guid]$VmId, [string]$GuestUser, [pscredential]$Credential,
-        [string]$BlobPath = $dpapiPath, [string]$SaltPath = $entropyPath)
+function New-SealedMachineCredential {
+    param([guid]$VmId, [string]$GuestUser, [pscredential]$Credential)
     if ($Credential.UserName -ine $GuestUser) { throw 'The guest credential principal differs from the configured principal.' }
     $salt = New-Object byte[] 32
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -559,14 +583,28 @@ function Save-MachineCredential {
         $marshal::Copy($ptr, $chars, 0, $chars.Length)
         $plain = [Text.Encoding]::UTF8.GetBytes($chars)
         $protected = [Security.Cryptography.ProtectedData]::Protect($plain, $entropy, 'LocalMachine')
-        Write-AtomicBytes -Path $SaltPath -Bytes $salt -Locked
-        Write-AtomicBytes -Path $BlobPath -Bytes $protected -Locked
+        $saltCopy = New-Object byte[] $salt.Length
+        [Array]::Copy($salt, $saltCopy, $salt.Length)
+        return @{ Salt = $saltCopy; Protected = $protected }
     } finally {
         $marshal::ZeroFreeBSTR($ptr)
         [Array]::Clear($chars, 0, $chars.Length)
         if ($plain) { [Array]::Clear($plain, 0, $plain.Length) }
         [Array]::Clear($salt, 0, $salt.Length)
         [Array]::Clear($entropy, 0, $entropy.Length)
+    }
+}
+
+function Save-MachineCredential {
+    param([guid]$VmId, [string]$GuestUser, [pscredential]$Credential,
+        [string]$BlobPath = $dpapiPath, [string]$SaltPath = $entropyPath)
+    $sealed = New-SealedMachineCredential -VmId $VmId -GuestUser $GuestUser -Credential $Credential
+    try {
+        Write-AtomicBytes -Path $SaltPath -Bytes $sealed.Salt -Locked
+        Write-AtomicBytes -Path $BlobPath -Bytes $sealed.Protected -Locked
+    } finally {
+        if ($sealed.Salt) { [Array]::Clear($sealed.Salt, 0, $sealed.Salt.Length) }
+        if ($sealed.Protected) { [Array]::Clear($sealed.Protected, 0, $sealed.Protected.Length) }
     }
 }
 
@@ -589,7 +627,9 @@ function Invoke-BoundedPowerShell {
         [scriptblock]$Script,
         [object[]]$Arguments = @(),
         [int]$TimeoutMs = 8000,
-        [System.Management.Automation.Runspaces.Runspace]$Runspace
+        [System.Management.Automation.Runspaces.Runspace]$Runspace,
+        [scriptblock]$OnWaitTick = $null,
+        [int]$WaitTickMs = 10000
     )
     $owns = $null -eq $Runspace
     if ($owns) {
@@ -603,7 +643,30 @@ function Invoke-BoundedPowerShell {
         $null = $worker.AddScript('$ErrorActionPreference = "Stop";' + $Script.ToString())
         foreach ($value in $Arguments) { $null = $worker.AddArgument($value) }
         $pending = $worker.BeginInvoke()
-        if (-not $pending.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+        $completed = $false
+        if ($null -eq $OnWaitTick -or $WaitTickMs -le 0) {
+            $completed = $pending.AsyncWaitHandle.WaitOne($TimeoutMs)
+        } else {
+            $waitWatch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $pending.IsCompleted -and $waitWatch.ElapsedMilliseconds -lt $TimeoutMs) {
+                $remainingMs = [int]([Math]::Max([long]0, [long]$TimeoutMs - $waitWatch.ElapsedMilliseconds))
+                if ($remainingMs -le 0) { break }
+                $sliceMs = [Math]::Min($WaitTickMs, $remainingMs)
+                if ($pending.AsyncWaitHandle.WaitOne($sliceMs)) {
+                    if ($waitWatch.ElapsedMilliseconds -lt $TimeoutMs) {
+                        $completed = $true
+                    }
+                    break
+                }
+                if (-not $pending.IsCompleted -and $waitWatch.ElapsedMilliseconds -lt $TimeoutMs) {
+                    try { & $OnWaitTick } catch {}
+                }
+            }
+            if (-not $completed -and $pending.IsCompleted -and $waitWatch.ElapsedMilliseconds -lt $TimeoutMs) {
+                $completed = $true
+            }
+        }
+        if (-not $completed) {
             $abort = $null
             try { $abort = $worker.BeginStop($null, $null) } catch {}
             if ($null -eq $abort -or -not $abort.AsyncWaitHandle.WaitOne(2000) -or -not $pending.AsyncWaitHandle.WaitOne(500)) {
@@ -646,9 +709,11 @@ function Invoke-DirectCommand {
         [System.Management.Automation.Runspaces.PSSession]$Session,
         [scriptblock]$ScriptBlock,
         [object[]]$ArgumentList = @(),
-        [int]$TimeoutMs = 8000
+        [int]$TimeoutMs = 8000,
+        [scriptblock]$OnWaitTick = $null,
+        [int]$WaitTickMs = 10000
     )
-    return Invoke-BoundedPowerShell -TimeoutMs $TimeoutMs -Arguments @($Session, $ScriptBlock.ToString(), $ArgumentList) -Script {
+    return Invoke-BoundedPowerShell -TimeoutMs $TimeoutMs -OnWaitTick $OnWaitTick -WaitTickMs $WaitTickMs -Arguments @($Session, $ScriptBlock.ToString(), $ArgumentList) -Script {
         Invoke-Command -Session $args[0] -ScriptBlock ([scriptblock]::Create($args[1])) -ArgumentList $args[2] -ErrorAction Stop
     }
 }
@@ -689,26 +754,61 @@ function New-GuestEnrollment {
     } finally { $random.Dispose() }
 }
 
-function Build-GuestJobHelper {
-    param([string]$Directory, [byte[]]$Runner)
-    $text = $utf8NoBom.GetString($Runner)
-    $match = [regex]::Match($text, '(?s)BEGIN_GUEST_JOB_HELPER\r?\n(.*?)\r?\nEND_GUEST_JOB_HELPER')
-    if (-not $match.Success) { throw 'The approved guest job helper source was not found.' }
+function Build-CompiledCSharpAssembly {
+    param([string]$Directory, [string]$AssemblyName, [string[]]$Sources)
+    $outputAssembly = Join-Path $Directory $AssemblyName
+    $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+    if ([IO.File]::Exists($csc)) {
+        Assert-TrustedPath $csc
+        $tempSources = [Collections.Generic.List[string]]::new()
+        try {
+            $index = 0
+            foreach ($src in $Sources) {
+                $srcPath = Join-Path $Directory ('{0}.{1}.cs' -f [IO.Path]::GetFileNameWithoutExtension($AssemblyName), $index++)
+                [IO.File]::WriteAllText($srcPath, $src, $utf8NoBom)
+                $tempSources.Add($srcPath)
+            }
+            $cscArgs = @('/nologo', '/target:library', '/optimize+', '/langversion:5', ('/out:' + $outputAssembly), '/reference:System.dll') + $tempSources.ToArray()
+            $cscOut = & $csc @cscArgs 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw ("Could not compile ${AssemblyName}: " + ($cscOut -join [Environment]::NewLine))
+            }
+            Assert-TrustedPath $outputAssembly
+            return ,([BridgeFileBoundary]::Read($outputAssembly, 1048576).Bytes)
+        } finally {
+            foreach ($srcPath in $tempSources) {
+                if ([IO.File]::Exists($srcPath)) { [IO.File]::Delete($srcPath) }
+            }
+        }
+    }
     $provider = [Microsoft.CSharp.CSharpCodeProvider]::new()
     $options = [CodeDom.Compiler.CompilerParameters]::new()
-    $options.OutputAssembly = Join-Path $Directory 'GuestJobHelper.dll'
+    $options.OutputAssembly = $outputAssembly
     $options.TempFiles = [CodeDom.Compiler.TempFileCollection]::new($Directory)
     $options.CompilerOptions = '/langversion:5'
     $null = $options.ReferencedAssemblies.Add('System.dll')
     try {
-        $result = $provider.CompileAssemblyFromSource($options, [string[]]@($fileBoundarySource, $match.Groups[1].Value))
-        if ($result.Errors.HasErrors) { throw 'The approved guest job helper could not be compiled.' }
+        $result = $provider.CompileAssemblyFromSource($options, $Sources)
+        if ($result.Errors.HasErrors) { throw "Could not compile $AssemblyName." }
         Assert-TrustedPath $options.OutputAssembly
         return ,([BridgeFileBoundary]::Read($options.OutputAssembly, 1048576).Bytes)
     } finally {
         $options.TempFiles.Delete()
         $provider.Dispose()
     }
+}
+
+function Build-BridgeFileBoundary {
+    param([string]$Directory)
+    return ,(Build-CompiledCSharpAssembly -Directory $Directory -AssemblyName 'BridgeFileBoundary.dll' -Sources @($fileBoundarySource))
+}
+
+function Build-GuestJobHelper {
+    param([string]$Directory, [byte[]]$Runner)
+    $text = $utf8NoBom.GetString($Runner)
+    $match = [regex]::Match($text, '(?s)BEGIN_GUEST_JOB_HELPER\r?\n(.*?)\r?\nEND_GUEST_JOB_HELPER')
+    if (-not $match.Success) { throw 'The approved guest job helper source was not found.' }
+    return ,(Build-CompiledCSharpAssembly -Directory $Directory -AssemblyName 'GuestJobHelper.dll' -Sources @($fileBoundarySource, $match.Groups[1].Value))
 }
 
 function Get-LegacyV1TaskBridgeRoot {
@@ -789,8 +889,74 @@ function Assert-InstanceAvailable {
     }
 }
 
+function Get-PlannedGuestEntries {
+    param($GuestConfig, $Installation, $Previous, [bool]$Adopt, [string]$LegacyRoot)
+    if ($null -eq $Installation -or $null -eq $Previous -or $null -eq $Previous.Files) { return @() }
+    $control = $GuestConfig.guest_control_root
+    $statusPath = Join-Path $control ('bin\' + $Installation.statusline_script)
+    $legacyStatusPath = if ($LegacyRoot) { Join-Path $LegacyRoot 'bin\Guest-StatusLine.ps1' } else { '' }
+    $legacyStatePath = if ($LegacyRoot) { Join-Path $LegacyRoot 'state\statusline-rate-limits.json' } else { '' }
+    $statusScript = $utf8NoBom.GetString($files['Guest-StatusLine.ps1']).TrimStart([char]0xfeff)
+    $statusScript = $statusScript.Replace('__BRIDGE_STATUS_CACHE__', $Installation.statusline_cache)
+    $statusScript = $statusScript.Replace('__BRIDGE_CACHE_MUTEX__', $Installation.cache_mutex)
+    $runnerScript = $utf8NoBom.GetString($files['Guest-RunClaude.ps1']).TrimStart([char]0xfeff)
+    $runnerScript = $runnerScript -replace '(?s)# The installer compiles this source together with BridgeFileBoundary\.\r?\n<#.*?END_GUEST_JOB_HELPER\r?\n#>', ''
+    $guestSystem32 = if ($GuestConfig.PSObject -and $GuestConfig.PSObject.Properties['guest_system32'] -and $GuestConfig.guest_system32) {
+        [string]$GuestConfig.guest_system32
+    } else {
+        [Environment]::SystemDirectory
+    }
+    $guestPowerShell = Join-Path $guestSystem32 'WindowsPowerShell\v1.0\powershell.exe'
+    $command = '"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}"' -f $guestPowerShell, $statusPath
+    $legacyCommand = ''
+    if ($LegacyRoot) {
+        $legacyCommand = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -StatePath "{1}"' -f
+            $legacyStatusPath.Replace('\', '/'), $legacyStatePath.Replace('\', '/')
+    }
+    $plannedSettings = @{ Exists = $Previous.Files[2].Exists; Bytes = [string]$Previous.Files[2].Bytes }
+    $settingsObj = [pscustomobject]@{}
+    $settingsValid = $true
+    if ($Previous.Files[2].Exists) {
+        try {
+            $settingsObj = $utf8NoBom.GetString([Convert]::FromBase64String($Previous.Files[2].Bytes)).TrimStart([char]0xfeff) | ConvertFrom-Json
+            if ($settingsObj -isnot [pscustomobject]) { $settingsValid = $false }
+        } catch { $settingsValid = $false }
+    }
+    if ($settingsValid) {
+        $statusProp = $settingsObj.PSObject.Properties['statusLine']
+        $currentCommand = if ($null -ne $statusProp -and $null -ne $statusProp.Value -and
+            $null -ne $statusProp.Value.PSObject.Properties['type'] -and $statusProp.Value.type -eq 'command' -and
+            $null -ne $statusProp.Value.PSObject.Properties['command']) {
+            [string]$statusProp.Value.command
+        } else { '' }
+        $owned = $currentCommand -ceq $command -or ($legacyCommand -and $currentCommand -ceq $legacyCommand)
+        if ($null -eq $statusProp -or $owned -or $Adopt) {
+            if ($currentCommand -cne $command) {
+                $settingsObj | Add-Member -NotePropertyName statusLine -NotePropertyValue @{
+                    type = 'command'; command = $command
+                } -Force
+                $plannedSettings = @{
+                    Exists = $true
+                    Bytes  = [Convert]::ToBase64String($utf8NoBom.GetBytes((ConvertTo-Json -InputObject $settingsObj -Depth 100)))
+                }
+            }
+        }
+    }
+    $planned = @(
+        @{ Exists = $true; Bytes = [Convert]::ToBase64String($utf8NoBom.GetBytes($statusScript)) },
+        @{ Exists = $true; Bytes = [Convert]::ToBase64String($utf8NoBom.GetBytes($runnerScript)) },
+        $plannedSettings
+    )
+    if ($LegacyRoot) {
+        for ($i = 0; $i -lt 4; $i++) {
+            $planned += @{ Exists = $false; Bytes = '' }
+        }
+    }
+    return ,$planned
+}
+
 function Invoke-GuestDeployment {
-    param($Session, [string]$Mode, $GuestConfig, $Installation, $Previous, [bool]$Adopt, [string]$LegacyRoot)
+    param($Session, [string]$Mode, $GuestConfig, $Installation, $Previous, [bool]$Adopt, [string]$LegacyRoot, $Planned = $null)
     $legacyRecovery = $Mode -eq 'Restore' -and $null -eq $Installation
     $control = if ($legacyRecovery) { $GuestConfig.guest_work_root } else { $GuestConfig.guest_control_root }
     $runnerName = if ($legacyRecovery) { 'Guest-RunClaude.ps1' } else { $Installation.runner_script }
@@ -822,11 +988,12 @@ function Invoke-GuestDeployment {
             [Convert]::ToBase64String($utf8NoBom.GetBytes($runnerScript))
         )
     }
-    $payload = @{
-        Paths = $paths; Previous = $Previous; Adopt = $Adopt; Approved = $approved; LegacyRoot = $LegacyRoot
-        LegacyRecovery = $legacyRecovery; Profile = $GuestConfig.guest_profile_dir; Workspace = $GuestConfig.guest_workspace_root
-        Username = $GuestConfig.guest_username; Computer = $GuestConfig.guest_computer_name
-    }
+        $plannedEntries = if ($null -ne $Planned) { @($Planned | ForEach-Object { $_ }) } else { @() }
+        $payload = @{
+            Paths = $paths; Previous = $Previous; Planned = $plannedEntries; Adopt = $Adopt; Approved = $approved; LegacyRoot = $LegacyRoot
+            LegacyRecovery = $legacyRecovery; Profile = $GuestConfig.guest_profile_dir; Workspace = $GuestConfig.guest_workspace_root
+            Username = $GuestConfig.guest_username; Computer = $GuestConfig.guest_computer_name
+        }
     return Invoke-DirectCommand -Session $Session -TimeoutMs 30000 -ArgumentList @($Mode, ($payload | ConvertTo-Json -Depth 20 -Compress)) -ScriptBlock {
         param([string]$Mode, [string]$Json)
         $ErrorActionPreference = 'Stop'
@@ -878,9 +1045,28 @@ function Invoke-GuestDeployment {
         $keyboardName = 'IgnoreRemoteKeyboardLayout'
         if ($Mode -eq 'Restore') {
             $entries = if ($request.LegacyRecovery) { $request.Previous } else { $request.Previous.Files }
+            $plannedProp = $request.PSObject.Properties['Planned']
+            $plannedEntries = if ($null -ne $plannedProp -and $null -ne $plannedProp.Value) {
+                @($plannedProp.Value | ForEach-Object { $_ })
+            } else { @() }
             for ($index = 0; $index -lt $request.Paths.Count; $index++) {
                 $path = $request.Paths[$index]
                 $entry = $entries[$index]
+                $current = Read-GuestEntry $path
+                if ($current.Exists -eq [bool]$entry.Exists -and [string]$current.Bytes -ceq [string]$entry.Bytes) {
+                    continue
+                }
+                if ($index -lt $plannedEntries.Count -and $null -ne $plannedEntries[$index]) {
+                    $plan = $plannedEntries[$index]
+                    $planExistsProp = if ($plan -is [System.Collections.IDictionary]) { $plan.Contains('Exists') } else { $null -ne $plan.PSObject.Properties['Exists'] }
+                    if ($planExistsProp) {
+                        $matchesPlanned = ($current.Exists -eq [bool]$plan.Exists -and [string]$current.Bytes -ceq [string]$plan.Bytes)
+                        if (-not $matchesPlanned) {
+                            Write-Warning "Preserving externally modified guest file during rollback: $path"
+                            continue
+                        }
+                    }
+                }
                 if ($entry.Exists) { Write-GuestEntry $path ([Convert]::FromBase64String($entry.Bytes)) }
                 else {
                     Assert-GuestPath $path
@@ -889,18 +1075,43 @@ function Invoke-GuestDeployment {
             }
             if (-not $request.LegacyRecovery) {
                 $old = $request.Previous
-                if ($old.KeyboardExists) {
-                    $null = New-ItemProperty -LiteralPath $keyboardKey -Name $keyboardName -Value $old.Keyboard -PropertyType $old.KeyboardType -Force
-                } else {
-                    $currentKey = Get-Item -LiteralPath $keyboardKey
-                    if ($null -ne $currentKey.GetValue($keyboardName)) {
-                        Remove-ItemProperty -LiteralPath $keyboardKey -Name $keyboardName -ErrorAction Stop
+                $curKey = Get-Item -LiteralPath $keyboardKey
+                $curKeyboard = $curKey.GetValue($keyboardName)
+                $curKeyboardExists = $null -ne $curKeyboard
+                $curKeyboardType = if ($curKeyboardExists) { [string]$curKey.GetValueKind($keyboardName) } else { '' }
+                $sameAsOldKb = ($curKeyboardExists -eq [bool]$old.KeyboardExists -and
+                    (-not $curKeyboardExists -or ([string]$curKeyboard -ceq [string]$old.Keyboard -and $curKeyboardType -ceq [string]$old.KeyboardType)))
+                $sameAsPlannedKb = ($curKeyboardExists -and [string]$curKeyboard -ceq '1' -and $curKeyboardType -ceq 'DWord')
+                if (-not $sameAsOldKb) {
+                    if ($plannedEntries.Count -gt 0 -and -not $sameAsPlannedKb) {
+                        Write-Warning 'Preserving externally modified guest keyboard layout setting during rollback.'
+                    } elseif ($old.KeyboardExists) {
+                        $null = New-ItemProperty -LiteralPath $keyboardKey -Name $keyboardName -Value $old.Keyboard -PropertyType $old.KeyboardType -Force
+                    } else {
+                        if ($curKeyboardExists) {
+                            Remove-ItemProperty -LiteralPath $keyboardKey -Name $keyboardName -ErrorAction Stop
+                        }
                     }
                 }
-                if ((Get-Culture).Name -ne $old.Culture) { Set-Culture $old.Culture }
-                if ((Get-WinSystemLocale).Name -ne $old.SystemLocale) { Set-WinSystemLocale $old.SystemLocale }
-                if ($old.UILanguage) { Set-WinUILanguageOverride -Language $old.UILanguage }
-                else { Set-WinUILanguageOverride }
+                $curCulture = (Get-Culture).Name
+                if ($curCulture -ne $old.Culture) {
+                    if ($plannedEntries.Count -gt 0 -and $curCulture -ne 'en-US') {
+                        Write-Warning "Preserving externally modified guest culture '$curCulture' during rollback."
+                    } else { Set-Culture $old.Culture }
+                }
+                $curSysLocale = (Get-WinSystemLocale).Name
+                if ($curSysLocale -ne $old.SystemLocale) {
+                    if ($plannedEntries.Count -gt 0 -and $curSysLocale -ne 'en-US') {
+                        Write-Warning "Preserving externally modified guest system locale '$curSysLocale' during rollback."
+                    } else { Set-WinSystemLocale $old.SystemLocale }
+                }
+                $curUiLang = [string](Get-WinUILanguageOverride)
+                if ($curUiLang -ne [string]$old.UILanguage) {
+                    if ($plannedEntries.Count -gt 0 -and $curUiLang -ne 'en-US') {
+                        Write-Warning "Preserving externally modified guest UI language '$curUiLang' during rollback."
+                    } elseif ($old.UILanguage) { Set-WinUILanguageOverride -Language $old.UILanguage }
+                    else { Set-WinUILanguageOverride }
+                }
             }
             return
         }
@@ -922,9 +1133,17 @@ function Invoke-GuestDeployment {
                 ConvertFrom-Json
             if ($settings -isnot [pscustomobject]) { throw 'Guest settings.json must be a JSON object.' }
         }
-        $currentCommand = if ($settings.statusLine.type -eq 'command') { [string]$settings.statusLine.command } else { '' }
+        $statusLineProp = $settings.PSObject.Properties['statusLine']
+        $currentCommand = if ($null -ne $statusLineProp -and $null -ne $statusLineProp.Value -and
+            $null -ne $statusLineProp.Value.PSObject.Properties['type'] -and $statusLineProp.Value.type -eq 'command' -and
+            $null -ne $statusLineProp.Value.PSObject.Properties['command']) {
+            [string]$statusLineProp.Value.command
+        } else { '' }
         $owned = $currentCommand -ceq $command -or ($legacyCommand -and $currentCommand -ceq $legacyCommand)
-        if ($settings.PSObject.Properties['statusLine'] -and -not $owned -and -not $request.Adopt) {
+        if ($null -ne $statusLineProp -and -not $owned -and -not $request.Adopt) {
+            if ($Mode -eq 'Apply') {
+                throw [InvalidOperationException]::new('PREWRITE_CONFLICT: An existing statusLine requires -AdoptStatusLine.')
+            }
             throw 'An existing statusLine requires -AdoptStatusLine.'
         }
         $key = Get-Item -LiteralPath $keyboardKey
@@ -938,22 +1157,43 @@ function Invoke-GuestDeployment {
         if ($Mode -eq 'Capture') { return (ConvertTo-Json -InputObject $beforeSettings -Depth 6 -Compress) }
         $previous = $request.Previous
         foreach ($name in @('Keyboard', 'KeyboardExists', 'KeyboardType', 'Culture', 'SystemLocale', 'UILanguage')) {
-            if ($beforeSettings[$name] -cne $previous.$name) { throw 'Guest system settings changed after recovery capture.' }
+            if ($beforeSettings[$name] -cne $previous.$name) {
+                throw [InvalidOperationException]::new('PREWRITE_CONFLICT: Guest system settings changed after recovery capture.')
+            }
         }
         for ($index = 0; $index -lt $before.Count; $index++) {
             if ($before[$index].Exists -ne $previous.Files[$index].Exists -or
                 $before[$index].Bytes -cne $previous.Files[$index].Bytes) {
-                throw 'A guest deployment file changed after recovery capture.'
+                throw [InvalidOperationException]::new('PREWRITE_CONFLICT: A guest deployment file changed after recovery capture.')
             }
         }
+        $plannedOut = [Collections.Generic.List[object]]::new()
+        $wroteAnyGuestFile = $false
         for ($index = 0; $index -lt $request.Approved.Count; $index++) {
+            $recheck = Read-GuestEntry $request.Paths[$index]
+            if ($recheck.Exists -ne $previous.Files[$index].Exists -or $recheck.Bytes -cne $previous.Files[$index].Bytes) {
+                $prefix = if ($wroteAnyGuestFile) { 'MIDWRITE_CONFLICT' } else { 'PREWRITE_CONFLICT' }
+                throw [InvalidOperationException]::new("${prefix}: A guest deployment file changed after recovery capture.")
+            }
             Write-GuestEntry $request.Paths[$index] ([Convert]::FromBase64String($request.Approved[$index]))
+            $wroteAnyGuestFile = $true
+            $plannedOut.Add(@{ Exists = $true; Bytes = [string]$request.Approved[$index] })
         }
         if ($currentCommand -cne $command) {
+            $recheckSettings = Read-GuestEntry $request.Paths[2]
+            if ($recheckSettings.Exists -ne $previous.Files[2].Exists -or $recheckSettings.Bytes -cne $previous.Files[2].Bytes) {
+                $prefix = if ($wroteAnyGuestFile) { 'MIDWRITE_CONFLICT' } else { 'PREWRITE_CONFLICT' }
+                throw [InvalidOperationException]::new("${prefix}: A guest deployment file changed after recovery capture.")
+            }
             $settings | Add-Member -NotePropertyName statusLine -NotePropertyValue @{
                 type = 'command'; command = $command
             } -Force
-            Write-GuestEntry $request.Paths[2] ($encoding.GetBytes((ConvertTo-Json -InputObject $settings -Depth 100)))
+            $settingsBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $settings -Depth 100))
+            Write-GuestEntry $request.Paths[2] $settingsBytes
+            $wroteAnyGuestFile = $true
+            $plannedOut.Add(@{ Exists = $true; Bytes = [Convert]::ToBase64String($settingsBytes) })
+        } else {
+            $plannedOut.Add(@{ Exists = [bool]$before[2].Exists; Bytes = [string]$before[2].Bytes })
         }
         $null = New-ItemProperty -LiteralPath $keyboardKey -Name $keyboardName -Value 1 -PropertyType DWord -Force
         if ($beforeSettings.Culture -ne 'en-US') { Set-Culture en-US }
@@ -964,31 +1204,44 @@ function Invoke-GuestDeployment {
             # Remove only the known legacy files after the replacement is in place.
             for ($index = 3; $index -lt $request.Paths.Count; $index++) {
                 if ($before[$index].Exists) {
+                    $recheckLegacy = Read-GuestEntry $request.Paths[$index]
+                    if ($recheckLegacy.Exists -ne $previous.Files[$index].Exists -or $recheckLegacy.Bytes -cne $previous.Files[$index].Bytes) {
+                        throw [InvalidOperationException]::new('MIDWRITE_CONFLICT: A guest deployment file changed after recovery capture.')
+                    }
                     Assert-GuestPath $request.Paths[$index]
                     [IO.File]::Delete($request.Paths[$index])
                 }
+                $plannedOut.Add(@{ Exists = $false; Bytes = '' })
             }
         }
+        return (ConvertTo-Json -InputObject @($plannedOut.ToArray()) -Depth 6 -Compress)
     }
 }
 
 function Start-DeploymentSession {
-    param($VM, [pscredential]$Credential, [switch]$CanStart)
+    param($VM, [pscredential]$Credential, [switch]$CanStart, [scriptblock]$OnWaitTick = $null)
     if ($VM.State -ne 'Running' -and -not $CanStart) {
         throw 'The guest must be running for credential verification.'
     }
     if ($VM.State -in @('Off', 'Saved', 'Paused')) {
         $command = if ($VM.State -eq 'Paused') { 'Resume-VM' } else { 'Start-VM' }
-        Invoke-BoundedPowerShell -TimeoutMs 30000 -Arguments @($command, $VM) -Script {
+        Invoke-BoundedPowerShell -TimeoutMs 30000 -OnWaitTick $OnWaitTick -Arguments @($command, $VM) -Script {
             & $args[0] -VM $args[1] | Out-Null
         }
     } elseif ($VM.State -notin @('Running', 'Starting', 'Resuming')) {
         throw 'The guest is in an unavailable state.'
     }
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $nextTickSec = 10.0
     do {
         try { return Open-DirectSession -VmId $VM.Id -Credential $Credential }
-        catch { if ($watch.Elapsed.TotalSeconds -ge 90) { throw } }
+        catch {
+            if ($watch.Elapsed.TotalSeconds -ge 90) { throw }
+            if ($null -ne $OnWaitTick -and $watch.Elapsed.TotalSeconds -ge $nextTickSec) {
+                $nextTickSec = $watch.Elapsed.TotalSeconds + 10.0
+                try { & $OnWaitTick } catch {}
+            }
+        }
         Start-Sleep -Seconds 1
     } while ($true)
 }
@@ -1010,13 +1263,16 @@ function Get-DataLayout {
 }
 
 function Assert-DaemonOwnership {
-    param($Layout)
-    foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp')) {
-        Assert-TrustedPath $Layout[$name]
+    param($Layout, [System.Collections.Generic.HashSet[string]]$VerifiedPaths = $null)
+    if ($null -eq $VerifiedPaths) {
+        $VerifiedPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     }
-    foreach ($name in @('State', 'Queued', 'Staged')) { Assert-TrustedPath $Layout[$name] -AllowIngress }
-    Assert-TrustedPath $Layout.Status -IngressParent $Layout.State
-    foreach ($name in @('Completed', 'Logs', 'Temp')) { Assert-ProtectedTree $Layout[$name] }
+    foreach ($name in @('Root', 'Jobs', 'Running', 'Completed', 'Logs', 'Temp')) {
+        Assert-TrustedPath $Layout[$name] -VerifiedPaths $VerifiedPaths
+    }
+    foreach ($name in @('State', 'Queued', 'Staged')) { Assert-TrustedPath $Layout[$name] -AllowIngress -VerifiedPaths $VerifiedPaths }
+    Assert-TrustedPath $Layout.Status -IngressParent $Layout.State -VerifiedPaths $VerifiedPaths
+    foreach ($name in @('Completed', 'Logs', 'Temp')) { Assert-ProtectedTree $Layout[$name] -VerifiedPaths $VerifiedPaths }
     foreach ($name in @('Queued', 'Running', 'Staged', 'State')) { Assert-PlainTree $Layout[$name] }
 }
 
@@ -1130,9 +1386,19 @@ function Stop-DeploymentTask {
 }
 
 function Get-RecoveryFile {
-    param([string]$Path, [switch]$AclOnly)
+    param([string]$Path, [switch]$AclOnly, [byte[]]$PlannedBytes = $null)
     Assert-NoReparsePath $Path
-    $entry = @{ Path = $Path; Exists = [IO.File]::Exists($Path); AclOnly = [bool]$AclOnly; Bytes = ''; Sddl = '' }
+    $hasPlanned = ($null -ne $PlannedBytes)
+    $plannedB64 = if ($hasPlanned) { [Convert]::ToBase64String($PlannedBytes) } else { '' }
+    $entry = @{
+        Path         = $Path
+        Exists       = [IO.File]::Exists($Path)
+        AclOnly      = [bool]$AclOnly
+        Bytes        = ''
+        Sddl         = ''
+        HasPlanned   = $hasPlanned
+        PlannedBytes = $plannedB64
+    }
     if ($entry.Exists) {
         $entry.Sddl = (Get-Acl -LiteralPath $Path).Sddl
         if (-not $AclOnly) {
@@ -1143,10 +1409,28 @@ function Get-RecoveryFile {
     return $entry
 }
 
+function Assert-HostEntryMatchesPrevious {
+    param($Entry)
+    Assert-NoReparsePath $Entry.Path
+    $curExists = [IO.File]::Exists($Entry.Path)
+    if ($curExists -ne [bool]$Entry.Exists) {
+        throw "A host deployment file changed after recovery capture: $($Entry.Path)"
+    }
+    if ($curExists -and -not $Entry.AclOnly) {
+        Assert-TrustedPath $Entry.Path
+        $curB64 = [Convert]::ToBase64String([BridgeFileBoundary]::Read($Entry.Path, 2097152).Bytes)
+        if ($curB64 -cne [string]$Entry.Bytes) {
+            throw "A host deployment file changed after recovery capture: $($Entry.Path)"
+        }
+    }
+}
+
 function Save-Recovery {
     param($Snapshot)
     $data = ConvertTo-Json -InputObject $Snapshot -Depth 32 -Compress
-    Write-AtomicBytes -Path $recoveryPath -Bytes ($utf8NoBom.GetBytes($data)) -Locked
+    $bytes = $utf8NoBom.GetBytes($data)
+    if ($bytes.Length -gt 33554432) { throw 'Recovery snapshot exceeds the 32 MiB byte limit.' }
+    Write-AtomicBytes -Path $recoveryPath -Bytes $bytes -Locked
 }
 
 function Restore-Recovery {
@@ -1163,19 +1447,52 @@ function Restore-Recovery {
         $credential = Read-MachineCredential @binding
         $session = Open-DirectSession -VmId $guest.VmId -Credential $credential
         try {
-            Invoke-GuestDeployment -Session $session -Mode Restore -GuestConfig $guest.Config -Installation $guest.Installation -LegacyRoot $guest.LegacyRoot -Previous $guest.Files | Out-Null
+            $plannedGuest = if ($guest -is [System.Collections.IDictionary]) {
+                $guest['Planned']
+            } elseif ($guest -and $guest.PSObject.Properties['Planned']) {
+                $guest.Planned
+            } else { $null }
+            Invoke-GuestDeployment -Session $session -Mode Restore -GuestConfig $guest.Config -Installation $guest.Installation -LegacyRoot $guest.LegacyRoot -Previous $guest.Files -Planned $plannedGuest | Out-Null
         } finally { Close-DirectSession $session }
     }
     foreach ($entry in $Snapshot.Files) {
         Assert-NoReparsePath $entry.Path
-        if ($entry.Exists) {
-            if (-not $entry.AclOnly) {
-                Write-AtomicBytes -Path $entry.Path -Bytes ([Convert]::FromBase64String($entry.Bytes)) -Locked
+        if ($entry.AclOnly) {
+            if ($entry.Exists -and [IO.File]::Exists($entry.Path)) {
+                $acl = Get-Acl -LiteralPath $entry.Path
+                $acl.SetSecurityDescriptorSddlForm($entry.Sddl, [Security.AccessControl.AccessControlSections]::Access)
+                Set-Acl -LiteralPath $entry.Path -AclObject $acl
             }
+            continue
+        }
+        $hasPlannedValue = if ($entry -is [System.Collections.IDictionary]) {
+            ($entry.Contains('HasPlanned') -and [bool]$entry['HasPlanned']) -or
+            ($entry.Contains('PlannedBytes') -and -not [string]::IsNullOrEmpty([string]$entry['PlannedBytes']))
+        } else {
+            ($null -ne $entry.PSObject.Properties['HasPlanned'] -and [bool]$entry.HasPlanned) -or
+            ($null -ne $entry.PSObject.Properties['PlannedBytes'] -and -not [string]::IsNullOrEmpty([string]$entry.PlannedBytes))
+        }
+        if (-not $hasPlannedValue) {
+            continue
+        }
+        $curExists = [IO.File]::Exists($entry.Path)
+        $curB64 = ''
+        if ($curExists) {
+            try { $curB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($entry.Path)) } catch {}
+        }
+        if ($curExists -eq [bool]$entry.Exists -and $curB64 -ceq [string]$entry.Bytes) {
+            continue
+        }
+        if (-not $curExists -or $curB64 -cne [string]$entry.PlannedBytes) {
+            Write-Warning "Preserving externally modified host file during rollback: $($entry.Path)"
+            continue
+        }
+        if ($entry.Exists) {
+            Write-AtomicBytes -Path $entry.Path -Bytes ([Convert]::FromBase64String($entry.Bytes)) -Locked
             $acl = Get-Acl -LiteralPath $entry.Path
             $acl.SetSecurityDescriptorSddlForm($entry.Sddl, [Security.AccessControl.AccessControlSections]::Access)
             Set-Acl -LiteralPath $entry.Path -AclObject $acl
-        } elseif (-not $entry.AclOnly) {
+        } else {
             if ([IO.File]::Exists($entry.Path)) { [IO.File]::Delete($entry.Path) }
         }
     }
@@ -1215,6 +1532,15 @@ function Read-ConfigObject {
     $data = [BridgeFileBoundary]::Read($Path, 4194304).Bytes
     $value = $utf8NoBom.GetString($data).TrimStart([char]0xfeff) | ConvertFrom-Json
     if ($value -isnot [pscustomobject]) { throw 'Expected a JSON configuration object.' }
+    return $value
+}
+
+function Read-RecoveryObject {
+    param([string]$Path)
+    Assert-NoReparsePath $Path
+    $data = [BridgeFileBoundary]::Read($Path, 33554432).Bytes
+    $value = $utf8NoBom.GetString($data).TrimStart([char]0xfeff) | ConvertFrom-Json
+    if ($value -isnot [pscustomobject]) { throw 'Expected a JSON recovery snapshot object.' }
     return $value
 }
 
@@ -1341,7 +1667,7 @@ try {
     try {
         if ([IO.File]::Exists($recoveryPath)) {
             Assert-TrustedPath $recoveryPath
-            $interrupted = Read-ConfigObject $recoveryPath
+            $interrupted = Read-RecoveryObject $recoveryPath
             $taskKey = Split-ExactTask $interrupted.Task.Name
             $roots = @($interrupted.OldRoot, $interrupted.NewRoot) | Select-Object -Unique
             $quiesceWatch = [Diagnostics.Stopwatch]::StartNew()
@@ -1485,6 +1811,7 @@ try {
         $null = Invoke-TrustedPython $python $candidate @('-c', $probe)
         $validated = Invoke-TrustedPython $python $candidate @((Join-Path $candidate 'config_loader.py'), (Join-Path $candidate $configName))
         $config = $validated | ConvertFrom-Json
+        $files['BridgeFileBoundary.dll'] = Build-BridgeFileBoundary $candidate
         $files['GuestJobHelper.dll'] = Build-GuestJobHelper $candidate $files['Guest-RunClaude.ps1']
 
         Import-SystemHyperVModule
@@ -1495,29 +1822,6 @@ try {
         $null = Invoke-TrustedPython $python $candidate @((Join-Path $candidate 'config_loader.py'), (Join-Path $candidate $configName))
 
         Assert-Drained $roots
-        $previous = Get-ScheduledTask @taskKey -ErrorAction SilentlyContinue
-        $rollback = @{
-            OldRoot = $oldRoot; NewRoot = $bridgeRoot
-            Task = @{
-                Name = $taskKey.TaskPath + $taskKey.TaskName
-                Xml = if ($previous) { Export-ScheduledTask @taskKey } else { '' }
-                Enabled = [bool]($previous -and $previous.Settings.Enabled)
-                Running = [bool]($previous -and $previous.State -in @('Running', 'Queued'))
-            }
-            Files = @(foreach ($name in $files.Keys) { Get-RecoveryFile (Join-Path $lockedBin $name) })
-            Guest = $null
-            GuestDirty = $false
-            GuestPowerDirty = $false
-        }
-        $rollback.Files += @(Get-RecoveryFile $dpapiPath; Get-RecoveryFile $entropyPath)
-        Save-Recovery $rollback
-        Stop-DeploymentTask -Roots $roots -TaskChanged ([ref]$rollbackNeeded)
-        Assert-Drained $roots
-        $rollbackNeeded = $true
-        $dataExisted = [IO.Directory]::Exists($bridgeRoot)
-        Initialize-DataLayout $layout $studioSid
-        if (-not $dataExisted) { $pauses += Enter-InstallPause $bridgeRoot }
-
         $guestUser = "$($config.vm.guest_computer_name)\$($config.vm.guest_username)"
         $credential = $null
         try { $credential = Get-InstalledCredential $vm.Id $guestUser } catch {}
@@ -1542,37 +1846,97 @@ try {
         }
         $credential = [pscredential]::new($guestUser, $credential.Password)
 
-        if (-not $SkipGuestSetup -or $reenroll) {
-            $rollback.Guest = @{ VmId = $vm.Id.ToString(); Config = $config.vm; Installation = $config.guest_installation; LegacyRoot = $legacyRoot; Files = @(); PriorPower = [string]$vm.State }
-            if (-not $SkipGuestSetup -and $vm.State -in @('Off', 'Saved', 'Paused')) {
-                $rollback.GuestPowerDirty = $true
+        $sealedHostCred = New-SealedMachineCredential -VmId $vm.Id -GuestUser $guestUser -Credential $credential
+        try {
+            $previous = Get-ScheduledTask @taskKey -ErrorAction SilentlyContinue
+            $rollback = @{
+                OldRoot = $oldRoot; NewRoot = $bridgeRoot
+                Task = @{
+                    Name = $taskKey.TaskPath + $taskKey.TaskName
+                    Xml = if ($previous) { Export-ScheduledTask @taskKey } else { '' }
+                    Enabled = [bool]($previous -and $previous.Settings.Enabled)
+                    Running = [bool]($previous -and $previous.State -in @('Running', 'Queued'))
+                }
+                Files = @(foreach ($name in $files.Keys) { Get-RecoveryFile (Join-Path $lockedBin $name) -PlannedBytes $files[$name] })
+                Guest = $null
+                GuestDirty = $false
+                GuestPowerDirty = $false
+            }
+            $rollback.Files += @(
+                (Get-RecoveryFile $dpapiPath -PlannedBytes $sealedHostCred.Protected),
+                (Get-RecoveryFile $entropyPath -PlannedBytes $sealedHostCred.Salt)
+            )
+            if ([IO.File]::Exists($credentialXml) -and ((Test-Descendant $credentialXml $lockedDir) -or $xmlVerified)) {
+                $rollback.Files += Get-RecoveryFile $credentialXml -AclOnly
+            }
+            Save-Recovery $rollback
+            Stop-DeploymentTask -Roots $roots -TaskChanged ([ref]$rollbackNeeded)
+            Assert-Drained $roots
+            $rollbackNeeded = $true
+            $dataExisted = [IO.Directory]::Exists($bridgeRoot)
+            Initialize-DataLayout $layout $studioSid
+            if (-not $dataExisted) { $pauses += Enter-InstallPause $bridgeRoot }
+
+            if (-not $SkipGuestSetup -or $reenroll) {
+                $rollback.Guest = @{ VmId = $vm.Id.ToString(); Config = $config.vm; Installation = $config.guest_installation; LegacyRoot = $legacyRoot; Files = @(); Planned = @(); PriorPower = [string]$vm.State }
+                if (-not $SkipGuestSetup -and $vm.State -in @('Off', 'Saved', 'Paused')) {
+                    $rollback.GuestPowerDirty = $true
+                    Save-Recovery $rollback
+                }
+                $guestSession = Start-DeploymentSession -VM $vm -Credential $credential -CanStart:(-not $SkipGuestSetup)
+            }
+            if (-not $SkipGuestSetup) {
+                $captured = Invoke-GuestDeployment -Session $guestSession -Mode Capture -GuestConfig $config.vm -Installation $config.guest_installation -LegacyRoot $legacyRoot -Adopt ([bool]$AdoptStatusLine)
+                $rollback.Guest.Files = $captured | ConvertFrom-Json
+                $rollback.Guest.Planned = Get-PlannedGuestEntries -GuestConfig $config.vm -Installation $config.guest_installation -Previous $rollback.Guest.Files -Adopt ([bool]$AdoptStatusLine) -LegacyRoot $legacyRoot
+                $recoveryBinding = @{
+                    VmId = $vm.Id; GuestUser = $guestUser; Credential = $credential
+                    BlobPath = Join-Path $lockedDir 'recovery.dpapi'
+                    SaltPath = Join-Path $lockedDir 'recovery.salt'
+                }
+                Save-MachineCredential @recoveryBinding
+                $rollback.GuestDirty = $true
                 Save-Recovery $rollback
+                try {
+                    $appliedPlanned = Invoke-GuestDeployment -Session $guestSession -Mode Apply -GuestConfig $config.vm -Installation $config.guest_installation -LegacyRoot $legacyRoot -Previous $rollback.Guest.Files -Adopt ([bool]$AdoptStatusLine)
+                    if ($appliedPlanned) {
+                        try {
+                            $parsedApplied = ConvertFrom-Json -InputObject ([string]$appliedPlanned)
+                            $rollback.Guest.Planned = if ($parsedApplied -is [array]) { $parsedApplied } else { @($parsedApplied) }
+                            Save-Recovery $rollback
+                        } catch {}
+                    }
+                } catch {
+                    if ($_.Exception.Message -match '(?:^|\s)PREWRITE_CONFLICT:') {
+                        $rollback.GuestDirty = $false
+                        Save-Recovery $rollback
+                    }
+                    throw
+                }
             }
-            $guestSession = Start-DeploymentSession -VM $vm -Credential $credential -CanStart:(-not $SkipGuestSetup)
-        }
-        if (-not $SkipGuestSetup) {
-            $captured = Invoke-GuestDeployment -Session $guestSession -Mode Capture -GuestConfig $config.vm -Installation $config.guest_installation -LegacyRoot $legacyRoot -Adopt ([bool]$AdoptStatusLine)
-            $rollback.Guest.Files = $captured | ConvertFrom-Json
-            $recoveryBinding = @{
-                VmId = $vm.Id; GuestUser = $guestUser; Credential = $credential
-                BlobPath = Join-Path $lockedDir 'recovery.dpapi'
-                SaltPath = Join-Path $lockedDir 'recovery.salt'
+            if ($guestSession) { Close-DirectSession $guestSession; $guestSession = $null }
+            foreach ($recEntry in $rollback.Files) {
+                if ($recEntry.Path -ieq $entropyPath) { Assert-HostEntryMatchesPrevious $recEntry }
+                elseif ($recEntry.Path -ieq $dpapiPath) { Assert-HostEntryMatchesPrevious $recEntry }
             }
-            Save-MachineCredential @recoveryBinding
-            $rollback.GuestDirty = $true
-            Save-Recovery $rollback
-            Invoke-GuestDeployment -Session $guestSession -Mode Apply -GuestConfig $config.vm -Installation $config.guest_installation -LegacyRoot $legacyRoot -Previous $rollback.Guest.Files -Adopt ([bool]$AdoptStatusLine) | Out-Null
+            Write-AtomicBytes -Path $entropyPath -Bytes $sealedHostCred.Salt -Locked
+            Write-AtomicBytes -Path $dpapiPath -Bytes $sealedHostCred.Protected -Locked
+        } finally {
+            if ($sealedHostCred.Salt) { [Array]::Clear($sealedHostCred.Salt, 0, $sealedHostCred.Salt.Length) }
+            if ($sealedHostCred.Protected) { [Array]::Clear($sealedHostCred.Protected, 0, $sealedHostCred.Protected.Length) }
         }
-        if ($guestSession) { Close-DirectSession $guestSession; $guestSession = $null }
-        Save-MachineCredential $vm.Id $guestUser $credential
         if ([IO.File]::Exists($credentialXml) -and ((Test-Descendant $credentialXml $lockedDir) -or $xmlVerified)) {
-            $rollback.Files += Get-RecoveryFile $credentialXml -AclOnly
-            Save-Recovery $rollback
             Set-BridgeLockedAcl $credentialXml -ReadAccount $studioSid
         }
 
         foreach ($name in $files.Keys) {
-            Write-AtomicBytes -Path (Join-Path $lockedBin $name) -Bytes $files[$name] -Locked
+            $destPath = Join-Path $lockedBin $name
+            foreach ($recEntry in $rollback.Files) {
+                if ($recEntry.Path -ieq $destPath) {
+                    Assert-HostEntryMatchesPrevious $recEntry
+                }
+            }
+            Write-AtomicBytes -Path $destPath -Bytes $files[$name] -Locked
         }
         Set-BridgeLockedAcl $lockedDir -Directory -ReadAccount $studioSid -Layout Traverse
         Set-BridgeLockedAcl $lockedBin -Directory -ReadAccount $studioSid -Layout Traverse

@@ -6,7 +6,9 @@ import { GlassToast, type ToastNotice } from './components/GlassToast';
 import { TopStatusBar } from './components/TopStatusBar';
 import { bridgeClient, SNAPSHOT_SECTIONS, snapshotCursor, type SnapshotResponse } from './services/bridge';
 import type {
+  ApiEnvelope,
   AppearanceSettings,
+  BridgeSnapshot,
   CatalogAction,
   IsolationAudit,
   ProfileCatalog,
@@ -34,6 +36,15 @@ interface AuditRequest {
   revision: number;
   epoch: string;
   generation: number;
+  auditId: string;
+}
+
+function generateAuditId(): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (typeof randomUuid === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(randomUuid)) {
+    return randomUuid;
+  }
+  return `audit_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function App() {
@@ -57,10 +68,13 @@ export function App() {
   const [audit, setAudit] = useState<{
     request: AuditRequest;
     pending: boolean;
+    audit_id?: string;
     result?: IsolationAudit;
     message?: string;
   } | null>(null);
   const auditRequestRef = useRef<AuditRequest | null>(null);
+  const activeAuditIdRef = useRef<string | null>(null);
+  const nativeDesktopMayBeVisibleRef = useRef(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const committedRef = useRef<SnapshotResponse<RevisionedSnapshot> | null>(null);
@@ -234,10 +248,23 @@ export function App() {
       const commit = { generation, transport, data: next };
       committedRef.current = commit;
       setSnapshotRecord(commit);
+      if (
+        transport === 'pywebview' &&
+        next.mode === 'live' &&
+        (next.vm.rdp_attached || next.vm.rdp_state === 'connected' || next.vm.rdp_state === 'connecting')
+      ) {
+        if (activeTabRef.current === 'desktop') {
+          nativeDesktopMayBeVisibleRef.current = true;
+        }
+      } else if (next.vm.rdp_state === 'disconnected' && !next.vm.rdp_attached) {
+        nativeDesktopMayBeVisibleRef.current = false;
+      }
       if (!sameBinding) {
+        nativeDesktopMayBeVisibleRef.current = false;
         setConfig(null);
         setCatalog(null);
         auditRequestRef.current = null;
+        activeAuditIdRef.current = null;
         setAudit(null);
         setDesktopFullscreen(false);
         setFullscreenTransitioning(false);
@@ -308,11 +335,6 @@ export function App() {
     webview?.addEventListener('message', onNativeMessage as EventListener);
     document.addEventListener('visibilitychange', onDocumentVisibility);
 
-    const poll = window.setInterval(() => {
-      if (!document.hidden && nativeVisibleRef.current && (committedRef.current || !refreshQueueRef.current.active)) {
-        void refresh();
-      }
-    }, 5000);
     const tick = window.setInterval(() => {
       if (!document.hidden && nativeVisibleRef.current) setNow(Date.now());
     }, 1000);
@@ -322,39 +344,176 @@ export function App() {
       window.removeEventListener('pywebviewready', onPywebviewReady);
       webview?.removeEventListener('message', onNativeMessage as EventListener);
       document.removeEventListener('visibilitychange', onDocumentVisibility);
-      window.clearInterval(poll);
       window.clearInterval(tick);
     };
   }, [refresh]);
 
-  const runAction = useCallback(
-    async (
+  const pollIntervalMs = Math.min(
+    30000,
+    Math.max(1500, snapshot?.config_summary?.poll_interval_ms ?? 5000)
+  );
+
+  useEffect(() => {
+    const poll = window.setInterval(() => {
+      if (!document.hidden && nativeVisibleRef.current && (committedRef.current || !refreshQueueRef.current.active)) {
+        void refresh();
+      }
+    }, pollIntervalMs);
+    return () => window.clearInterval(poll);
+  }, [pollIntervalMs, refresh]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    if (activeTab === 'desktop') {
+      if (
+        transport === 'pywebview' &&
+        snapshot.mode === 'live' &&
+        (snapshot.vm.rdp_attached || snapshot.vm.rdp_state === 'connected' || snapshot.vm.rdp_state === 'connecting')
+      ) {
+        nativeDesktopMayBeVisibleRef.current = true;
+      }
+      return;
+    }
+
+    const mightStillBeVisible =
+      transport === 'pywebview' &&
+      snapshot.mode === 'live' &&
+      (Boolean(snapshot.vm.rdp_attached) ||
+        nativeDesktopMayBeVisibleRef.current ||
+        snapshot.vm.rdp_state !== 'disconnected');
+    if (!mightStillBeVisible) return;
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    const epoch = snapshot.snapshot_epoch;
+
+    const scheduleRetry = () => {
+      if (cancelled || retryTimer !== null) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (cancelled || activeTabRef.current === 'desktop') return;
+        const latestEpoch = committedRef.current?.data.snapshot_epoch ?? epoch;
+        void hideNativeDesktop(latestEpoch)
+          .then((res) => {
+            if (!cancelled && !res.attached) {
+              nativeDesktopMayBeVisibleRef.current = false;
+            }
+          })
+          .catch(() => {});
+      }, 60);
+    };
+
+    void hideNativeDesktop(epoch)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.attached) {
+          scheduleRetry();
+        } else {
+          nativeDesktopMayBeVisibleRef.current = false;
+        }
+      })
+      .catch(() => {
+        scheduleRetry();
+      });
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [
+    activeTab,
+    transport,
+    snapshot?.mode,
+    snapshot?.snapshot_epoch,
+    snapshot?.vm.rdp_attached,
+    snapshot?.vm.rdp_state,
+  ]);
+
+  const executeWorkspaceAction = useCallback(
+    async <T,>(
       actionKey: string,
-      methodName: string,
-      payload?: Record<string, unknown>,
-      okMessage?: string
+      invoke: (epoch: string | undefined) => Promise<ApiEnvelope<T>>,
+      options?: {
+        onSuccess?: (data: T | null) => void;
+        refreshConfigAfter?: boolean;
+      }
     ) => {
+      if (pendingAction === 'switch_profile') return;
       const epoch = committedRef.current?.data.snapshot_epoch;
       setPendingAction(actionKey);
       try {
-        const res = await bridgeClient.callAction(methodName, payload);
+        const res = await invoke(epoch);
         if (epoch !== committedRef.current?.data.snapshot_epoch) return;
         if (!res.ok) {
-          showNotice(res.error?.message || `操作失败：${methodName}`, 'danger');
-        } else if (okMessage) {
-          showNotice(okMessage, 'ok');
+          showNotice(res.error?.message || `操作失败：${actionKey}`, 'danger');
+          if (res.error?.code === 'PROFILE_CHANGED') await refresh();
+          return;
         }
         await refresh();
-        if (res.ok && methodName === 'vm_toggle_clipboard') await refreshConfig();
+        if (options?.refreshConfigAfter) await refreshConfig();
+        if (epoch === committedRef.current?.data.snapshot_epoch) {
+          options?.onSuccess?.(res.data);
+        }
       } finally {
         if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
-    [refresh, refreshConfig, showNotice]
+    [pendingAction, refresh, refreshConfig, showNotice]
   );
+
+  const handleConnectDesktop = useCallback(async () => {
+    await executeWorkspaceAction(
+      'vm_connect',
+      (epoch) => bridgeClient.connectDesktop(epoch),
+      {
+        onSuccess: (data) => {
+          const latestRdpState = committedRef.current?.data.vm.rdp_state;
+          if (data?.status === 'connecting' || latestRdpState === 'connecting') {
+            showNotice('正在连接远程桌面…', 'info');
+          } else {
+            showNotice('已建立远程桌面连接', 'ok');
+          }
+        },
+      }
+    );
+  }, [executeWorkspaceAction, showNotice]);
+
+  const handleDisconnectDesktop = useCallback(async () => {
+    await executeWorkspaceAction(
+      'vm_disconnect',
+      (epoch) => bridgeClient.disconnectDesktop(epoch),
+      {
+        onSuccess: () => {
+          nativeDesktopMayBeVisibleRef.current = false;
+          showNotice('已断开画面，虚拟机保持后台运行', 'ok');
+        },
+      }
+    );
+  }, [executeWorkspaceAction, showNotice]);
+
+  const handleRefreshQuota = useCallback(async () => {
+    await executeWorkspaceAction<BridgeSnapshot>(
+      'bridge_refresh_quota',
+      (epoch) => bridgeClient.refreshBridgeQuota(epoch),
+      {
+        onSuccess: (data) => {
+          const refreshState =
+            data?.quota_refresh_state ?? committedRef.current?.data.bridge.quota_refresh_state;
+          if (refreshState === 'deferred') {
+            showNotice('客机未开机或暂缓采样，展示当前本地缓存', 'info');
+          } else if (refreshState === 'failed' || refreshState === 'timeout') {
+            showNotice('额度刷新未收到新采样，展示当前缓存', 'warn');
+          } else {
+            showNotice('已同步最新额度缓存', 'ok');
+          }
+        },
+      }
+    );
+  }, [executeWorkspaceAction, showNotice]);
 
   const handleSaveConfig = useCallback(
     async (patch: Partial<EditableConfig>, message: string, epoch: string) => {
+      if (pendingAction === 'switch_profile') return false;
       if (epoch !== committedRef.current?.data.snapshot_epoch) return false;
       setPendingAction('save_config');
       try {
@@ -366,6 +525,7 @@ export function App() {
         }
         if (catalog?.schema_version === '1.1') {
           auditRequestRef.current = null;
+          activeAuditIdRef.current = null;
           setAudit(null);
         }
         await refresh();
@@ -377,12 +537,13 @@ export function App() {
         if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
-    [catalog?.schema_version, refresh, refreshCatalog, refreshConfig, showNotice]
+    [catalog?.schema_version, pendingAction, refresh, refreshCatalog, refreshConfig, showNotice]
   );
 
   const handleCatalogAction = useCallback(async (
     action: CatalogAction, payload: Record<string, unknown>, revision: number,
   ) => {
+    if (pendingAction === 'switch_profile') return false;
     const epoch = committedRef.current?.data.snapshot_epoch;
     setPendingAction(action);
     try {
@@ -398,23 +559,40 @@ export function App() {
     } finally {
       if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
     }
-  }, [refresh, refreshCatalog, refreshConfig, showNotice]);
+  }, [pendingAction, refresh, refreshCatalog, refreshConfig, showNotice]);
 
   const handleRunAudit = async (profileId: string, revision: number) => {
+    if (pendingAction === 'switch_profile') return;
     const binding = committedRef.current;
     if (!binding || auditRequestRef.current) return;
-    const request = { profileId, revision, epoch: binding.data.snapshot_epoch, generation: binding.generation };
+    const auditId = generateAuditId();
+    const request: AuditRequest = {
+      profileId,
+      revision,
+      epoch: binding.data.snapshot_epoch,
+      generation: binding.generation,
+      auditId,
+    };
     auditRequestRef.current = request;
-    setAudit({ request, pending: true });
-    const response = await bridgeClient.runAudit(profileId, revision);
+    activeAuditIdRef.current = auditId;
+    setAudit({ request, pending: true, audit_id: auditId });
+    const response = await bridgeClient.runIsolationAudit(
+      profileId,
+      revision,
+      auditId
+    );
     if (auditRequestRef.current !== request) return;
     auditRequestRef.current = null;
+    if (activeAuditIdRef.current === auditId) {
+      activeAuditIdRef.current = null;
+    }
     if (!mountedRef.current || request.generation !== bridgeClient.getTransportGeneration()
       || committedRef.current?.data.snapshot_epoch !== request.epoch) return;
     if (response.error?.code === 'PROFILE_CHANGED') void refreshCatalog();
     setAudit({
       request,
       pending: false,
+      audit_id: response.data?.audit_id ?? auditId,
       result: response.data ?? undefined,
       message: response.ok ? undefined : response.error?.message ?? '隔离审计失败',
     });
@@ -423,21 +601,24 @@ export function App() {
   const handleCancelAudit = async () => {
     const request = auditRequestRef.current;
     if (!request) return;
-    const response = await bridgeClient.cancelAudit();
+    const targetAuditId =
+      activeAuditIdRef.current ?? request.auditId ?? audit?.audit_id ?? audit?.result?.audit_id;
+    const response = await bridgeClient.cancelIsolationAudit(targetAuditId);
     if (auditRequestRef.current !== request || !mountedRef.current) return;
     if (!response.ok) showNotice(response.error?.message ?? '取消审计失败', 'danger');
   };
 
   const handleUpdatePlanSettings = useCallback(
     async (payload: PlanSettingsPayload) => {
+      if (pendingAction === 'switch_profile') return;
       const epoch = committedRef.current?.data.snapshot_epoch;
       setPendingAction('bridge_update_plan_settings');
       try {
-        const res = await bridgeClient.updatePlanSettings(payload);
+        const res = await bridgeClient.updatePlanSettings(payload, epoch);
         if (epoch !== committedRef.current?.data.snapshot_epoch) return;
         if (!res.ok) {
           showNotice(res.error?.message || '更新桥接设置失败', 'danger');
-          if (res.error?.code === 'CONFIG_CONFLICT') await refresh();
+          if (res.error?.code === 'CONFIG_CONFLICT' || res.error?.code === 'PROFILE_CHANGED') await refresh();
           return;
         }
         await refresh();
@@ -454,7 +635,7 @@ export function App() {
         if (epoch === committedRef.current?.data.snapshot_epoch) setPendingAction(null);
       }
     },
-    [refresh, refreshConfig, showNotice]
+    [pendingAction, refresh, refreshConfig, showNotice]
   );
 
   const handleCopyText = useCallback(
@@ -628,15 +809,22 @@ export function App() {
               }}
               onCloseShutdown={closeShutdown}
               onChangeAppearance={setAppearance}
-              onRefresh={() => void runAction('network_verify', 'network_verify', {}, '已完成状态与出口核验')}
-              onPowerToggle={() =>
-                void runAction(
-                  'vm_power',
-                  'vm_power',
-                  { action: snapshot.vm.state === 'Running' ? 'stop' : 'start' },
-                  snapshot.vm.state === 'Running' ? '已发送安全关机指令' : '虚拟机已启动'
+              onRefresh={() =>
+                void executeWorkspaceAction(
+                  'network_verify',
+                  (epoch) => bridgeClient.verifyNetwork(epoch),
+                  { onSuccess: () => showNotice('已完成状态与出口核验', 'ok') }
                 )
               }
+              onPowerToggle={() => {
+                const action = snapshot.vm.state === 'Running' ? 'stop' : 'start';
+                const okMsg = action === 'stop' ? '已发送安全关机指令' : '虚拟机已启动';
+                void executeWorkspaceAction(
+                  'vm_power',
+                  (epoch) => bridgeClient.vmPower(action, epoch),
+                  { onSuccess: () => showNotice(okMsg, 'ok') }
+                );
+              }}
             />
           )}
 
@@ -667,8 +855,8 @@ export function App() {
                     fullscreen={isDesktopFullscreen}
                     fullscreenTransitioning={fullscreenTransitioning}
                     onToggleFullscreen={(next) => void handleSetFullscreen(next)}
-                    onConnect={() => void runAction('vm_connect', 'vm_connect', {}, '已建立远程桌面连接')}
-                    onDisconnect={() => void runAction('vm_disconnect', 'vm_disconnect', {}, '已断开画面，虚拟机保持后台运行')}
+                    onConnect={() => void handleConnectDesktop()}
+                    onDisconnect={() => void handleDisconnectDesktop()}
                   />
                 )}
 
@@ -680,14 +868,31 @@ export function App() {
                     snapshot={snapshot}
                     config={config}
                     pendingAction={pendingAction}
-                    onVerifyNetwork={() => void runAction('network_verify', 'network_verify', {}, '出口核验已更新')}
-                    onRestartGateway={() => void runAction('network_restart_gateway', 'network_restart_gateway', {}, '已重启网关服务')}
+                    onVerifyNetwork={() =>
+                      void executeWorkspaceAction(
+                        'network_verify',
+                        (epoch) => bridgeClient.verifyNetwork(epoch),
+                        { onSuccess: () => showNotice('出口核验已更新', 'ok') }
+                      )
+                    }
+                    onRestartGateway={() =>
+                      void executeWorkspaceAction(
+                        'network_restart_gateway',
+                        (epoch) => bridgeClient.restartGateway(epoch),
+                        { onSuccess: () => showNotice('已重启网关服务', 'ok') }
+                      )
+                    }
                     onServiceAction={(id, action) =>
-                      void runAction(
+                      void executeWorkspaceAction(
                         `service:${id}:${action}`,
-                        'service_action',
-                        { id, action },
-                        action === 'inspect' ? '伴随服务巡检完成' : action === 'start' ? '伴随服务已启动' : '伴随服务已停止'
+                        (epoch) => bridgeClient.serviceAction(id, action, epoch),
+                        {
+                          onSuccess: () =>
+                            showNotice(
+                              action === 'inspect' ? '伴随服务巡检完成' : action === 'start' ? '伴随服务已启动' : '伴随服务已停止',
+                              'ok'
+                            ),
+                        }
                       )
                     }
                     onSaveConfig={handleSaveConfig}
@@ -702,17 +907,31 @@ export function App() {
                     snapshot={snapshot}
                     now={now}
                     pendingAction={pendingAction}
-                    onResetBreaker={() => void runAction('bridge_reset_breaker', 'bridge_reset_breaker', {}, '熔断器已复位')}
-                    onResetSession={(slug) =>
-                      void runAction(
-                        `session:${slug}`,
-                        'bridge_reset_session',
-                        { slug },
-                        slug === '*' ? '已清空全部会话' : `已重置会话：${slug}`
+                    onResetBreaker={() =>
+                      void executeWorkspaceAction(
+                        'bridge_reset_breaker',
+                        (epoch) => bridgeClient.resetCircuitBreaker(epoch),
+                        { onSuccess: () => showNotice('熔断器已复位', 'ok') }
                       )
                     }
-                    onRestartDaemon={() => void runAction('bridge_restart_daemon', 'bridge_restart_daemon', {}, '桥接守护进程已重启')}
-                    onRefreshQuota={() => void runAction('bridge_refresh_quota', 'bridge_refresh_quota', {}, '已刷新本地额度缓存')}
+                    onResetSession={(slug) =>
+                      void executeWorkspaceAction(
+                        `session:${slug}`,
+                        (epoch) => bridgeClient.resetBridgeSession(slug, epoch),
+                        {
+                          onSuccess: () =>
+                            showNotice(slug === '*' ? '已清空全部会话' : `已重置会话：${slug}`, 'ok'),
+                        }
+                      )
+                    }
+                    onRestartDaemon={() =>
+                      void executeWorkspaceAction(
+                        'bridge_restart_daemon',
+                        (epoch) => bridgeClient.restartBridgeDaemon(epoch),
+                        { onSuccess: () => showNotice('桥接守护进程已重启', 'ok') }
+                      )
+                    }
+                    onRefreshQuota={() => void handleRefreshQuota()}
                     onUpdatePlanSettings={(p) => void handleUpdatePlanSettings(p)}
                     onCopyText={handleCopyText}
                   />
@@ -735,19 +954,21 @@ export function App() {
                     pendingAction={pendingAction}
                     onChangeAppearance={setAppearance}
                     onApplyMemoryPreset={(preset_id) =>
-                      void runAction(
+                      void executeWorkspaceAction(
                         'vm_apply_memory_preset',
-                        'vm_apply_memory_preset',
-                        { preset_id, allow_restart: true },
-                        `已应用动态内存档位：${preset_id}`
+                        (epoch) => bridgeClient.applyMemoryPreset(preset_id, true, epoch),
+                        { onSuccess: () => showNotice(`已应用动态内存档位：${preset_id}`, 'ok') }
                       )
                     }
                     onToggleClipboard={(enabled) =>
-                      void runAction(
+                      void executeWorkspaceAction(
                         'vm_toggle_clipboard',
-                        'vm_toggle_clipboard',
-                        { enabled },
-                        enabled ? '已开启 RDP 剪贴板互通' : '已关闭 RDP 剪贴板'
+                        (epoch) => bridgeClient.toggleClipboard(enabled, epoch),
+                        {
+                          refreshConfigAfter: true,
+                          onSuccess: () =>
+                            showNotice(enabled ? '已开启 RDP 剪贴板互通' : '已关闭 RDP 剪贴板', 'ok'),
+                        }
                       )
                     }
                   />
