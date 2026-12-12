@@ -1,4 +1,4 @@
-# ClaudeVM Studio — Backend-Frontend API Contract (`v2.0`)
+# ClaudeVM Studio — Backend-Frontend API Contract (`v2.1`)
 
 This document is the single source of truth between the **React + TypeScript + Vite Frontend (`frontend/`)** and the **Python 3.12 Backend (`backend/`)**.
 
@@ -245,8 +245,8 @@ Switching requires an acknowledged native detach before writing the active ID. A
 
 | Method | Payload | Data |
 | --- | --- | --- |
-| `studio_run_audit` | `{ profile_id, catalog_revision }` | `{ checks: [{ check, status, code, summary }] }` |
-| `studio_cancel_audit` | `{}` | `{ cancelled: boolean }` |
+| `studio_run_audit` | `{ profile_id, catalog_revision, audit_id? }` | `{ audit_id?: string, checks: [{ check, status, code, summary }] }` |
+| `studio_cancel_audit` | `{ audit_id? }` | `{ cancelled: boolean }` |
 
 Use the desktop API or `POST /api/v1/actions/<method>`. Run only on explicit operator request. A profile can be inactive or have its RDP session disconnected. One audit can run at a time. Cancel concurrently through the separate action. `cancelled: true` acknowledges cancellation, and the pending run returns `AUDIT_CANCELLED`. A second run returns `AUDIT_BUSY` until the preceding worker exits. An unexpected audit failure returns `AUDIT_UNAVAILABLE`. A stale revision or a binding change returns `PROFILE_CHANGED`. Theme, plan and clipboard edits preserve the audit.
 
@@ -261,6 +261,8 @@ Run [New-IsolatedVmIdentity.ps1](../tools/New-IsolatedVmIdentity.ps1) from eleva
 On a Running VM with the static MAC in place, use `-Apply -RenameGuest -GuestComputerName <reviewed-name> -CredentialFile <clixml-reference>` to stage and read back the guest rename. Add `-RebootGuest` to reboot and verify the active hostname. The JSON marks the hostname as `proposed`, `pending_reboot` or `verified`. Apply the verified pins through profile edit. Hostname collision checks cover catalog pins and the names observable through local inventory and Hyper-V guest data exchange. [Microsoft Hyper-V data exchange](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/integration-services-data-exchange)
 
 ## 3. VM & Embedded RDP Endpoints
+
+For schema `2.0` catalogs, every mutating VM, network, companion-service, and bridge action (`vm_connect`, `vm_disconnect`, `vm_power`, `vm_apply_memory_preset`, `vm_toggle_clipboard`, `network_verify`, `network_restart_gateway`, `service_action`, `bridge_reset_breaker`, `bridge_reset_session`, `bridge_restart_daemon`, `bridge_update_plan_settings`, `bridge_refresh_quota`) requires `expected_snapshot_epoch` from the active snapshot and returns `PROFILE_CHANGED` when missing or mismatched. Plain `1.1` profiles accept the legacy payload when `expected_snapshot_epoch` is omitted and enforce it when supplied.
 
 ### 3.1 `vm_connect()`
 
@@ -346,17 +348,17 @@ Clears `circuit_breaker.json` cleanly so queued or subsequent MCP calls can resu
 - Input: `{ "slug": "default" }` (or `"*"` to clear all saved session IDs).
 
 ### 5.3 `bridge_restart_daemon()`
-Restarts the configured `daemon_task_name` (if set) and returns updated `bridge` block.
+Restarts the configured `daemon_task_name` (if set) when no MCP call or queued/running bridge job is active (returns `ACTION_BUSY` if the single-flight lock or job queue is busy), and returns updated `bridge` block.
 
 ### 5.4 `bridge_update_plan_settings(payload)`
 - Input: `{ "plan_label": "Claude Max 5x", "has_five_hour_limit": false, "has_weekly_limit": true, "has_weekly_opus_limit": true }`
-- The plan fields update `bridge.plan` in the Studio config. An effort-only request uses `{ "default_effort": "high" }` and leaves the plan settings intact.
+- The plan fields update `bridge.plan` in the Studio config. An effort-only request uses `{ "default_effort": "high" }` and leaves the plan settings intact. When `effort_source` is `"bridge"`, `default_effort` cannot be combined with Studio plan fields in a single request (`INVALID_PAYLOAD`).
 - `default_effort` accepts `auto`, `low`, `medium`, `high`, `xhigh` and `max`. `effort_source` is `studio` for the local fallback, `bridge` for a validated user-mode instance binding, or `unavailable` for an inaccessible or unsafe binding.
 - With `effort_source: "bridge"` include `effort_revision` from the snapshot. The backend validates the revision and atomically updates `policy.default_effort` alone in the bound file. A stale revision returns `CONFIG_CONFLICT`. A read-only or inaccessible file returns `CONFIG_WRITE_FAILED`. Protected daemon configuration requires the installer.
 - Successful requests return the updated `bridge` block.
 
 ### 5.5 `bridge_refresh_quota()`
 
-In live mode, atomically writes `quota_refresh_request.json` beside the configured bridge status file. The request contains a UTC `requested_at` timestamp. The backend waits up to 2.5 seconds for the status file signature to change.
+In live mode, atomically writes `quota_refresh_request.json` beside the configured bridge status file. The request contains a UTC `requested_at` timestamp. The backend waits up to 2.5 seconds for `quota_refresh_ack.requested_at` in `status.json` to match `requested_at`.
 
 Returns the current `bridge` block as response data, including when the daemon is offline or the wait expires. In mock mode, it returns the current mock bridge block. The quota's `sampled_at` is the newest valid sample time from the active official windows, and `source_kind` is one of `claude_desktop_history`, `claude_code_stream`, `claude_code_statusline`, `claude_local_cache`, `oauth_api`, `mixed`, or `null`. When official quota data is unavailable, `source` is `local_counter` and both fields are `null`.

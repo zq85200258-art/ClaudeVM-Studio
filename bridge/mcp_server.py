@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
+__version__ = "2.1.0"
 if __package__:
     from . import gate
     from . import config_loader
@@ -2059,7 +2060,7 @@ def handle_request(server: ClaudeVMBridgeServer, request: dict[str, Any]) -> dic
         result: dict[str, Any] = {
             "protocolVersion": proto,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "claude-vm-bridge", "version": "1.0.0"},
+            "serverInfo": {"name": "claude-vm-bridge", "version": __version__},
         }
     elif method == "ping":
         result = {}
