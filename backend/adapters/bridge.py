@@ -112,7 +112,7 @@ def window_sampled_at(window, fallback):
     return fallback if timestamp is None else timestamp
 
 
-def quota_snapshot(plan, status, calls, now):
+def quota_snapshot(plan, status, calls, now, *, cooldown_bounds=None):
     official = official_usage(status)
     five = as_dict(official.get("five_hour"))
     week = as_dict(official.get("weekly", official.get("seven_day")))
@@ -162,6 +162,7 @@ def quota_snapshot(plan, status, calls, now):
     week_enabled = plan["has_weekly_limit"]
     opus_enabled = plan["has_weekly_opus_limit"]
     cooldown = plan["cooldown_sec"]
+    cooldown_min, cooldown_max = cooldown_bounds if cooldown_bounds is not None else (cooldown, cooldown)
     quota = as_dict(status.get("quota"))
     guard = as_dict(status.get("local_guard", quota.get("local_guard")))
     # A call up to five seconds ahead of this clock counts as occurring now.
@@ -200,8 +201,8 @@ def quota_snapshot(plan, status, calls, now):
             ),
         },
         "local_guard": {
-            "cooldown_min_sec": count(guard.get("cooldown_min_sec", cooldown)),
-            "cooldown_max_sec": count(guard.get("cooldown_max_sec", cooldown)),
+            "cooldown_min_sec": count(guard.get("cooldown_min_sec", cooldown_min)),
+            "cooldown_max_sec": count(guard.get("cooldown_max_sec", cooldown_max)),
             "cooldown_remaining_sec": count(remaining),
             "cooldown_until": timestamp_or_none(until),
         },
@@ -213,6 +214,29 @@ def safe_ip(value):
         return str(ipaddress.ip_address(value)) if isinstance(value, str) else ""
     except ValueError:
         return ""
+
+
+def safe_last_error(raw):
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        if raw.startswith("Guest health probe failed:") and "exceeded its deadline" in raw:
+            return "Guest health probe timed out."
+        if raw.startswith("Guest health probe failed:"):
+            return "Guest health probe failed."
+        if "does not have current matching proof" in raw or "gateway route is unavailable" in raw:
+            return "Guest egress route verification failed."
+        if "gateway is manually paused" in raw:
+            return "Gateway is manually paused."
+        if raw.startswith("Credential load failed:"):
+            return "VMBus credential load failed."
+        if raw.startswith("Airlock rejected"):
+            return "Last job was rejected by the security airlock."
+        if "could not complete or validate the guest job" in raw or "Queued job processing failed" in raw:
+            return "Last queued job failed."
+        if raw.startswith("Job timed out after"):
+            return "Last queued job timed out."
+    return "The bridge reported an error."
 
 
 def status_signature(path):
@@ -253,28 +277,35 @@ def render_bridge(config, sample, *, now=None, effort=None):
     else:
         age = None
     stale = age is None or age > 60 or status.get("daemon_stale") is True
+    daemon_stopped = status.get("daemon") in ("stopped", "offline", "error")
     enabled = config["enabled"]
     until = parse_time(breaker.get("until"))
     tripped = breaker.get("tripped") is True and (until is None or until > now)
     queues = as_dict(status.get("queues"))
+    effort_fields = {
+        "default_effort": effort["default_effort"],
+        "effort_source": effort["effort_source"],
+        "effort_revision": effort["effort_revision"],
+    } if effort is not None else {
+        "default_effort": config.get("default_effort", "auto"),
+        "effort_source": "unavailable" if enabled and config.get("config_path") else "studio",
+        "effort_revision": None,
+    }
+    cooldown_bounds = effort.get("cooldown_bounds") if effort is not None else None
     return {
         "enabled": enabled,
-        "daemon_healthy": enabled and not stale and status.get("daemon_healthy", True) is True,
+        "daemon_healthy": enabled and not stale and not daemon_stopped and status.get("daemon_healthy", True) is True,
         "daemon_stale": enabled and stale,
         "heartbeat_age_sec": round(age or 0, 1),
         "heartbeat_at": iso_utc(heartbeat) if heartbeat is not None else None,
         "guest_claude_installed": status.get("guest_claude_installed") is True,
         "guest_claude_logged_in": status.get("guest_claude_logged_in") is True,
         "default_model": config["default_model"],
-        **(effort if effort is not None else {
-            "default_effort": config.get("default_effort", "auto"),
-            "effort_source": "unavailable" if enabled and config.get("config_path") else "studio",
-            "effort_revision": None,
-        }),
+        **effort_fields,
         "guest_exit_ip": safe_ip(status.get("guest_exit_ip")),
-        "last_error": "The bridge reported an error." if status.get("last_error") else "",
+        "last_error": safe_last_error(status.get("last_error")),
         "queues": {key: count(queues.get(key)) for key in ("queued", "running", "completed")},
-        "quota": quota_snapshot(config["plan"], status, calls, now),
+        "quota": quota_snapshot(config["plan"], status, calls, now, cooldown_bounds=cooldown_bounds),
         "circuit_breaker": {
             "tripped": tripped,
             "reason": "Local guard is paused." if tripped else "",
@@ -335,22 +366,23 @@ class BridgeAdapter:
                 writable = False
             else:
                 _winapi.CloseHandle(handle)
-        return (path, identity, raw, writable), overrides, config["policy"]["default_effort"]
+        return (path, identity, raw, writable), overrides, config["policy"]
 
     def _read_effort(self):
         if not self.effort_bound:
             return None
         try:
-            observed, _, effort = self._observe_effort()
+            observed, _, policy = self._observe_effort()
         except (OSError, ValueError, BackendError, RecursionError, RuntimeError):
             self._effort_observation = self._effort_revision = None
             return None
         if observed != self._effort_observation:
             self._effort_observation, self._effort_revision = observed, uuid4().hex
         return {
-            "default_effort": effort,
+            "default_effort": policy["default_effort"],
             "effort_source": "bridge",
             "effort_revision": self._effort_revision if observed[3] else None,
+            "cooldown_bounds": (policy["cooldown_min_sec"], policy["cooldown_max_sec"]),
         }
 
     @staticmethod
@@ -383,7 +415,8 @@ class BridgeAdapter:
         if value not in EFFORT_LEVELS:
             raise BackendError("CONFIG_INVALID", "Invalid thinking effort.")
         try:
-            observed, overrides, previous = self._observe_effort()
+            observed, overrides, policy = self._observe_effort()
+            previous = policy["default_effort"]
             path = observed[0]
             if not observed[3]:
                 raise PermissionError

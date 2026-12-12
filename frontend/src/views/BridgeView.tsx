@@ -18,7 +18,14 @@ import {
 import { motion } from 'motion/react';
 import { ConfirmPopover, GlassPopover } from '../components/GlassPopover';
 import { THINKING_EFFORTS, type CockpitSnapshot, type PlanSettingsPayload, type ThinkingEffort } from '../types/api';
-import { formatQuotaSourceKind, formatResetCountdown, formatSampleAge, isSampleStale } from '../utils/configAi';
+import {
+  formatElapsedCompact,
+  formatQuotaSourceKind,
+  formatResetCountdown,
+  formatSampleAge,
+  isSampleStale,
+  translateBridgeError,
+} from '../utils/configAi';
 import { SPRING_SURFACE } from '../utils/springs';
 
 interface BridgeViewProps {
@@ -55,6 +62,9 @@ export function BridgeView({
   const { quota } = bridge;
   const guard = quota.local_guard;
   const cooldown = remainingSeconds(guard.cooldown_until, guard.cooldown_remaining_sec, now);
+  const heartbeatAge = elapsedSeconds(bridge.heartbeat_at, bridge.heartbeat_age_sec, now);
+  const daemonOnline = bridge.daemon_healthy && !bridge.daemon_stale;
+  const bridgeErrorText = translateBridgeError(bridge.last_error);
 
   const [showPlanConfig, setShowPlanConfig] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -402,8 +412,12 @@ export function BridgeView({
           <div className="kv-list">
             <div className="kv-row">
               <span className="kv-key">守护进程心跳</span>
-              <span className={`badge ${bridge.daemon_healthy && !bridge.daemon_stale ? 'ok' : 'danger'} tabular`}>
-                {bridge.daemon_healthy ? `在线 · ${elapsedSeconds(bridge.heartbeat_at, bridge.heartbeat_age_sec, now).toFixed(1)}s 前` : '异常'}
+              <span className={`badge ${daemonOnline ? 'ok' : 'danger'} tabular`}>
+                {daemonOnline
+                  ? `在线 · ${formatElapsedCompact(heartbeatAge)} 前`
+                  : bridge.heartbeat_at
+                    ? `心跳超时 · ${formatElapsedCompact(heartbeatAge)} 前`
+                    : '未运行'}
               </span>
             </div>
             <div className="kv-row">
@@ -430,6 +444,13 @@ export function BridgeView({
               </span>
             </div>
           </div>
+
+          {bridgeErrorText && (
+            <div className={`bridge-diagnostic-banner ${daemonOnline ? 'warn' : 'danger'}`} role="status">
+              <AlertTriangle size={14} className="bridge-diagnostic-icon" />
+              <span>最近诊断：{bridgeErrorText}</span>
+            </div>
+          )}
         </section>
 
         <section className="glass-surface glass-card">
@@ -461,7 +482,9 @@ export function BridgeView({
             <div className="kv-row">
               <span className="kv-key">请求最小随机冷却</span>
               <span className="kv-val tabular">
-                {quota.local_guard.cooldown_min_sec}–{quota.local_guard.cooldown_max_sec} 秒
+                {quota.local_guard.cooldown_min_sec === quota.local_guard.cooldown_max_sec
+                  ? `${quota.local_guard.cooldown_min_sec} 秒`
+                  : `${quota.local_guard.cooldown_min_sec}–${quota.local_guard.cooldown_max_sec} 秒`}
               </span>
             </div>
             <div className="kv-row">

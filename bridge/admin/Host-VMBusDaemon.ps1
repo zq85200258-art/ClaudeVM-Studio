@@ -1101,9 +1101,11 @@ function Probe-GuestHealth {
                     $windowDurationSec = if ($name -eq 'five_hour') { 5 * 3600 } else { 7 * 86400 }
                     $reset = if ($winner -and $null -ne $winner.resets_at) {
                         $winner.resets_at
-                    } elseif ($resetWinner -and (-not $winner -or
-                        (($resetWinner.resets_at - $winner.sampled_at).TotalSeconds -le ($windowDurationSec + 180) -and
-                         $resetWinner.sampled_at -ge $winner.sampled_at.AddMinutes(-5)))) {
+                    } elseif ($resetWinner -and
+                        ($resetWinner.resets_at - $resetWinner.sampled_at).TotalSeconds -le ($windowDurationSec + 300) -and
+                        (-not $winner -or (
+                            $resetWinner.resets_at -gt $winner.sampled_at -and
+                            ($resetWinner.resets_at - $winner.sampled_at).TotalSeconds -le ($windowDurationSec + 300)))) {
                         $resetWinner.resets_at
                     }
                     if ($null -ne $reset) { $window.resets_at = $reset.ToString('o') }

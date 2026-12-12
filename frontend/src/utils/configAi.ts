@@ -413,3 +413,35 @@ export function formatUptime(sec: number): string {
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
 }
+
+export function formatElapsedCompact(sec: number): string {
+  const safe = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  if (safe < 60) return `${safe.toFixed(1)}s`;
+  if (safe < 3600) return `${Math.floor(safe / 60)}m ${Math.floor(safe % 60)}s`;
+  return `${Math.floor(safe / 3600)}h ${Math.floor((safe % 3600) / 60)}m`;
+}
+
+export function translateBridgeError(err: string): string {
+  if (!err) return '';
+  switch (err) {
+    case 'Guest health probe timed out.':
+      return '客机满载或繁忙，最近一次 VMBus 健康探针响应超时';
+    case 'Guest health probe failed.':
+      return '最近一次客机 VMBus 健康探针检测失败';
+    case 'Guest egress route verification failed.':
+      return '客机出站网关路由或出口核验未通过';
+    case 'Gateway is manually paused.':
+      return '出站网关处于手动暂停状态';
+    case 'VMBus credential load failed.':
+      return 'VMBus 客机凭据加载失败，请核对加密凭据文件';
+    case 'Last job was rejected by the security airlock.':
+      return '最近一次桥接任务被零中文 / 密钥安全死闸拦截';
+    case 'Last queued job failed.':
+      return '最近一次队列任务在客机内执行或校验失败';
+    case 'Last queued job timed out.':
+      return '最近一次队列任务执行超时';
+    case 'The bridge reported an error.':
+    default:
+      return '守护进程记录到异常（请检查桥接日志）';
+  }
+}

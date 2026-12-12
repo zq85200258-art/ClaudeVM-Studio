@@ -574,13 +574,14 @@ $directRunspaces = @{}
 
 function Close-DirectRunspace {
     param([System.Management.Automation.Runspaces.Runspace]$Runspace)
-    $Runspace.CloseAsync()
+    if ($null -eq $Runspace) { return }
+    try { $Runspace.CloseAsync() } catch { return }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($Runspace.RunspaceStateInfo.State -notin @('Closed', 'Broken')) {
-        if ($watch.ElapsedMilliseconds -ge 2000) { [Environment]::Exit(1) }
+        if ($watch.ElapsedMilliseconds -ge 2000) { return }
         Start-Sleep -Milliseconds 40
     }
-    $Runspace.Dispose()
+    try { $Runspace.Dispose() } catch {}
 }
 
 function Invoke-BoundedPowerShell {
@@ -597,23 +598,28 @@ function Invoke-BoundedPowerShell {
     }
     $worker = [powershell]::Create()
     $worker.Runspace = $Runspace
+    $abandoned = $false
     try {
         $null = $worker.AddScript('$ErrorActionPreference = "Stop";' + $Script.ToString())
         foreach ($value in $Arguments) { $null = $worker.AddArgument($value) }
         $pending = $worker.BeginInvoke()
         if (-not $pending.AsyncWaitHandle.WaitOne($TimeoutMs)) {
-            $abort = $worker.BeginStop($null, $null)
-            if (-not $abort.AsyncWaitHandle.WaitOne(2000) -or -not $pending.AsyncWaitHandle.WaitOne(500)) {
-                [Environment]::Exit(1)
+            $abort = $null
+            try { $abort = $worker.BeginStop($null, $null) } catch {}
+            if ($null -eq $abort -or -not $abort.AsyncWaitHandle.WaitOne(2000) -or -not $pending.AsyncWaitHandle.WaitOne(500)) {
+                $abandoned = $true
+                throw [TimeoutException]::new('The PowerShell operation exceeded its deadline.')
             }
-            $worker.EndStop($abort)
+            try { $worker.EndStop($abort) } catch {}
             throw [TimeoutException]::new('The PowerShell operation exceeded its deadline.')
         }
         $result = $worker.EndInvoke($pending)
         if ($worker.HadErrors) { throw $worker.Streams.Error[0] }
         return $result
     } finally {
-        $worker.Dispose()
+        if (-not $abandoned) {
+            try { $worker.Dispose() } catch {}
+        }
         if ($owns) { Close-DirectRunspace $Runspace }
     }
 }
@@ -649,13 +655,16 @@ function Invoke-DirectCommand {
 
 function Close-DirectSession {
     param([System.Management.Automation.Runspaces.PSSession]$Session)
+    if ($null -eq $Session) { return }
     $owner = $directRunspaces[$Session.InstanceId]
     if ($null -eq $owner) { return }
     try {
-        Invoke-BoundedPowerShell -Runspace $owner -TimeoutMs 2000 -Arguments @($Session) -Script {
-            Remove-PSSession -Session $args[0] -ErrorAction Stop
-        } | Out-Null
-    } finally {
+        if ($Session.State -eq 'Opened') {
+            Invoke-BoundedPowerShell -Runspace $owner -TimeoutMs 2000 -Arguments @($Session) -Script {
+                Remove-PSSession -Session $args[0] -ErrorAction Stop
+            } | Out-Null
+        }
+    } catch {} finally {
         $directRunspaces.Remove($Session.InstanceId)
         Close-DirectRunspace $owner
     }
@@ -1572,9 +1581,11 @@ try {
         }
         $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs -WorkingDirectory $lockedBin
         $startup = New-ScheduledTaskTrigger -AtStartup
+        $keepalive = New-ScheduledTaskTrigger -Once -At ([DateTime]::UtcNow.Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        $keepalive.Repetition.StopAtDurationEnd = $false
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-        $null = Register-ScheduledTask @taskKey -Action $action -Trigger $startup -Principal $principal -Settings $settings -Force
+        $null = Register-ScheduledTask @taskKey -Action $action -Trigger @($startup, $keepalive) -Principal $principal -Settings $settings -Force
         $launchTime = [DateTimeOffset]::UtcNow
         Start-ScheduledTask @taskKey
         $null = Wait-DaemonHeartbeat -Since $launchTime -TimeoutSec 60

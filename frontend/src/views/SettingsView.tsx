@@ -120,42 +120,46 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
           }}>新建</button>
         )}
       </div>
-      {!legacy && catalog.profiles.map((profile) => {
-        const active = profile.id === catalog.active_profile_id;
-        return (
-          <div className="profile-entry" key={profile.id}>
-            <div>
-              <strong>{profile.profile_name}</strong>
-              <small>{profile.id}{profile.account_label ? ' · ' + profile.account_label : ''}{active ? ' · 当前' : ''}</small>
-            </div>
-            <button type="button" className="btn btn-sm" disabled={busy}
-              onClick={() => void openEditor(profile.id)}>编辑</button>
-            <button type="button" className="btn btn-sm" disabled={busy || active} onClick={(event) => {
-              setConfirmation({
-                anchor: event.currentTarget,
-                title: '从目录移除“' + profile.profile_name + '”？',
-                description: '虚拟机和文件会保留。',
-                apply: () => { void onCatalogAction('profile_remove', { profile_id: profile.id }, catalog.catalog_revision); },
-              });
-            }}>移除</button>
-          </div>
-        );
-      })}
+      {!legacy && catalog.profiles.length > 0 && (
+        <div className="profile-list">
+          {catalog.profiles.map((profile) => {
+            const active = profile.id === catalog.active_profile_id;
+            return (
+              <div className="profile-entry" key={profile.id}>
+                <div>
+                  <strong>{profile.profile_name}</strong>
+                  <small>{profile.id}{profile.account_label ? ' · ' + profile.account_label : ''}{active ? ' · 当前' : ''}</small>
+                </div>
+                <button type="button" className="btn btn-sm" disabled={busy}
+                  onClick={() => void openEditor(profile.id)}>编辑</button>
+                <button type="button" className="btn btn-sm" disabled={busy || active} onClick={(event) => {
+                  setConfirmation({
+                    anchor: event.currentTarget,
+                    title: '从目录移除“' + profile.profile_name + '”？',
+                    description: '虚拟机和文件会保留。',
+                    apply: () => { void onCatalogAction('profile_remove', { profile_id: profile.id }, catalog.catalog_revision); },
+                  });
+                }}>移除</button>
+              </div>
+            );
+          })}
+        </div>
+      )}
       {legacy && <p className="profile-hint">启用后会保留现有工作区，并备份已保存的 1.1 配置。添加第二个工作区前，请登记现有工作区的账号和身份绑定。</p>}
       {catalog.warnings.map((warning) => <p className="profile-hint" key={warning}>{warning}</p>)}
       {draft && (
         <div className="profile-editor">
-          {!draft.original && <label>工作区 ID
-            <input value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })}
+          {!draft.original && <label><span>工作区 ID</span>
+            <input className="glass-input" value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })}
               placeholder="workspace-2" maxLength={64} disabled={busy} />
           </label>}
-          <label>工作区配置
-            <textarea value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+          <label><span>工作区配置</span>
+            <textarea className="glass-textarea" value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })}
               spellCheck={false} rows={16} disabled={busy} />
           </label>
           <div className="profile-editor-actions">
             <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setDraft(null)}>取消</button>
-            <button type="button" className="btn btn-sm" disabled={busy || !draft.id} onClick={(event) => save(event.currentTarget)}>保存</button>
+            <button type="button" className="btn btn-sm btn-primary" disabled={busy || !draft.id} onClick={(event) => save(event.currentTarget)}>保存</button>
           </div>
         </div>
       )}
@@ -168,7 +172,7 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
         description={confirmation?.description}
         disabled={busy}
       />
-      {error && <p role="alert" className="profile-hint">{error}</p>}
+      {error && <p role="alert" className="profile-hint profile-error">{error}</p>}
     </section>
   );
 }
@@ -196,30 +200,55 @@ function AuditSettings({
   if (!catalog) return null;
   const selected = catalog.profiles.some(({ id }) => id === selection) ? selection : catalog.active_profile_id;
   const audited = catalog.profiles.find(({ id }) => id === auditProfileId);
+  const hasAuditStatus = Boolean(auditPending || auditMessage || (auditResult && audited));
 
   return (
     <section className="glass-surface glass-card profile-settings">
       <div className="card-head">
         <div className="card-title"><ShieldCheck size={17} color="var(--accent)" /> 隔离审计</div>
       </div>
-      <div className="profile-entry">
-        <label>工作区{' '}
-          <select className="profile-selector" value={selected} disabled={auditPending} onChange={(event) => setSelection(event.target.value)}>
-            {catalog.profiles.map(({ id, profile_name }) => <option key={id} value={id}>{profile_name}</option>)}
-          </select>
-        </label>
-        <button type="button" className="btn btn-sm" disabled={auditPending}
-          onClick={() => void onRunAudit(selected, catalog.catalog_revision)}>运行审计</button>
-        <button type="button" className="btn btn-sm" disabled={!auditPending || cancelling} onClick={() => {
-          setCancelling(true);
-          void onCancelAudit().finally(() => setCancelling(false));
-        }}>取消审计</button>
+      <div className="audit-toolbar">
+        <label className="audit-toolbar-label" htmlFor="audit-profile-select">工作区</label>
+        <select
+          id="audit-profile-select"
+          className="glass-input profile-selector"
+          value={selected}
+          disabled={auditPending}
+          onChange={(event) => setSelection(event.target.value)}
+        >
+          {catalog.profiles.map(({ id, profile_name }) => (
+            <option key={id} value={id}>{profile_name}</option>
+          ))}
+        </select>
+        <div className="audit-toolbar-actions">
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={auditPending}
+            onClick={() => void onRunAudit(selected, catalog.catalog_revision)}
+          >
+            运行审计
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!auditPending || cancelling}
+            onClick={() => {
+              setCancelling(true);
+              void onCancelAudit().finally(() => setCancelling(false));
+            }}
+          >
+            取消审计
+          </button>
+        </div>
       </div>
-      <div role="status">
-        {auditPending && <p className="profile-hint">正在收集只读证据，最长 30 秒。</p>}
-        {auditMessage && <p className="profile-hint">{auditMessage}</p>}
-        {auditResult && audited && <p className="profile-hint">{audited.profile_name} · 审计结果</p>}
-      </div>
+      {hasAuditStatus && (
+        <div className="audit-status" role="status">
+          {auditPending && <p className="profile-hint">正在收集只读证据，最长 30 秒。</p>}
+          {auditMessage && <p className="profile-hint">{auditMessage}</p>}
+          {auditResult && audited && <p className="profile-hint">{audited.profile_name} · 审计结果</p>}
+        </div>
+      )}
       {auditResult && audited && (
         <ul className="audit-results" aria-label="审计结果">
           {auditResult.checks.map(({ check, status, summary }) => (
@@ -260,10 +289,17 @@ export function SettingsView({
 
   return (
     <div className="view-scroll">
+      <ProfileSettings catalog={catalog} pendingAction={pendingAction} onCatalogAction={onCatalogAction} />
+      <AuditSettings
+        catalog={catalog}
+        auditPending={auditPending}
+        auditProfileId={auditProfileId}
+        auditResult={auditResult}
+        auditMessage={auditMessage}
+        onRunAudit={onRunAudit}
+        onCancelAudit={onCancelAudit}
+      />
       <div className="card-grid">
-        <ProfileSettings catalog={catalog} pendingAction={pendingAction} onCatalogAction={onCatalogAction} />
-        <AuditSettings catalog={catalog} auditPending={auditPending} auditProfileId={auditProfileId}
-          auditResult={auditResult} auditMessage={auditMessage} onRunAudit={onRunAudit} onCancelAudit={onCancelAudit} />
         <section className="glass-surface glass-card">
           <div className="card-head">
             <div className="card-title">
@@ -301,10 +337,11 @@ export function SettingsView({
                 <button
                   key={preset.id}
                   type="button"
-                  className={`btn ${active ? 'btn-primary' : ''} ${isSelectedForConfirm ? 'btn-active-icon' : ''}`}
+                  className={`btn ${active ? 'btn-primary' : ''} ${active && !isApplyingMem ? 'btn-current' : ''} ${isSelectedForConfirm ? 'btn-active-icon' : ''}`}
                   disabled={isApplyingMem || active}
-                  aria-expanded={isSelectedForConfirm}
-                  aria-haspopup="dialog"
+                  aria-current={active ? 'true' : undefined}
+                  aria-expanded={active ? undefined : isSelectedForConfirm}
+                  aria-haspopup={active ? undefined : 'dialog'}
                   onClick={(e) => {
                     if (isSelectedForConfirm) {
                       setConfirmPreset(null);

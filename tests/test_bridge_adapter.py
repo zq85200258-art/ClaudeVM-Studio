@@ -7,7 +7,7 @@ from time import time
 from unittest.mock import patch
 from uuid import uuid4
 
-from backend.adapters.bridge import BridgeAdapter, percent
+from backend.adapters.bridge import BridgeAdapter, percent, safe_last_error
 from backend.common import ROOT, BackendError, atomic_json, iso_utc, read_json
 
 
@@ -551,3 +551,56 @@ class BridgeAdapterTests(unittest.TestCase):
                             operations[field]()
                         self.assertEqual(raised.exception.code, "CONFIG_INVALID")
             write.assert_not_called()
+
+    def test_safe_last_error_allowlists_known_diagnostics_and_redacts_unknown(self):
+        cases = (
+            (None, ""),
+            ("", ""),
+            ("Guest health probe failed: Invoke-Command exceeded its deadline of 15s.", "Guest health probe timed out."),
+            ("Guest health probe failed: transport unavailable.", "Guest health probe failed."),
+            ("Guest route does not have current matching proof.", "Guest egress route verification failed."),
+            ("Configured gateway route is unavailable.", "Guest egress route verification failed."),
+            ("Bridge blocked because gateway is manually paused.", "Gateway is manually paused."),
+            ("Credential load failed: access denied on C:\\demo\\secret.xml", "VMBus credential load failed."),
+            ("Airlock rejected prompt containing restricted token.", "Last job was rejected by the security airlock."),
+            ("Runner could not complete or validate the guest job.", "Last queued job failed."),
+            ("Queued job processing failed: exit 1", "Last queued job failed."),
+            ("Job timed out after 300 seconds.", "Last queued job timed out."),
+            (f"C:\\secret\\{uuid4().hex}", "The bridge reported an error."),
+            ({"unexpected": "object"}, "The bridge reported an error."),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(safe_last_error(raw), expected)
+                self.put("status_file", {"heartbeat_at": self.now - 2, "last_error": raw})
+                self.assertEqual(self.adapter.snapshot()["last_error"], expected)
+
+    def test_daemon_stopped_state_marks_daemon_unhealthy_with_fresh_heartbeat(self):
+        for stopped_state in ("stopped", "offline", "error"):
+            with self.subTest(daemon=stopped_state):
+                self.put("status_file", {"daemon": stopped_state, "heartbeat_at": self.now - 2})
+                snapshot = self.adapter.snapshot()
+                self.assertFalse(snapshot["daemon_healthy"])
+                self.assertFalse(snapshot["daemon_stale"])
+        self.put("status_file", {"daemon": "running", "heartbeat_at": self.now - 2})
+        running = self.adapter.snapshot()
+        self.assertTrue(running["daemon_healthy"])
+        self.assertFalse(running["daemon_stale"])
+
+    def test_bound_bridge_policy_populates_local_guard_cooldown_bounds(self):
+        unbound = self.adapter.snapshot()["quota"]["local_guard"]
+        default_cd = self.config["plan"]["cooldown_sec"]
+        self.assertEqual(
+            (unbound["cooldown_min_sec"], unbound["cooldown_max_sec"]),
+            (default_cd, default_cd),
+        )
+
+        path = self.base / "bridge.config.local.json"
+        self.config.update(enabled=True, config_path=path.name)
+        atomic_json(path, {"policy": {"cooldown_min_sec": 0, "cooldown_max_sec": 35}})
+        bound = self.adapter.snapshot()["quota"]["local_guard"]
+        self.assertEqual((bound["cooldown_min_sec"], bound["cooldown_max_sec"]), (0, 35))
+
+        self.put("status_file", {"local_guard": {"cooldown_min_sec": 5, "cooldown_max_sec": 20}})
+        explicit = self.adapter.snapshot()["quota"]["local_guard"]
+        self.assertEqual((explicit["cooldown_min_sec"], explicit["cooldown_max_sec"]), (5, 20))

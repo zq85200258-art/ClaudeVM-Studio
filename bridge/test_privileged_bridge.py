@@ -139,6 +139,32 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
         config = json.loads((BRIDGE / "bridge.config.example.json").read_text(encoding="utf-8"))
         self.assertEqual(config["guest_sampling"], {"usage_interval_sec": 300, "health_interval_sec": 1200})
 
+    def test_daemon_resilience_has_no_suicide_exit_and_registers_keepalive_trigger(self):
+        installer = source(INSTALLER)
+        daemon = source(DAEMON)
+        for fn_name in ("Close-DirectRunspace", "Invoke-BoundedPowerShell", "Close-DirectSession"):
+            fn_body = function(fn_name, installer)
+            self.assertNotIn("Exit(", fn_body)
+            self.assertNotIn("[Environment]::Exit", fn_body)
+        self.assertNotIn("[Environment]::Exit", installer)
+        self.assertNotIn("[Environment]::Exit", daemon)
+        self.assert_order(
+            function("Close-DirectSession", installer),
+            "if ($null -eq $Session) { return }",
+            "if ($Session.State -eq 'Opened')",
+            "Remove-PSSession",
+            "} catch {} finally {",
+            "Close-DirectRunspace $owner",
+        )
+        deployment = installer.split("if ($RuntimeHelpersOnly) { return }", 1)[1]
+        self.assert_order(
+            deployment,
+            "$startup = New-ScheduledTaskTrigger -AtStartup",
+            "$keepalive = New-ScheduledTaskTrigger -Once -At ([DateTime]::UtcNow.Date) -RepetitionInterval (New-TimeSpan -Minutes 5)",
+            "$keepalive.Repetition.StopAtDurationEnd = $false",
+            "-Trigger @($startup, $keepalive)",
+        )
+
 
 PS_FIXTURE = r"""
 $ErrorActionPreference = 'Stop'
@@ -1093,3 +1119,189 @@ Assert-Throws { Assert-InstanceAvailable $v2DataRoot 'claude-vm' } '*MCP server 
 Assert-Throws { Assert-InstanceAvailable $v1DataRoot 'claude-vm-2' } '*Bridge roots and locked directories must be distinct*'
 Assert-InstanceAvailable $v2DataRoot 'claude-vm-2'
 """)
+
+    def test_direct_session_teardown_swallows_timeout_and_broken_sessions_without_exit(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+foreach ($scriptName in @('Install-Bridge.ps1', 'Host-VMBusDaemon.ps1')) {
+    $ast = Read-ScriptAst $scriptName
+    $exitCalls = $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Member.Extent.Text -ieq 'Exit' -and
+            $node.Expression.Extent.Text -match 'Environment'
+    }, $true)
+    Assert-Fixture ($exitCalls.Count -eq 0) "Found [Environment]::Exit in $scriptName"
+}
+
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Close-DirectRunspace', 'Invoke-BoundedPowerShell', 'Close-DirectSession'))
+$directRunspaces = @{}
+
+# 1. Null guards do not throw under StrictMode
+Close-DirectRunspace $null
+Close-DirectSession $null
+
+# 2. Unstoppable thread exceeding BeginStop + CloseAsync deadlines throws TimeoutException instead of [Environment]::Exit(1)
+Assert-Throws {
+    Invoke-BoundedPowerShell -TimeoutMs 50 -Script { [Threading.Thread]::Sleep(6000) }
+} '*exceeded its deadline*'
+
+# Helper to build synthetic PSSession instances in Opened or Broken state
+function New-SyntheticPSSession {
+    param([System.Management.Automation.Runspaces.RunspaceState]$State)
+    $ctor = [System.Management.Automation.Runspaces.PSSession].GetConstructors([Reflection.BindingFlags]'NonPublic,Instance')[0]
+    $conn = [System.Management.Automation.Runspaces.WSManConnectionInfo]::new()
+    $remote = [runspacefactory]::CreateRunspace($conn)
+    $rsiField = $remote.GetType().GetField('_runspaceStateInfo', [Reflection.BindingFlags]'NonPublic,Instance')
+    $rsi = $rsiField.GetValue($remote)
+    $stateField = $rsi.GetType().GetField('_state', [Reflection.BindingFlags]'NonPublic,Instance')
+    $stateField.SetValue($rsi, $State)
+    return @{ Session = $ctor.Invoke(@($remote)); Remote = $remote }
+}
+
+# 3. Close-DirectSession swallows Remove-PSSession timeout/errors in caller finally blocks
+$openedPair = New-SyntheticPSSession ([System.Management.Automation.Runspaces.RunspaceState]::Opened)
+$brokenPair = New-SyntheticPSSession ([System.Management.Automation.Runspaces.RunspaceState]::Broken)
+try {
+    $ownerOpened = [runspacefactory]::CreateRunspace()
+    $ownerOpened.Open()
+    $ownerBroken = [runspacefactory]::CreateRunspace()
+    $ownerBroken.Open()
+    $directRunspaces[$openedPair.Session.InstanceId] = $ownerOpened
+    $directRunspaces[$brokenPair.Session.InstanceId] = $ownerBroken
+
+    $script:removeCalls = 0
+    function Invoke-BoundedPowerShell {
+        param([scriptblock]$Script, [object[]]$Arguments = @(), [int]$TimeoutMs = 8000, $Runspace)
+        $script:removeCalls++
+        throw [TimeoutException]::new('The PowerShell operation exceeded its deadline.')
+    }
+
+    $caughtError = $null
+    try {
+        try {
+            throw 'Primary guest health probe timeout'
+        } finally {
+            Close-DirectSession $openedPair.Session
+        }
+    } catch {
+        $caughtError = $_.Exception.Message
+    }
+    Assert-Fixture ($caughtError -ceq 'Primary guest health probe timeout') 'Close-DirectSession masked caller exception from finally'
+    Assert-Fixture ($script:removeCalls -eq 1) 'Opened session did not attempt bounded Remove-PSSession'
+    Assert-Fixture (-not $directRunspaces.ContainsKey($openedPair.Session.InstanceId)) 'Opened session remained in $directRunspaces'
+
+    # 4. Broken session skips Remove-PSSession completely and cleans up owner runspace without throwing
+    Close-DirectSession $brokenPair.Session
+    Assert-Fixture ($script:removeCalls -eq 1) 'Broken session unnecessarily invoked Remove-PSSession'
+    Assert-Fixture (-not $directRunspaces.ContainsKey($brokenPair.Session.InstanceId)) 'Broken session remained in $directRunspaces'
+} finally {
+    try { $openedPair.Remote.Dispose() } catch {}
+    try { $brokenPair.Remote.Dispose() } catch {}
+}
+""")
+
+    def test_quota_merge_retains_unexpired_resets_across_sources_and_rejects_rollover(self):
+        self.run_ps(r"""
+Set-StrictMode -Version Latest
+$daemonAst = Read-ScriptAst 'Host-VMBusDaemon.ps1'
+foreach ($fnName in @('Test-QuotaCandidate', 'Add-QuotaCandidate', 'Merge-QuotaCandidates')) {
+    $fnNode = $daemonAst.Find({
+        param($candidate)
+        $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $candidate.Name -eq $fnName
+    }, $true)
+    Assert-Fixture ($null -ne $fnNode) "Missing nested quota function $fnName"
+    . ([scriptblock]::Create($fnNode.Extent.Text))
+}
+
+$now = [DateTimeOffset]::Parse('2026-12-12T12:00:00Z')
+$windowNames = @('five_hour', 'seven_day', 'seven_day_opus')
+
+# 1. Desktop history sampled 90 minutes AFTER statusline in same active window retains unexpired resets_at
+$candidates = @{}
+foreach ($w in $windowNames) { $candidates[$w] = New-Object System.Collections.Generic.List[hashtable] }
+$statuslineSample = $now.AddMinutes(-120)
+$desktopSample = $statuslineSample.AddMinutes(90)
+$fiveReset = $now.AddMinutes(180)
+$weekReset = $now.AddDays(4)
+
+Add-QuotaCandidate 'five_hour' 14 $fiveReset $statuslineSample 'claude_code_statusline'
+Add-QuotaCandidate 'seven_day' 22 $weekReset $statuslineSample 'claude_code_statusline'
+Add-QuotaCandidate 'five_hour' 39 $null $desktopSample 'claude_desktop_history'
+Add-QuotaCandidate 'seven_day' 31 $null $desktopSample 'claude_desktop_history'
+
+$merged = Merge-QuotaCandidates -Candidates $candidates
+Assert-Fixture ($merged.five_hour.used_percent -eq 39) 'Expected newer Desktop five_hour used_percent'
+Assert-Fixture ([DateTimeOffset]::Parse($merged.five_hour.sampled_at) -eq $desktopSample) 'Expected newer Desktop five_hour sampled_at'
+Assert-Fixture ($null -ne $merged.five_hour.resets_at -and [DateTimeOffset]::Parse($merged.five_hour.resets_at) -eq $fiveReset) 'Unexpired five_hour resets_at was lost after 90-minute Desktop update'
+Assert-Fixture ($merged.seven_day.used_percent -eq 31) 'Expected newer Desktop seven_day used_percent'
+Assert-Fixture ($null -ne $merged.seven_day.resets_at -and [DateTimeOffset]::Parse($merged.seven_day.resets_at) -eq $weekReset) 'Unexpired seven_day resets_at was lost after 90-minute Desktop update'
+
+# 2. Rolled-over previous window (resets_at <= winner.sampled_at, both equal and less-than) is rejected
+foreach ($offsetSec in @(0, 60)) {
+    $candidates = @{}
+    foreach ($w in $windowNames) { $candidates[$w] = New-Object System.Collections.Generic.List[hashtable] }
+    $oldReset = $now.AddSeconds(30)
+    $newWinnerSample = $oldReset.AddSeconds($offsetSec)
+    Add-QuotaCandidate 'five_hour' 88 $oldReset $now.AddHours(-4) 'claude_code_statusline'
+    Add-QuotaCandidate 'five_hour' 3 $null $newWinnerSample 'claude_desktop_history'
+    $rolled = Merge-QuotaCandidates -Candidates $candidates
+    Assert-Fixture ($rolled.five_hour.used_percent -eq 3) 'Expected rolled-over winner used_percent'
+    Assert-Fixture ($null -eq $rolled.five_hour.resets_at) "Rolled-over resets_at (offset=${offsetSec}s) was falsely attached to newer window"
+}
+
+# 3. End-to-end Probe-GuestHealth JSON merge across statusline cache + Desktop plan-usage-history.json
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Probe-GuestHealth'))
+$GuestProfileDir = Join-Path $root 'guest-profile'
+$GuestControlRoot = Join-Path $root 'guest-control'
+$StreamCache = 'stream-rate-limits.json'
+$StatuslineCache = 'statusline-rate-limits.json'
+$desktopRoaming = Join-Path $GuestProfileDir 'AppData\Roaming\Claude'
+$controlState = Join-Path $GuestControlRoot 'state'
+foreach ($dir in @((Join-Path $GuestProfileDir '.local\bin'), (Join-Path $GuestProfileDir '.claude'), $desktopRoaming, $controlState)) {
+    $null = [IO.Directory]::CreateDirectory($dir)
+}
+[IO.File]::WriteAllText((Join-Path $GuestProfileDir '.local\bin\claude.exe'), 'stub', $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $GuestProfileDir '.claude\.credentials.json'), '{"ok":true}', $utf8NoBom)
+
+$liveNow = [DateTimeOffset]::UtcNow
+$cliStamp = $liveNow.AddMinutes(-100).ToString('o')
+$deskStamp = $liveNow.AddMinutes(-10).ToString('o')
+$liveFiveReset = $liveNow.AddHours(2).ToString('o')
+$liveWeekReset = $liveNow.AddDays(5).ToString('o')
+
+$statuslinePayload = @{
+    five_hour = @{ used_percent = 15; resets_at = $liveFiveReset; sampled_at = $cliStamp }
+    seven_day = @{ used_percent = 25; resets_at = $liveWeekReset; sampled_at = $cliStamp }
+} | ConvertTo-Json -Depth 5
+[IO.File]::WriteAllText((Join-Path $controlState $StatuslineCache), $statuslinePayload, $utf8NoBom)
+
+$desktopPayload = @{
+    samples = @(
+        @{ t = $deskStamp; u = @{ fh = 42; sd = 33 } }
+    )
+} | ConvertTo-Json -Depth 6
+[IO.File]::WriteAllText((Join-Path $desktopRoaming 'plan-usage-history.json'), $desktopPayload, $utf8NoBom)
+
+$script:AuthInvalidated = $false
+$script:AuthInvalidatedCredTicks = [int64]0
+$script:LastKnownCredTicks = [int64]0
+$script:CachedGuestInfo = @{ guest_claude_installed = $null; guest_claude_logged_in = $null; official_usage = $null; probe_error = $null }
+function Get-BridgeVM { @{ State = 'Running'; Id = [guid]'00000000-0000-4000-8000-000000000001' } }
+function Open-DirectSession { param($VmId, $Credential, $TimeoutMs) 'inproc-session' }
+function Close-DirectSession { param($Session) }
+function Invoke-DirectCommand {
+    param($Session, $TimeoutMs, $ArgumentList, $ScriptBlock)
+    & $ScriptBlock @ArgumentList
+}
+$health = Probe-GuestHealth -SkipExitIpProbe
+Assert-Fixture ($null -eq $health.probe_error) "Unexpected probe_error: $($health.probe_error)"
+Assert-Fixture ($health.official_usage.five_hour.used_percent -eq 42) 'Probe-GuestHealth did not pick newer Desktop five_hour percent'
+Assert-Fixture ([DateTimeOffset]::Parse($health.official_usage.five_hour.resets_at) -eq [DateTimeOffset]::Parse($liveFiveReset)) 'Probe-GuestHealth dropped unexpired statusline five_hour resets_at'
+Assert-Fixture ($health.official_usage.seven_day.used_percent -eq 33) 'Probe-GuestHealth did not pick newer Desktop seven_day percent'
+Assert-Fixture ([DateTimeOffset]::Parse($health.official_usage.seven_day.resets_at) -eq [DateTimeOffset]::Parse($liveWeekReset)) 'Probe-GuestHealth dropped unexpired statusline seven_day resets_at'
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

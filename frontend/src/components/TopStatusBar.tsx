@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { elapsedSeconds } from '../services/bridge';
 import { Moon, Palette, Power, RefreshCw, ShieldCheck, Sun, X } from 'lucide-react';
 import type { AppearanceSettings, CockpitSnapshot, NavTab } from '../types/api';
-import { translateVmState } from '../utils/configAi';
+import { formatElapsedCompact, translateVmState } from '../utils/configAi';
 import { AppearanceControls } from './AppearanceControls';
 import { ConfirmPopover, GlassPopover } from './GlassPopover';
 
@@ -52,6 +52,19 @@ export function TopStatusBar({
     !snapshot.bridge.daemon_stale &&
     snapshot.bridge.guest_claude_logged_in &&
     !snapshot.bridge.circuit_breaker.tripped;
+  const bridgeAge = elapsedSeconds(snapshot.bridge.heartbeat_at, snapshot.bridge.heartbeat_age_sec, now);
+  const bridgeDotTone = bridgeOk
+    ? 'ok'
+    : !snapshot.bridge.daemon_healthy || snapshot.bridge.daemon_stale || snapshot.bridge.circuit_breaker.tripped
+      ? 'danger'
+      : 'warn';
+  const bridgeStatusText = !snapshot.bridge.enabled
+    ? '桥接未启用'
+    : !snapshot.bridge.daemon_healthy || snapshot.bridge.daemon_stale
+      ? snapshot.bridge.heartbeat_at
+        ? `守护离线 · ${formatElapsedCompact(bridgeAge)}前`
+        : '守护未运行'
+      : `${snapshot.bridge.guest_claude_logged_in ? '已登录' : '待登录'} · ${formatElapsedCompact(bridgeAge)}前`;
 
   useEffect(() => {
     if (!vmRunning && shutdownOpen) onCloseShutdown();
@@ -95,12 +108,10 @@ export function TopStatusBar({
             onClick={() => onNavigate('bridge')}
             title="查看 Claude 桥接与套餐额度"
           >
-            <span className={`dot ${bridgeOk ? 'ok' : snapshot.bridge.circuit_breaker.tripped ? 'danger' : 'warn'}`} />
+            <span className={`dot ${bridgeDotTone}`} />
             <span>{snapshot.bridge.default_model.toUpperCase()}</span>
             <span style={{ color: 'var(--text-tertiary)' }}>·</span>
-            <span>
-              {snapshot.bridge.guest_claude_logged_in ? '已登录' : '待登录'} · {elapsedSeconds(snapshot.bridge.heartbeat_at, snapshot.bridge.heartbeat_age_sec, now).toFixed(1)}s
-            </span>
+            <span>{bridgeStatusText}</span>
           </button>
         </div>
 
