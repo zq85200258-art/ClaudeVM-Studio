@@ -2,6 +2,7 @@
 
 import inspect
 import os
+from collections.abc import Callable
 from contextlib import suppress
 
 from .rdp_dock import post_fullscreen_reset
@@ -107,9 +108,16 @@ def format_tray_status_lines(snapshot: dict) -> list[str]:
 
 
 class StudioTray:
-    def __init__(self, backend, *, ico_path: Path | None = None):
+    def __init__(
+        self,
+        backend,
+        *,
+        ico_path: Path | None = None,
+        on_exit: Callable[[], object] | None = None,
+    ):
         self._backend = backend
         self._ico_path = ico_path
+        self._on_exit = on_exit
         self._window = None
         self._form = None
         self._icon = None
@@ -120,8 +128,10 @@ class StudioTray:
         self._restore_font = None
         self._window_state = None
         self._visible = None
+        self._webview_visible = None
         self._visibility_handler = self._on_visibility_changed
         self._exiting = False
+        self._bind_failed = False
         self._shown_hide_tip = False
         self._was_maximized = False
         self._restore_pending = False
@@ -129,10 +139,22 @@ class StudioTray:
         self._action_threads_active = set()
         self._lock = Lock()
 
-    def request_restore(self):
+    def request_restore(self) -> bool:
         with self._lock:
-            if not self._exiting:
-                self._restore_pending = True
+            if self._exiting or self._bind_failed:
+                return False
+            self._restore_pending = True
+            return True
+
+    def _fire_on_exit(self):
+        with self._lock:
+            self._exiting = True
+            on_exit, self._on_exit = self._on_exit, None
+            form = self._form
+        if on_exit is not None:
+            with suppress(Exception):
+                on_exit()
+        return form
 
     def bind(self, window):
         self._window = window
@@ -143,24 +165,37 @@ class StudioTray:
 
     def _on_window_closed(self):
         # pywebview dispatches closed on a worker. Native FormClosed owns UI cleanup.
-        if self._form is None:
+        with self._lock:
+            has_form = self._form is not None
+        if not has_form:
+            self._fire_on_exit()
             self.dispose()
+
+    def _on_form_closed(self, _sender=None, _args=None):
+        self._fire_on_exit()
+        self.dispose()
 
     def bind_ui(self):
         """Create the tray on pywebview's WinForms STA thread."""
         form = getattr(self._window, "native", None)
-        if form is None or self._form is not None:
+        if self._form is not None:
+            return
+        if form is None:
+            with self._lock:
+                self._bind_failed = True
             return
 
-        from System.Drawing import Font, FontStyle, Icon, SystemIcons
-        from System.Windows.Forms import (
-            CloseReason, ContextMenuStrip, FormWindowState, MouseButtons, NotifyIcon,
-            Timer, ToolStripMenuItem, ToolStripSeparator, ToolTipIcon,
-        )
-
-        self._form = form
-        self._window_state = FormWindowState
         try:
+            from System.Drawing import Font, FontStyle, Icon, SystemIcons
+            from System.Windows.Forms import (
+                CloseReason, ContextMenuStrip, FormWindowState, MouseButtons, NotifyIcon,
+                Timer, ToolStripMenuItem, ToolStripSeparator, ToolTipIcon,
+            )
+
+            self._form = form
+            self._window_state = FormWindowState
+            if getattr(form, "Visible", False) and form.WindowState != FormWindowState.Minimized:
+                self._was_maximized = form.WindowState == FormWindowState.Maximized
             with suppress(Exception):
                 if self._ico_path is not None and self._ico_path.is_file():
                     self._ico_handle = Icon(str(self._ico_path))
@@ -209,11 +244,13 @@ class StudioTray:
             timer.Tick += self._on_timer_tick
             timer.Start()
 
-            form.FormClosed += lambda _s, _a: self.dispose()
+            form.FormClosed += self._on_form_closed
             form.Resize += self._visibility_handler
             form.Activated += self._visibility_handler
             form.FormClosing += lambda _s, args: self._on_form_closing(args, CloseReason, ToolTipIcon)
         except Exception:
+            with self._lock:
+                self._bind_failed = True
             self.dispose()
             raise
 
@@ -250,22 +287,31 @@ class StudioTray:
             if icon.Text != tooltip:
                 icon.Text = tooltip
 
-    def _set_visible(self, visible):
-        if self._visible == visible:
-            return
-        self._visible = visible
-        self._backend.set_visible(visible)
-        # WebView2 is optional until the page has initialized. This call returns on the STA.
-        with suppress(Exception):
-            core = self._form.browser.webview.CoreWebView2
-            if core is not None:
-                value = "true" if visible else "false"
-                core.PostWebMessageAsJson(f'{{"type":"studio-visibility","visible":{value}}}')
+    def _set_visible(self, visible, *, force_webview: bool = False):
+        if self._visible != visible:
+            self._visible = visible
+            self._backend.set_visible(visible)
+        if force_webview or self._webview_visible != visible:
+            delivered = False
+            # WebView2 is optional until the page has initialized. This call returns on the STA.
+            with suppress(Exception):
+                core = self._form.browser.webview.CoreWebView2
+                if core is not None:
+                    value = "true" if visible else "false"
+                    core.PostWebMessageAsJson(f'{{"type":"studio-visibility","visible":{value}}}')
+                    delivered = True
+            if delivered:
+                self._webview_visible = visible
+            elif force_webview and self._webview_visible == visible:
+                self._webview_visible = None
 
     def _on_visibility_changed(self, _sender, _args):
         form = self._form
         if form is not None and not self._exiting and not form.IsDisposed:
-            self._set_visible(form.Visible and form.WindowState != self._window_state.Minimized)
+            is_visible = bool(form.Visible) and form.WindowState != self._window_state.Minimized
+            if is_visible:
+                self._was_maximized = form.WindowState == self._window_state.Maximized
+            self._set_visible(is_visible)
 
     def _on_form_closing(self, args, close_reason, tooltip_icon):
         form = self._form
@@ -273,12 +319,15 @@ class StudioTray:
             return
 
         args.Cancel = True
+        with self._lock:
+            self._restore_pending = False
         dock = getattr(self._backend, "dock", None)
         with suppress(Exception):
             if dock is not None:
                 dock.set_fullscreen(False, animate=False)
         post_fullscreen_reset(form)
-        self._was_maximized = form.WindowState == self._window_state.Maximized
+        if form.WindowState != self._window_state.Minimized:
+            self._was_maximized = form.WindowState == self._window_state.Maximized
         form.Hide()
         self._set_visible(False)
         if not self._shown_hide_tip:
@@ -293,19 +342,20 @@ class StudioTray:
         if form is None or self._exiting or form.IsDisposed:
             return
 
+        target_maximized = self._was_maximized
         form.ShowInTaskbar = True
         form.Show()
-        if self._was_maximized and form.WindowState != self._window_state.Maximized:
+        if target_maximized and form.WindowState != self._window_state.Maximized:
             form.WindowState = self._window_state.Maximized
         elif form.WindowState == self._window_state.Minimized:
             form.WindowState = self._window_state.Normal
-        self._was_maximized = False
+        self._was_maximized = form.WindowState == self._window_state.Maximized
         form.Activate()
         form.BringToFront()
         if os.name == "nt":
             with suppress(Exception):
                 set_foreground_window(int(form.Handle.ToInt64()))
-        self._set_visible(True)
+        self._set_visible(True, force_webview=True)
 
     def _current_snapshot_epoch(self) -> str | None:
         summary = self._read_summary()
@@ -357,9 +407,7 @@ class StudioTray:
                 self._action_threads_active.discard(name)
 
     def request_exit(self):
-        with self._lock:
-            self._exiting = True
-            form = self._form
+        form = self._fire_on_exit()
         self.dispose()
         if form is not None and not form.IsDisposed:
             form.Close()

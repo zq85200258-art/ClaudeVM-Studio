@@ -124,12 +124,13 @@ class DesktopStaticServerTests(unittest.TestCase):
         server_cls = webview_mock.start.call_args.kwargs["server"]
         self.assertTrue(issubclass(server_cls, webview.http.BottleServer))
 
-        port = webview.settings["DEFAULT_HTTP_PORT"]
+        port = launcher.DEFAULT_DESKTOP_HTTP_PORT
         with patch.object(webview.http.bottle, "run") as run:
             address, common_path, server = webview.http.start_server([str(index)], port, server_cls)
             server.thread.join(2)
             app = run.call_args.kwargs["app"]
-        self.assertEqual(urlsplit(address).port, port)
+        self.assertEqual(urlsplit(address).port, server.port)
+        self.assertGreater(server.port, 0)
         self.assertEqual(Path(common_path), root)
 
         for path, expected in (("/index.html", index.read_bytes()), ("/assets/index-test.js", script.read_bytes())):

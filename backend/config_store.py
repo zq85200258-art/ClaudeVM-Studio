@@ -777,21 +777,27 @@ def _backup_legacy(path, raw):
             temp.unlink(missing_ok=True)
 
 
+def resolve_config_target(path: Path | None = None, *, root: Path = ROOT) -> tuple[Path, Path, Path]:
+    example = (root / "config.example.json").absolute()
+    local = root / "config.local.json"
+    appdata = os.getenv("APPDATA")
+    profile = Path(appdata) / "ClaudeVM-Studio" / "config.json" if appdata else local
+    requested = Path(path) if path is not None else local if local.exists(follow_symlinks=False) else profile
+    if path is None and not requested.exists(follow_symlinks=False):
+        requested = local
+    reject_reparse_chain(requested.absolute())
+    requested = requested.resolve()
+    destination = local.absolute() if requested == example or requested == example.resolve() else requested
+    return destination, requested, example
+
+
 class ConfigStore:
     def __init__(self, path: Path | None = None, *, mock=False, root=ROOT):
         self._lock = RLock()
         self._mock = mock
         self._example = (root / "config.example.json").absolute()
-        local = root / "config.local.json"
-        appdata = os.getenv("APPDATA")
-        profile = Path(appdata) / "ClaudeVM-Studio" / "config.json" if appdata else local
         try:
-            requested = Path(path) if path is not None else local if local.exists(follow_symlinks=False) else profile
-            if path is None and not requested.exists(follow_symlinks=False):
-                requested = local
-            reject_reparse_chain(requested.absolute())
-            requested = requested.resolve()
-            self._destination = local.absolute() if requested == self._example else requested
+            self._destination, requested, self._example = resolve_config_target(path, root=root)
             self._disk_bytes = _read_optional(self._destination)
             self._source = requested if self._disk_bytes is not None and requested != self._example else self._example
             self._document = self._decode(self._disk_bytes if self._source != self._example else None)

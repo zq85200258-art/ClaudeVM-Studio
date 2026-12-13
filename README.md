@@ -13,7 +13,7 @@
 - **Companion Agent Skill (`skills/claude-vm/`)**: Included [claude-vm/SKILL.md](skills/claude-vm/SKILL.md) defining the Zero-CN ASCII airlock workflow, Anthropic Usage Policy & Consumer ToS pre-flight checklist, standing `opus` model policy, and session/quota/circuit-breaker discipline for MCP callers.
 - **100% Config-Driven & Open-Source Safe**: Zero hardcoded real IPs, credentials, or vendor names. Built-in `--mock` mode lets anyone preview or contribute to the UI without Hyper-V.
 
-## v2 & v2.1 (`v2.1.1`)
+## v2 & v2.1 (`v2.1.2`)
 
 RFC-0002 is implemented through PR-1 to PR-6. Bridge installs run a protected SYSTEM daemon and use per-instance credentials, queues and retention. Studio publishes section-level snapshot deltas and can edit the Bridge thinking effort when its operator configuration is writable. The opt-in 2.0 catalog pins VM identities, checks for overlapping bindings, and detaches the current RDP session before switching. The read-only isolation audit runs on demand. Existing 1.1 files keep their format until explicit promotion. [RFC-0002](rfcs/0002-v2-hardening-and-multi-profile.md)
 

@@ -229,6 +229,8 @@ class StudioTrayTests(unittest.TestCase):
         self.form.Activate.assert_called_once_with()
         self.form.BringToFront.assert_called_once_with()
 
+        self.form.WindowState = "Normal"
+        self.form.Resize.fire(self.form, None)
         self.form.WindowState = "Minimized"
         self.menu_items[5].Click.fire(None, None)
         self.assertEqual(self.form.WindowState, "Normal")
@@ -402,10 +404,12 @@ class StudioTrayTests(unittest.TestCase):
         self.form.Activate.reset_mock()
         self.form.BringToFront.reset_mock()
 
-        worker = Thread(target=self.tray.request_restore, daemon=True)
+        results = []
+        worker = Thread(target=lambda: results.append(self.tray.request_restore()), daemon=True)
         worker.start()
         worker.join(2)
 
+        self.assertEqual(results, [True])
         self.assertTrue(self.tray._restore_pending)
         self.form.Show.assert_not_called()
         self.form.Activate.assert_not_called()
@@ -462,3 +466,159 @@ class StudioTrayTests(unittest.TestCase):
             early_form.Show.assert_called_once_with()
             self.assertEqual(early_form.WindowState, "Normal")
             set_fg.assert_called_once_with(0x200040005)
+
+    def test_user_close_clears_stale_pending_wake(self):
+        self.tray.request_restore()
+        self.assertTrue(self.tray._restore_pending)
+        self.assertTrue(self.close("UserClosing"))
+        self.assertFalse(self.tray._restore_pending)
+        self.form.Show.reset_mock()
+        self.timer.Tick.fire(self.timer, None)
+        self.form.Show.assert_not_called()
+
+    def test_maximize_then_minimize_then_wake_preserves_maximized_state(self):
+        self.form.Visible = True
+        self.form.WindowState = "Maximized"
+        self.form.Resize.fire(self.form, None)
+        self.assertTrue(self.tray._was_maximized)
+
+        # User minimizes to taskbar (Form.WindowState == Minimized).
+        self.form.WindowState = "Minimized"
+        self.form.Resize.fire(self.form, None)
+        self.assertTrue(self.tray._was_maximized)
+
+        # Secondary wake restores straight back to Maximized (not Normal), and preserves Maximized across another minimize.
+        with patch("backend.tray.os.name", "nt"), patch("backend.tray.set_foreground_window"):
+            self.tray.request_restore()
+            self.timer.Tick.fire(self.timer, None)
+            self.assertEqual(self.form.WindowState, "Maximized")
+            self.assertTrue(self.tray._was_maximized)
+
+            self.form.WindowState = "Minimized"
+            self.form.Resize.fire(self.form, None)
+            self.assertTrue(self.close("UserClosing"))
+            self.assertTrue(self.tray._was_maximized)
+            self.tray.request_restore()
+            self.timer.Tick.fire(self.timer, None)
+            self.assertEqual(self.form.WindowState, "Maximized")
+
+    def test_webview_visibility_recovers_after_uninitialized_core_or_transient_post_error(self):
+        self.backend.reset_mock()
+        # 1. CoreWebView2 not initialized yet -> backend receives True once, _webview_visible stays None.
+        self.form.browser = SimpleNamespace(webview=SimpleNamespace(CoreWebView2=None))
+        self.form.WindowState = "Normal"
+        self.form.Activated.fire(self.form, None)
+        self.backend.set_visible.assert_called_once_with(True)
+        self.assertIsNone(self.tray._webview_visible)
+
+        # 2. CoreWebView2 exists, but PostWebMessageAsJson fails transiently -> _webview_visible still None.
+        core = Mock()
+        core.PostWebMessageAsJson.side_effect = [RuntimeError("webview busy"), None, None]
+        self.form.browser.webview.CoreWebView2 = core
+        self.form.Activated.fire(self.form, None)
+        self.backend.set_visible.assert_called_once_with(True)
+        self.assertIsNone(self.tray._webview_visible)
+
+        # 3. Next wake retries delivery and records _webview_visible = True; subsequent wake forces re-post on reload.
+        with patch("backend.tray.os.name", "nt"), patch("backend.tray.set_foreground_window"):
+            self.tray.request_restore()
+            self.timer.Tick.fire(self.timer, None)
+            self.assertIs(self.tray._webview_visible, True)
+            self.tray.request_restore()
+            self.timer.Tick.fire(self.timer, None)
+
+        self.assertEqual(
+            [c.args[0] for c in core.PostWebMessageAsJson.call_args_list],
+            [
+                '{"type":"studio-visibility","visible":true}',
+                '{"type":"studio-visibility","visible":true}',
+                '{"type":"studio-visibility","visible":true}',
+            ],
+        )
+
+    def test_on_exit_fires_on_request_exit_or_form_closed_never_on_bind_ui_failure_or_dispose(self):
+        # 1. bind_ui() failure cleans up tray resources via dispose() WITHOUT firing on_exit while window stays open.
+        rollback_events = []
+        failing_backend = Mock()
+        failing_backend.tray_summary.return_value = None
+        failing_backend.snapshot.side_effect = RuntimeError("snapshot unavailable")
+        rollback_tray = StudioTray(failing_backend, on_exit=lambda: rollback_events.append("on_exit"))
+        rollback_menu = Mock(Items=Mock(Add=lambda _item: None), Opening=Hook())
+        rollback_menu.Dispose.side_effect = lambda: rollback_events.append("menu.Dispose")
+        rollback_form = Mock(
+            IsDisposed=False, Visible=True, WindowState="Normal",
+            FormClosing=Hook(), FormClosed=Hook(), Resize=Hook(), Activated=Hook(),
+        )
+        forms = SimpleNamespace(
+            NotifyIcon=lambda: Mock(MouseClick=Hook()),
+            ContextMenuStrip=lambda: rollback_menu,
+            ToolStripMenuItem=lambda label: Mock(Text=label, Enabled=True, Click=Hook()),
+            ToolStripSeparator=lambda: None,
+            MouseButtons=SimpleNamespace(Left="Left"),
+            CloseReason=SimpleNamespace(UserClosing="UserClosing"),
+            FormWindowState=SimpleNamespace(Normal="Normal", Minimized="Minimized", Maximized="Maximized"),
+            ToolTipIcon=SimpleNamespace(Info="Info"),
+            Timer=lambda: Mock(Tick=Hook()),
+        )
+        drawing = SimpleNamespace(
+            Font=Mock(return_value=Mock()), FontStyle=SimpleNamespace(Bold="Bold"),
+            Icon=Mock(), SystemIcons=SimpleNamespace(Application=object()),
+        )
+        rollback_window = SimpleNamespace(
+            native=rollback_form, events=SimpleNamespace(before_show=Hook(), closed=Hook()),
+        )
+        with patch("backend.tray.os.name", "nt"), patch.dict(sys.modules, {
+            "System.Windows.Forms": forms,
+            "System.Drawing": drawing,
+        }):
+            rollback_tray.bind(rollback_window)
+            with self.assertRaises(RuntimeError):
+                rollback_window.events.before_show.fire()
+        self.assertEqual(rollback_events, ["menu.Dispose"])
+        self.assertFalse(rollback_tray.request_restore())
+
+        # Once the fallback window actually closes, _on_window_closed fires on_exit once.
+        rollback_window.events.closed.fire()
+        rollback_window.events.closed.fire()
+        self.assertEqual(rollback_events, ["menu.Dispose", "on_exit"])
+        self.assertFalse(rollback_tray.request_restore())
+
+        # 2. Direct dispose() cleans up UI resources without invoking on_exit.
+        direct_calls = []
+        tray_dispose_only = StudioTray(self.backend, on_exit=lambda: direct_calls.append("on_exit"))
+        tray_dispose_only.dispose()
+        tray_dispose_only.dispose()
+        self.assertEqual(direct_calls, [])
+
+        # 3. request_exit() invokes on_exit once before dispose() and form.Close(), and rejects subsequent restores.
+        events = []
+
+        def on_exit():
+            events.append("on_exit")
+            raise RuntimeError("ignored exit hook error")
+
+        tray = StudioTray(self.backend, on_exit=on_exit)
+        form = Mock(IsDisposed=False)
+        form.Close.side_effect = lambda: events.append("form.Close")
+        icon = Mock()
+        icon.Dispose.side_effect = lambda: events.append("icon.Dispose")
+        tray._form = form
+        tray._icon = icon
+
+        tray.request_exit()
+        self.assertFalse(tray.request_restore())
+        tray._on_form_closed()
+        tray.dispose()
+        self.assertEqual(events, ["on_exit", "icon.Dispose", "form.Close"])
+
+        # 4. Native FormClosed invokes on_exit once and disposes tray resources.
+        closed_events = []
+        tray_closed = StudioTray(self.backend, on_exit=lambda: closed_events.append("on_exit"))
+        closed_icon = Mock()
+        closed_icon.Dispose.side_effect = lambda: closed_events.append("icon.Dispose")
+        tray_closed._form = Mock(IsDisposed=False)
+        tray_closed._icon = closed_icon
+        tray_closed._on_form_closed()
+        tray_closed._on_form_closed()
+        self.assertFalse(tray_closed.request_restore())
+        self.assertEqual(closed_events, ["on_exit", "icon.Dispose"])
