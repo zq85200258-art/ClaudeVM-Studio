@@ -5,7 +5,7 @@
 ## Features
 
 - **Native Embedded RDP Stage**: Seamless auto-resizing Hyper-V guest desktop inside a rounded Liquid Glass viewport with native borderless fullscreen transitions (compiled locally from auditable C# source `native/NativeRdpHost.cs` — zero prebuilt binary blobs in git).
-- **Windows System Tray**: Close the window to hide it in the tray, left-click to restore it, or right-click for live VM, network, bridge, quota, and desktop status or to exit the launcher.
+- **Windows System Tray & Single-Instance Wakeup**: Close the window to hide it in the tray, left-click or re-launch the shortcut to bring the existing window to the foreground, or right-click for live VM, network, bridge, quota, and desktop status or to exit the launcher.
 - **Live Network & Egress Inspector**: Real-time port probes, expected exit IP/country verification, gateway restart controls, and pluggable **Companion Service** cards (`*_command` arrays are edited manually in `config.local.json` and cannot be injected via the UI/HTTP API).
 - **Claude MCP Bridge Cockpit**: Live daemon heartbeat, guest auth state, active model badge (`opus`), rolling **5-hour / weekly** (and optional weekly Opus) quota gauges from passive local telemetry, on-demand cache refresh (`bridge_refresh_quota`), circuit breaker reset, and session overview.
 - **VM Resource & Privacy Controls**: Hyper-V dynamic memory telemetry & quick presets, plus RDP redirection locks (drives, printers, ports, smartcards, USB/PnP, audio capture locked off; timezone isolation paired with guest GPO `fEnableTimeZoneRedirection=0`; clipboard toggleable).
@@ -13,7 +13,7 @@
 - **Companion Agent Skill (`skills/claude-vm/`)**: Included [claude-vm/SKILL.md](skills/claude-vm/SKILL.md) defining the Zero-CN ASCII airlock workflow, Anthropic Usage Policy & Consumer ToS pre-flight checklist, standing `opus` model policy, and session/quota/circuit-breaker discipline for MCP callers.
 - **100% Config-Driven & Open-Source Safe**: Zero hardcoded real IPs, credentials, or vendor names. Built-in `--mock` mode lets anyone preview or contribute to the UI without Hyper-V.
 
-## v2 & v2.1 (`v2.1.0`)
+## v2 & v2.1 (`v2.1.1`)
 
 RFC-0002 is implemented through PR-1 to PR-6. Bridge installs run a protected SYSTEM daemon and use per-instance credentials, queues and retention. Studio publishes section-level snapshot deltas and can edit the Bridge thinking effort when its operator configuration is writable. The opt-in 2.0 catalog pins VM identities, checks for overlapping bindings, and detaches the current RDP session before switching. The read-only isolation audit runs on demand. Existing 1.1 files keep their format until explicit promotion. [RFC-0002](rfcs/0002-v2-hardening-and-multi-profile.md)
 

@@ -16,6 +16,7 @@ from .http_server import LOOPBACK, ApiServer
 from .live_backend import LiveBackend
 from .mock_backend import MockBackend
 from .rdp_dock import set_process_app_id
+from .single_instance import acquire_single_instance
 from .tray import StudioTray
 
 
@@ -114,7 +115,7 @@ def _no_cache_server_class(webview_module):
     return NoCacheServer
 
 
-def _desktop(webview, api, backend, index):
+def _desktop(webview, api, backend, index, guard=None):
     storage_dir = ROOT / "state" / "webview"
     storage_dir.mkdir(parents=True, exist_ok=True)
     ico_path = ROOT / "assets" / "claudevm-studio.ico"
@@ -140,6 +141,8 @@ def _desktop(webview, api, backend, index):
                 events.closed += dock.cleanup
             tray = StudioTray(backend, ico_path=ico_path if icon_arg else None)
             tray.bind(window)
+            if guard is not None:
+                guard.start_listener(tray.request_restore)
         _clear_stale_webview_cache(storage_dir, index)
         server_cls = _no_cache_server_class(webview)
         server_option = {"server": server_cls} if server_cls is not None else {}
@@ -173,8 +176,13 @@ def main(argv=None):
     if args.dev_http and not (args.mock or args.allow_live_http):
         parser.error("Live HTTP is disabled by default. Use --mock or explicitly pass --allow-live-http.")
     backend = None
+    guard = None
     try:
         if not args.dev_http:
+            guard = acquire_single_instance(ROOT / "state" / "webview")
+            if not guard.is_primary:
+                guard.close()
+                return 0
             webview = _desktop_module(args.mock)
             index = ROOT / "frontend" / "dist" / "index.html"
             if not index.is_file():
@@ -196,7 +204,7 @@ def main(argv=None):
                     print("Live HTTP requires the configured Bearer token.", flush=True)
                 server.serve_forever()
         else:
-            _desktop(webview, api, backend, index)
+            _desktop(webview, api, backend, index, guard=guard)
     except KeyboardInterrupt:
         return 0
     except BackendError as exc:
@@ -206,8 +214,16 @@ def main(argv=None):
         print("STARTUP_FAILED: Check that the selected local address and port are available.", file=sys.stderr)
         return 1
     finally:
-        if isinstance(backend, LiveBackend):
-            backend.close()
+        try:
+            if backend is not None and (
+                isinstance(backend, LiveBackend)
+                if isinstance(LiveBackend, type)
+                else callable(getattr(backend, "close", None))
+            ):
+                backend.close()
+        finally:
+            if guard is not None:
+                guard.close()
     return 0
 
 

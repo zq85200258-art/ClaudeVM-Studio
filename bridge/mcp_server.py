@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 if __package__:
     from . import gate
     from . import config_loader

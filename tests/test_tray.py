@@ -276,13 +276,16 @@ class StudioTrayTests(unittest.TestCase):
             "显示主窗口", "立即巡检出口", "刷新额度状态", "退出 ClaudeVM Studio",
         ])
         self.assertIs(restore.Font, self.bold_font)
-        self.assertEqual(self.timer.Interval, 3000)
+        self.assertEqual(self.timer.Interval, 150)
         self.timer.Start.assert_called_once_with()
 
         self.state["vm"].update(state="Off", memory_assigned_mb=0, rdp_state="disconnected")
         self.menu.Opening.fire(self.menu, None)
         self.assertEqual(self.menu_items[0].Text, "虚拟机：Test VM · 已关机")
         self.assertEqual(self.menu_items[3].Text, "桌面：未连接")
+        for _ in range(19):
+            self.timer.Tick.fire(self.timer, None)
+        self.assertIn("Test VM · 运行中", self.icon.Text)
         self.timer.Tick.fire(self.timer, None)
         self.assertIn("Test VM · 已关机", self.icon.Text)
 
@@ -372,7 +375,8 @@ class StudioTrayTests(unittest.TestCase):
         self.backend.tray_summary.reset_mock()
         self.backend.tray_summary.return_value = summary
         self.backend.snapshot.reset_mock()
-        self.timer.Tick.fire(self.timer, None)
+        for _ in range(20):
+            self.timer.Tick.fire(self.timer, None)
         self.assertIn("Summary VM", self.icon.Text)
         self.backend.tray_summary.assert_called_once_with()
         self.backend.snapshot.assert_not_called()
@@ -388,3 +392,73 @@ class StudioTrayTests(unittest.TestCase):
             self.tray._run_background_action("network_verify")
             threads[-1].join(2)
         self.assertEqual(captured_epochs, ["epoch_tray_123"])
+
+    def test_request_restore_is_off_thread_safe_and_drains_on_sta_tick(self):
+        self.form.WindowState = "Maximized"
+        self.assertTrue(self.close("UserClosing"))
+        self.form.WindowState = "Minimized"
+        self.form.Handle.ToInt64.return_value = 0x100020003
+        self.form.Show.reset_mock()
+        self.form.Activate.reset_mock()
+        self.form.BringToFront.reset_mock()
+
+        worker = Thread(target=self.tray.request_restore, daemon=True)
+        worker.start()
+        worker.join(2)
+
+        self.assertTrue(self.tray._restore_pending)
+        self.form.Show.assert_not_called()
+        self.form.Activate.assert_not_called()
+        self.form.BringToFront.assert_not_called()
+
+        with patch("backend.tray.os.name", "nt"), patch("backend.tray.set_foreground_window") as set_fg:
+            self.timer.Tick.fire(self.timer, None)
+            self.assertFalse(self.tray._restore_pending)
+            self.form.Show.assert_called_once_with()
+            self.form.Activate.assert_called_once_with()
+            self.form.BringToFront.assert_called_once_with()
+            self.assertEqual(self.form.WindowState, "Maximized")
+            set_fg.assert_called_once_with(0x100020003)
+
+            self.timer.Tick.fire(self.timer, None)
+            self.assertEqual(self.form.Show.call_count, 1)
+
+    def test_pre_bind_wake_signal_restores_once_sta_timer_starts(self):
+        early_tray = StudioTray(self.backend)
+        self.addCleanup(early_tray.dispose)
+        early_form = Mock(
+            IsDisposed=False, Visible=False, WindowState="Minimized",
+            FormClosing=Hook(), FormClosed=Hook(), Resize=Hook(), Activated=Hook(),
+        )
+        early_form.Handle.ToInt64.return_value = 0x200040005
+        early_timer = Mock(Tick=Hook())
+        forms = SimpleNamespace(
+            NotifyIcon=lambda: Mock(MouseClick=Hook()),
+            ContextMenuStrip=lambda: Mock(Items=Mock(Add=lambda _item: None), Opening=Hook()),
+            ToolStripMenuItem=lambda label: Mock(Text=label, Enabled=True, Click=Hook()),
+            ToolStripSeparator=lambda: None,
+            MouseButtons=SimpleNamespace(Left="Left"),
+            CloseReason=SimpleNamespace(UserClosing="UserClosing"),
+            FormWindowState=SimpleNamespace(Normal="Normal", Minimized="Minimized", Maximized="Maximized"),
+            ToolTipIcon=SimpleNamespace(Info="Info"),
+            Timer=lambda: early_timer,
+        )
+        drawing = SimpleNamespace(
+            Font=Mock(return_value=Mock()), FontStyle=SimpleNamespace(Bold="Bold"),
+            Icon=Mock(), SystemIcons=SimpleNamespace(Application=object()),
+        )
+        early_window = SimpleNamespace(
+            native=early_form, events=SimpleNamespace(before_show=Hook(), closed=Hook()),
+        )
+        with patch("backend.tray.os.name", "nt"), patch.dict(sys.modules, {
+            "System.Windows.Forms": forms,
+            "System.Drawing": drawing,
+        }), patch("backend.tray.set_foreground_window") as set_fg:
+            early_tray.bind(early_window)
+            early_tray.request_restore()
+            early_form.Show.assert_not_called()
+            early_window.events.before_show.fire()
+            early_timer.Tick.fire(early_timer, None)
+            early_form.Show.assert_called_once_with()
+            self.assertEqual(early_form.WindowState, "Normal")
+            set_fg.assert_called_once_with(0x200040005)

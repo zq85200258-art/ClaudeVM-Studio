@@ -11,9 +11,12 @@ from time import time
 
 from .adapters.bridge import percent
 from .common import as_dict, count, parse_time
+from .single_instance import set_foreground_window
 
 
 TITLE = "ClaudeVM Studio"
+TRAY_TICK_INTERVAL_MS = 150
+TOOLTIP_REFRESH_TICKS = 20
 VM_STATES = {
     "Running": "运行中",
     "Off": "已关机",
@@ -121,8 +124,15 @@ class StudioTray:
         self._exiting = False
         self._shown_hide_tip = False
         self._was_maximized = False
+        self._restore_pending = False
+        self._tooltip_ticks = 0
         self._action_threads_active = set()
         self._lock = Lock()
+
+    def request_restore(self):
+        with self._lock:
+            if not self._exiting:
+                self._restore_pending = True
 
     def bind(self, window):
         self._window = window
@@ -193,9 +203,10 @@ class StudioTray:
 
             icon.MouseClick += on_mouse_click
 
+            self._tooltip_ticks = 0
             self._timer = timer = Timer()
-            timer.Interval = 3000
-            timer.Tick += self._refresh_tooltip
+            timer.Interval = TRAY_TICK_INTERVAL_MS
+            timer.Tick += self._on_timer_tick
             timer.Start()
 
             form.FormClosed += lambda _s, _a: self.dispose()
@@ -218,6 +229,19 @@ class StudioTray:
         lines = format_tray_status_lines(self._read_summary())
         for item, line in zip(self._status_items, lines):
             item.Text = line
+
+    def _on_timer_tick(self, sender, args):
+        restore = False
+        with self._lock:
+            if self._restore_pending and not self._exiting:
+                self._restore_pending = False
+                restore = True
+        if restore:
+            self._restore_window()
+        self._tooltip_ticks += 1
+        if self._tooltip_ticks >= TOOLTIP_REFRESH_TICKS:
+            self._tooltip_ticks = 0
+            self._refresh_tooltip(sender, args)
 
     def _refresh_tooltip(self, _sender, _args):
         icon = self._icon
@@ -278,6 +302,9 @@ class StudioTray:
         self._was_maximized = False
         form.Activate()
         form.BringToFront()
+        if os.name == "nt":
+            with suppress(Exception):
+                set_foreground_window(int(form.Handle.ToInt64()))
         self._set_visible(True)
 
     def _current_snapshot_epoch(self) -> str | None:
@@ -339,6 +366,7 @@ class StudioTray:
 
     def dispose(self):
         with self._lock:
+            self._restore_pending = False
             timer, self._timer = self._timer, None
             icon, self._icon = self._icon, None
             menu, self._menu = self._menu, None
