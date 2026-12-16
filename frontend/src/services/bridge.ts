@@ -3,6 +3,7 @@ import { hasPlaintextConfigFields } from '../utils/configAi';
 import { ISOLATION_CHECKS } from '../types/api';
 import type {
   ApiEnvelope,
+  AppearanceSettings,
   CockpitSnapshot,
   ComputePresetRequest,
   VmSnapshot,
@@ -19,6 +20,7 @@ import type {
   SnapshotDelta,
   SnapshotSection,
   TransportKind,
+  UiAppearancePayload,
   WorkspaceApplyPayload,
   WorkspaceApplyResult,
   WorkspaceBindPayload,
@@ -1599,6 +1601,34 @@ class StudioBridgeClient {
       'bridge_update_plan_settings',
       withExpectedEpoch(payload as unknown as Record<string, unknown>, expectedSnapshotEpoch)
     );
+  }
+
+  /* ---- Live UI appearance sync (native Liquid Glass tray menu) ---- */
+
+  /**
+   * Push the active appearance to the desktop backend so the native tray menu
+   * matches the Studio theme. No-op in pure-browser mock mode; never throws.
+   */
+  async syncUiAppearance(settings: AppearanceSettings): Promise<void> {
+    this.getTransportGeneration();
+    if (this.transport !== 'pywebview' && this.transport !== 'http') return;
+    const clampInt = (value: number, min: number, max: number, fallback: number) =>
+      Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
+    const payload: UiAppearancePayload = {
+      theme: settings.theme === 'dark' ? 'dark' : 'light',
+      color_style: (['apple', 'cool', 'warm', 'neutral'] as const).includes(settings.colorStyle)
+        ? settings.colorStyle
+        : 'apple',
+      glass_opacity: clampInt(settings.glassOpacity, 18, 94, 46),
+      blur_px: clampInt(settings.blurPx, 0, 48, 28),
+      glow_intensity: clampInt(settings.glowIntensity, 0, 100, 40),
+      rim_intensity: clampInt(settings.rimIntensity, 0, 100, 48),
+    };
+    try {
+      await this.callAction<UiAppearancePayload>('ui_set_appearance', { ...payload });
+    } catch {
+      // Appearance sync is best-effort chrome state; never surface errors while dragging sliders.
+    }
   }
 
   /* ---- AF_HYPERV Workspace Workbench ---- */

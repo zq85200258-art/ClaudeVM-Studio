@@ -224,6 +224,22 @@ The credential reference accepts a local `.xml` path. Gateway status and the bri
 ### 2.4 `validate_config(payload)` (`POST /api/v1/actions/validate_config`)
 Dry-run validator used by the frontend Network AI-Assisted Import panel before saving. Returns `{ "valid": true|false, "errors": [...], "warnings": [...] }`.
 
+### 2.4.1 `ui_set_appearance(payload)` (`POST /api/v1/actions/ui_set_appearance`)
+Synchronizes live ephemeral UI appearance settings to the backend so native desktop chrome (such as the animated Liquid Glass system tray popup) matches the active Studio theme and glass sliders in real time without modifying `config.local.json` or `get_snapshot()`'s seven sections. Does not require `expected_snapshot_epoch` (optional if provided).
+- Input (partial or full object):
+  ```json
+  {
+    "theme": "light | dark",
+    "color_style": "apple | cool | warm | neutral",
+    "glass_opacity": 46,
+    "blur_px": 28,
+    "glow_intensity": 40,
+    "rim_intensity": 48
+  }
+  ```
+  `glass_opacity` accepts integers `18–94`, `blur_px` accepts `0–48`, and `glow_intensity`/`rim_intensity` accept `0–100`. Unknown keys, booleans, or out-of-range values return `INVALID_PAYLOAD`.
+- Output: the normalized full 6-field appearance object.
+
 ### 2.5 Opt-in profile catalog
 
 A saved 1.1 file loads and saves in place. The example remains a 1.1 template. Explicit migration or creation of a second profile promotes the saved file to 2.0. The catalog holds `schema_version`, `topology_revision`, `active_profile_id`, shared `ui`, `sampling` and `companion_services`, and a nonempty `profiles` array. Each profile has `id`, `profile_name`, `account_label`, `vm`, `network`, `bridge` and `identity`. The identity fields are `vm_id`, `static_mac`, `guest_computer_name`, `guest_username` and `expected_timezone_id`. The profile Bridge section adds `locked_dir` for the installed instance. Relative paths continue to use the configuration directory.

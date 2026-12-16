@@ -21,6 +21,7 @@ from .config_store import (
 from .isolation_audit import AuditBinding, AuditOperation, changed, inspect_isolation, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, validate_compute, with_rdp
+from .tray import appearance_from_config, validate_appearance_patch
 from .workspace_engine import WorkspaceEngine
 
 
@@ -67,6 +68,7 @@ class LiveBackend:
         self._bridge_sample = None
         self._rdp = None
         self._rdp_seq = 0
+        self._ui_appearance = appearance_from_config(self._config.get("ui"))
         self._workspace = WorkspaceEngine(
             state_dir=self.store.write_base / "state",
             mock=False,
@@ -189,9 +191,11 @@ class LiveBackend:
                     "exit_verified": network.get("exit_verified"),
                 },
                 "bridge": {
+                    "enabled": bridge_view.get("enabled"),
                     "default_model": bridge_view.get("default_model"),
                     "guest_claude_logged_in": bridge_view.get("guest_claude_logged_in"),
                     "daemon_healthy": bridge_view.get("daemon_healthy"),
+                    "circuit_breaker": dict(bridge_view.get("circuit_breaker") or {}),
                     "quota": {
                         "sampled_at": quota.get("sampled_at"),
                         "five_hour": dict(quota.get("five_hour") or {}),
@@ -464,6 +468,16 @@ class LiveBackend:
     def get_config(self):
         with self._state_lock:
             return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
+
+    def get_ui_appearance(self):
+        with self._state_lock:
+            return dict(self._ui_appearance)
+
+    def set_ui_appearance(self, payload):
+        patch = validate_appearance_patch(payload)
+        with self._state_lock:
+            self._ui_appearance = {**self._ui_appearance, **patch}
+            return dict(self._ui_appearance)
 
     def save_config(self, patch):
         with self._action_lock:

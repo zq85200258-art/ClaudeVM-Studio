@@ -432,3 +432,26 @@ class MockApiTests(unittest.TestCase):
                 current_epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
         self.error(self.api.studio_cancel_audit({"audit_id": "../bad"}), "INVALID_PAYLOAD")
         self.assertEqual(self.success(self.api.studio_cancel_audit({"audit_id": "0123456789abcdef"})), {"cancelled": False})
+
+    def test_ui_set_appearance_contract_and_snapshot_isolation(self):
+        self.assertIn("ui_set_appearance", ACTIONS)
+        before_snap = self.success(self.api.get_snapshot())
+        updated = self.success(self.api.ui_set_appearance({
+            "theme": "dark",
+            "color_style": "warm",
+            "glass_opacity": 60,
+            "blur_px": 24,
+            "glow_intensity": 50,
+            "rim_intensity": 55,
+        }))
+        self.assertEqual(updated, {
+            "theme": "dark",
+            "color_style": "warm",
+            "glass_opacity": 60,
+            "blur_px": 24,
+            "glow_intensity": 50,
+            "rim_intensity": 55,
+        })
+        after_snap = self.success(self.api.get_snapshot())
+        self.assertEqual(set(after_snap["revisions"]), set(before_snap["revisions"]))
+        self.error(self.api.ui_set_appearance({"glass_opacity": 10}), "INVALID_PAYLOAD")

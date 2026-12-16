@@ -1,11 +1,23 @@
+import json
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from backend.api import BackendAPI
 from backend.common import iso_utc
-from backend.tray import StudioTray, format_tray_status_lines, format_tray_tooltip
+from backend.config_store import ConfigStore
+from backend.mock_backend import MockBackend
+from backend.tray import (
+    DEFAULT_UI_APPEARANCE,
+    StudioTray,
+    format_tray_menu_model,
+    format_tray_status_lines,
+    format_tray_tooltip,
+)
 
 
 NOW = 1_800_000_000
@@ -622,3 +634,177 @@ class StudioTrayTests(unittest.TestCase):
         tray_closed._on_form_closed()
         self.assertFalse(tray_closed.request_restore())
         self.assertEqual(closed_events, ["on_exit", "icon.Dispose"])
+
+
+class TrayMenuModelAndNativePopupTests(unittest.TestCase):
+    def test_format_tray_menu_model_tones_paused_state_and_appearance(self):
+        with patch("backend.tray.time", return_value=NOW):
+            model = format_tray_menu_model(
+                snapshot(),
+                {"theme": "dark", "color_style": "warm", "glass_opacity": 62, "blur_px": 20, "glow_intensity": 55, "rim_intensity": 70},
+            )
+        self.assertEqual(model["title"], "ClaudeVM Studio")
+        self.assertEqual(model["badge"], {"text": "运行中", "tone": "ok"})
+        self.assertEqual(model["appearance"], {
+            "theme": "dark", "color_style": "warm", "glass_opacity": 62,
+            "blur_px": 20, "glow_intensity": 55, "rim_intensity": 70,
+        })
+        self.assertEqual(model["status_rows"], [
+            {"key": "虚拟机", "value": "Test VM · 运行中（4.5/12 GB）", "tone": "ok"},
+            {"key": "出口", "value": "US · 203.0.113.10（已校验）", "tone": "ok"},
+            {"key": "桥接", "value": "OPUS · 已登录 · 5h 28% · 周 16.5%", "tone": "ok"},
+            {"key": "桌面", "value": "已连接（1440x900）", "tone": "ok"},
+        ])
+        self.assertEqual([a["id"] for a in model["actions"]], [
+            "restore", "network_verify", "bridge_refresh_quota", "exit",
+        ])
+        self.assertTrue(model["actions"][0]["primary"])
+        self.assertTrue(model["actions"][3]["danger"])
+        self.assertTrue(model["actions"][3]["separator_before"])
+
+        # Paused VM, offline network, tripped breaker, error RDP -> semantic warn/danger tones
+        paused = snapshot()
+        paused["vm"].update(state="Paused", rdp_state="error")
+        paused["network"].update(gateway_state="offline", exit_verified=False)
+        paused["bridge"]["circuit_breaker"] = {"tripped": True}
+        with patch("backend.tray.time", return_value=NOW):
+            m2 = format_tray_menu_model(paused, {"theme": "auto"})
+        self.assertEqual(m2["badge"], {"text": "已暂停", "tone": "warn"})
+        self.assertEqual(m2["appearance"], DEFAULT_UI_APPEARANCE)
+        self.assertEqual([r["tone"] for r in m2["status_rows"]], ["warn", "danger", "danger", "danger"])
+
+        # Disabled bridge -> idle (not danger); connecting RDP -> info; unverified network -> warn; stale quota -> warn
+        disabled = snapshot()
+        disabled["vm"].update(state="Off", memory_assigned_mb=0, rdp_state="connecting")
+        disabled["network"].update(gateway_state="degraded", exit_verified=False)
+        disabled["bridge"].update(enabled=False, daemon_healthy=False)
+        with patch("backend.tray.time", return_value=NOW):
+            m3 = format_tray_menu_model(disabled)
+        self.assertEqual(m3["badge"], {"text": "已关机", "tone": "idle"})
+        self.assertEqual([r["tone"] for r in m3["status_rows"]], ["idle", "warn", "idle", "info"])
+        self.assertEqual(m3["status_rows"][2]["value"], "已停用")
+
+        stale = snapshot()
+        with patch("backend.tray.time", return_value=NOW + 16 * 60):
+            m4 = format_tray_menu_model(stale)
+        self.assertEqual(m4["status_rows"][2]["tone"], "warn")
+        self.assertTrue(m4["status_rows"][2]["value"].endswith(" · 偏旧"))
+
+    def test_native_liquid_glass_tray_menu_show_dispatch_and_dispose(self):
+        state = snapshot()
+        backend = Mock()
+        backend.tray_summary.return_value = state
+        backend.get_ui_appearance.return_value = {
+            "theme": "dark", "color_style": "cool", "glass_opacity": 54,
+            "blur_px": 30, "glow_intensity": 45, "rim_intensity": 60,
+        }
+        backend.dock.is_fullscreen.return_value = False
+
+        native_menu = Mock(ActionSelected=Hook())
+        form = Mock(
+            IsDisposed=False, Visible=True, WindowState="Normal",
+            FormClosing=Hook(), FormClosed=Hook(), Resize=Hook(), Activated=Hook(),
+        )
+        icon = Mock(MouseClick=Hook(), MouseUp=Hook())
+        timer = Mock(Tick=Hook())
+        forms = SimpleNamespace(
+            NotifyIcon=lambda: icon,
+            ContextMenuStrip=Mock(side_effect=AssertionError("ContextMenuStrip must not be used when native menu loads")),
+            ToolStripMenuItem=Mock(),
+            ToolStripSeparator=Mock(),
+            Cursor=SimpleNamespace(Position=SimpleNamespace(X=1820, Y=1040)),
+            MouseButtons=SimpleNamespace(Left="Left", Right="Right"),
+            CloseReason=SimpleNamespace(UserClosing="UserClosing"),
+            FormWindowState=SimpleNamespace(Normal="Normal", Minimized="Minimized", Maximized="Maximized"),
+            ToolTipIcon=SimpleNamespace(Info="Info"),
+            Timer=lambda: timer,
+        )
+        drawing = SimpleNamespace(
+            Font=Mock(), FontStyle=SimpleNamespace(Bold="Bold"),
+            Icon=Mock(), SystemIcons=SimpleNamespace(Application=object()),
+        )
+        window = SimpleNamespace(
+            native=form, events=SimpleNamespace(before_show=Hook(), closed=Hook()), evaluate_js=Mock(),
+        )
+        tray = StudioTray(backend)
+        self.addCleanup(tray.dispose)
+
+        with (
+            patch("backend.tray.os.name", "nt"),
+            patch("backend.tray._load_native_tray_menu", return_value=lambda: native_menu),
+            patch("backend.tray.time", return_value=NOW),
+            patch.dict(sys.modules, {"System.Windows.Forms": forms, "System.Drawing": drawing}),
+        ):
+            tray.bind(window)
+            window.events.before_show.fire()
+
+        self.assertIsNone(icon.ContextMenuStrip)
+        self.assertIs(tray._native_menu, native_menu)
+
+        # Right-click fires ShowMenu with live appearance + snapshot JSON and cursor position
+        with patch("backend.tray.time", return_value=NOW):
+            icon.MouseUp.fire(icon, SimpleNamespace(Button="Right"))
+        native_menu.ShowMenu.assert_called_once()
+        payload_json, anchor_x, anchor_y = native_menu.ShowMenu.call_args.args
+        self.assertEqual((anchor_x, anchor_y), (1820, 1040))
+        parsed = json.loads(payload_json)
+        self.assertEqual(parsed["appearance"]["theme"], "dark")
+        self.assertEqual(parsed["appearance"]["color_style"], "cool")
+        self.assertEqual(parsed["badge"], {"text": "运行中", "tone": "ok"})
+
+        # Left-click hides native menu immediately and restores window
+        icon.MouseUp.fire(icon, SimpleNamespace(Button="Left"))
+        native_menu.HideMenu.assert_called_once_with(False)
+        form.Show.assert_called_once_with()
+
+        # ActionSelected dispatches restore, background actions, and exit cleanly
+        with patch.object(tray, "_run_background_action") as run_bg, patch.object(tray, "_restore_window") as restore_fn:
+            native_menu.ActionSelected.fire("restore")
+            restore_fn.assert_called_once_with()
+            native_menu.ActionSelected.fire("network_verify")
+            native_menu.ActionSelected.fire("bridge_refresh_quota")
+            self.assertEqual([c.args for c in run_bg.call_args_list], [("network_verify",), ("bridge_refresh_quota",)])
+            native_menu.ActionSelected.fire("unknown_action")
+
+        # Exit action hides & disposes native menu cleanly before closing form
+        native_menu.HideMenu.reset_mock()
+        native_menu.ActionSelected.fire("exit")
+        native_menu.HideMenu.assert_called_once_with(False)
+        native_menu.Dispose.assert_called_once_with()
+        form.Close.assert_called_once_with()
+
+    def test_ui_set_appearance_api_sync_and_validation(self):
+        temp = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
+        backend = MockBackend(ConfigStore(temp / "profile.json", mock=True))
+        self.addCleanup(backend.close)
+        api = BackendAPI(backend)
+
+        # Initial appearance inherits saved config ui defaults
+        self.assertEqual(backend.get_ui_appearance(), DEFAULT_UI_APPEARANCE)
+
+        # Partial update works without expected_snapshot_epoch even in Schema 2.0
+        self.assertTrue(api.profile_create({"migrate": True, "catalog_revision": 0})["ok"])
+        updated = api.ui_set_appearance({"theme": "dark", "color_style": "cool", "glass_opacity": 72})
+        self.assertTrue(updated["ok"], updated)
+        self.assertEqual(updated["data"], {
+            "theme": "dark", "color_style": "cool", "glass_opacity": 72,
+            "blur_px": 28, "glow_intensity": 40, "rim_intensity": 48,
+        })
+        self.assertEqual(backend.get_ui_appearance(), updated["data"])
+
+        # Strict validation rejects bad enums, booleans, out-of-range ints, and unknown keys
+        for bad in (
+            {"theme": "auto"},
+            {"color_style": "neon"},
+            {"glass_opacity": True},
+            {"glass_opacity": 17},
+            {"glass_opacity": 95},
+            {"blur_px": 49},
+            {"glow_intensity": -1},
+            {"rim_intensity": 101},
+            {"unknown": 1},
+        ):
+            with self.subTest(bad=bad):
+                res = api.ui_set_appearance(bad)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["error"]["code"], "INVALID_PAYLOAD")

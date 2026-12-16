@@ -7,6 +7,7 @@ from math import isfinite
 
 from .common import BackendError, iso_utc
 from .config_store import EFFORT_LEVELS, MAX_REVISION, identifier, nonempty, profile_id
+from .tray import validate_appearance_patch
 from .workspace_engine import (
     MAX_TIMEOUT_SEC,
     MAX_TURNS_LIMIT,
@@ -37,7 +38,7 @@ def _string_list(value):
 
 
 ACTIONS = frozenset({
-    "validate_config", "save_config", "vm_connect", "vm_disconnect", "vm_power",
+    "validate_config", "save_config", "ui_set_appearance", "vm_connect", "vm_disconnect", "vm_power",
     "vm_apply_compute_preset", "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
     "network_verify", "network_restart_gateway", "service_action", "bridge_reset_breaker",
     "studio_run_audit", "studio_cancel_audit",
@@ -146,6 +147,11 @@ class BackendAPI:
     @endpoint
     def save_config(self, payload: dict | None = None):
         return self._backend.save_config(payload)
+
+    @endpoint
+    def ui_set_appearance(self, payload: dict | None = None):
+        patch = validate_appearance_patch(payload)
+        return self._backend.set_ui_appearance(patch)
 
     @endpoint
     def vm_connect(self, payload: dict | None = None):

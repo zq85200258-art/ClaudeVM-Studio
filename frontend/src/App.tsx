@@ -103,6 +103,38 @@ export function App() {
     saveAppearance(appearance);
   }, [appearance]);
 
+  // Live-sync appearance to the desktop backend so the native Liquid Glass tray
+  // menu matches the Studio theme: theme / color style immediately, continuous
+  // glass sliders lightly debounced to avoid IPC spam while dragging.
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const syncedChromeRef = useRef<{ theme: AppearanceSettings['theme']; colorStyle: AppearanceSettings['colorStyle'] } | null>(null);
+
+  useEffect(() => {
+    const previous = syncedChromeRef.current;
+    const immediate = !previous || previous.theme !== appearance.theme || previous.colorStyle !== appearance.colorStyle;
+    if (immediate) {
+      syncedChromeRef.current = { theme: appearance.theme, colorStyle: appearance.colorStyle };
+      void bridgeClient.syncUiAppearance(appearance);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void bridgeClient.syncUiAppearance(appearance);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [appearance]);
+
+  useEffect(() => {
+    const onReady = () => void bridgeClient.syncUiAppearance(appearanceRef.current);
+    window.addEventListener('pywebviewready', onReady);
+    return () => window.removeEventListener('pywebviewready', onReady);
+  }, []);
+
+  // The transport is only known after the first snapshot (HTTP dev / desktop); push once bound.
+  useEffect(() => {
+    if (transport !== 'mock') void bridgeClient.syncUiAppearance(appearanceRef.current);
+  }, [transport]);
+
   useEffect(() => {
     return attachGlassPointerHighlight();
   }, []);

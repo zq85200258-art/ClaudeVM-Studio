@@ -34,7 +34,7 @@
 
 - **内嵌远程桌面（RDP）** 支持自动调整尺寸和无边框全屏。原生组件从 `native/NativeRdpHost.cs` 在本地编译，仓库只保留可审查的源码。
 - **AF_HYPERV 工作台（Workspace）** 在 Studio 内直接绑定宿主机项目目录，自动创建 `git worktree` / 影子副本隔离（不直接改写主工作区），默认过滤 `.git`、`.env`、`node_modules`、`.vscode` 与大体积二进制文件；内置可视化 `gate.py` 同步前安检（密钥、AUP 与宿主机标识强制拦截，`strict_ascii` 支持按项目切换）；通过零 TCP/IP 端口的 `AF_HYPERV` 原生 Socket 将增量文件同步到客机本地 NTFS 目录并驱动官方原版 `claude.exe`，支持 `--include-partial-messages`（`text_delta`）逐字流式输出、`timeout_sec=0` 不限时与最高 500 轮长任务、随时中止（Job Object 清理进程树）以及带冲突检测的红绿 Unified Diff 审核与原子合入/丢弃。
-- **系统托盘与单实例唤醒** 关闭窗口后程序留在托盘。左键单击或再次启动快捷方式即可唤醒窗口。右键查看虚拟机、网络、桥接服务、额度和桌面状态，也可退出启动器。
+- **系统托盘与单实例唤醒** 关闭窗口后程序留在托盘。左键单击或再次启动快捷方式即可唤醒窗口。右键弹出原生逐像素透明的 iOS 27 液态玻璃圆角动画菜单（`native/NativeTrayMenu.cs`，实时跟随软件深浅主题、配色预设与玻璃滑块），查看虚拟机、网络、桥接服务、额度和桌面状态或快捷操作。
 - **网络与出口检查** 提供端口探测、出口 IP 和国家验证、网关重启及配套服务卡片。命令数组 `*_command` 只能在 `config.local.json` 中手动编辑，界面和 HTTP API 均禁止注入命令。
 - **Claude MCP 桥接面板** 显示守护进程心跳、虚拟机登录状态、当前模型（`opus`）、五小时和每周额度，以及可选的 Opus 周额度。数据来自本地被动采集。支持按需刷新缓存（`bridge_refresh_quota`）、重置熔断器和查看会话。
 - **资源与隐私控制** 提供动态内存监测和快捷预设。RDP 禁用驱动器、打印机、端口、智能卡、USB/PnP 和录音重定向。配合虚拟机组策略 `fEnableTimeZoneRedirection=0` 隔离时区，剪贴板可单独切换。
@@ -51,7 +51,7 @@ v2.1.0 在修改虚拟机、网络和桥接状态前核对 `expected_snapshot_ep
 ## 架构
 
 - **前端** 位于 `frontend/`，使用 React 19、TypeScript、Vite 和 Motion。
-- **原生控件** 位于 `native/`，包含基于 C# 5 WinForms 的 RDP 宿主（`ImportRdp.cs`、`NativeRdpHost.cs`、`Build-NativeRdp.ps1`）以及零外部依赖的 `AF_HYPERV` 宿主通信库与客机常驻代理（`HvSocketBridge.cs`、`Build-HvSocket.ps1`，支持 `--loopback-test` 离线联调测试）。
+- **原生控件** 位于 `native/`，包含基于 C# 5 WinForms 的 RDP 宿主（`ImportRdp.cs`、`NativeRdpHost.cs`）、逐像素透明液态玻璃动画托盘菜单（`NativeTrayMenu.cs`，由 `Build-NativeRdp.ps1` 一同本地编译），以及零外部依赖的 `AF_HYPERV` 宿主通信库与客机常驻代理（`HvSocketBridge.cs`、`Build-HvSocket.ps1`，支持 `--loopback-test` 离线联调测试）。
 - **后端** 位于 `backend/`，核心用 Python 3.12 标准库实现 [API 契约](docs/API_CONTRACT.md) 与影子同步/安检/Diff 合入引擎（`workspace_engine.py`）。Windows 桌面外壳可选装 `pywebview` 和 `pythonnet`。`--dev-http` 默认仅允许模拟模式，访问真实环境需显式使用 `--allow-live-http` 和临时 Bearer 令牌。
 - **MCP 桥接** 位于 `bridge/`，由 Python 3.12 标准库服务（`mcp_server.py`、`gate.py`、`config_loader.py`）和 Windows PowerShell 5.1 脚本（`bridge/admin/*.ps1`）组成。通过 `Install-Bridge.ps1` 一键部署，详见[安装指南](bridge/README.md)。
 - **智能体技能** 位于 `skills/claude-vm/`。[SKILL.md](skills/claude-vm/SKILL.md) 说明如何查询状态、启动任务、查看进度、等待和取消。

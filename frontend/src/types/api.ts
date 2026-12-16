@@ -17,6 +17,20 @@ export interface AppearanceSettings {
   rimIntensity: number;
 }
 
+/** Snake_case live appearance payload for the backend `ui_set_appearance` action (native tray menu sync). */
+export interface UiAppearancePayload {
+  theme: ThemeMode;
+  color_style: ColorStyle;
+  /** 18–94 */
+  glass_opacity: number;
+  /** 0–48 */
+  blur_px: number;
+  /** 0–100 */
+  glow_intensity: number;
+  /** 0–100 */
+  rim_intensity: number;
+}
+
 export interface ApiError {
   code: string;
   message: string;

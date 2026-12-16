@@ -11,6 +11,7 @@ from .config_store import VM_IDENTITY
 from .isolation_audit import AuditBinding, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, validate_compute, with_rdp
+from .tray import appearance_from_config, validate_appearance_patch
 from .workspace_engine import WorkspaceEngine
 
 
@@ -39,6 +40,7 @@ class MockBackend:
         self._layout_epoch = None
         self._layout_seq = 0
         self._state = None
+        self._ui_appearance = appearance_from_config(self._config.get("ui"))
         self._workspace = WorkspaceEngine(
             mock=True,
             desktop=False,
@@ -126,6 +128,16 @@ class MockBackend:
     def get_config(self):
         with self._lock:
             return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
+
+    def get_ui_appearance(self):
+        with self._lock:
+            return dict(self._ui_appearance)
+
+    def set_ui_appearance(self, payload):
+        patch = validate_appearance_patch(payload)
+        with self._lock:
+            self._ui_appearance = {**self._ui_appearance, **patch}
+            return dict(self._ui_appearance)
 
     def _require_epoch(self, expected, *, always=False):
         if self._switching:
