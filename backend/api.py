@@ -30,7 +30,7 @@ def _string_list(value):
 
 ACTIONS = frozenset({
     "validate_config", "save_config", "vm_connect", "vm_disconnect", "vm_power",
-    "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
+    "vm_apply_compute_preset", "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
     "network_verify", "network_restart_gateway", "service_action", "bridge_reset_breaker",
     "studio_run_audit", "studio_cancel_audit",
     "profile_list", "profile_create", "profile_update", "profile_remove", "switch_profile",
@@ -156,10 +156,23 @@ class BackendAPI:
         return self._backend.vm_power(action) if epoch is None else self._backend.vm_power(action, expected_snapshot_epoch=epoch)
 
     @endpoint
+    def vm_apply_compute_preset(self, payload: dict | None = None):
+        fields = {"cpu_count", "fixed_memory_mb"}
+        if not fields.intersection(payload) or payload.keys() - fields - {"allow_restart", "expected_snapshot_epoch"}:
+            raise BackendError("INVALID_PAYLOAD", "Specify CPU count or fixed memory.")
+        for key in fields.intersection(payload):
+            _field(payload, key, lambda n: type(n) is int and n > 0)
+        if "allow_restart" in payload:
+            _field(payload, "allow_restart", _bool)
+        if "expected_snapshot_epoch" in payload:
+            _field(payload, "expected_snapshot_epoch", nonempty)
+        return self._backend.vm_apply_compute_preset(**payload)
+
+    @endpoint
     def vm_apply_memory_preset(self, payload: dict | None = None):
         preset = _field(payload, "preset_id", identifier)
         allow_restart = payload.get("allow_restart")
-        if allow_restart and not _bool(allow_restart):
+        if "allow_restart" in payload and not _bool(allow_restart):
             raise BackendError("INVALID_PAYLOAD", "allow_restart must be a boolean.")
         epoch = _optional_epoch(payload)
         if epoch is None:

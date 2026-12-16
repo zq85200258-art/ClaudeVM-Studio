@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
-__version__ = "2.1.2"
+__version__ = "2.2.0"
 if __package__:
     from . import gate
     from . import config_loader
@@ -66,7 +66,6 @@ SESSION_RESET_TOKENS = frozenset({"new", "none", "fresh", "reset"})
 DAEMON_HEARTBEAT_MAX_AGE_SEC = 90.0
 LOCK_MIN_STALE_AGE_SEC = 2.0
 POLL_GRACE_SEC = 45.0
-ACTIVE_STAGE_EXTRA_GRACE_SEC = 120.0
 MAX_CONTEXT_FILES = 256
 RATE_LIMIT_COOLDOWN_SEC = 1800.0
 CALL_WINDOW_1H_SEC = 3600.0
@@ -75,6 +74,17 @@ CALL_RETENTION_SEC = 604800
 CALL_CLOCK_SKEW_SEC = 5
 STAGED_SWEEP_INTERVAL_SEC = 3600
 PRODUCED_JOB_ID = re.compile(r"job-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}")
+
+
+def _dict_field(data: Any, key: str) -> dict | None:
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if isinstance(value, dict) else None
+
+
+def _extract_official_quota(status: Any) -> dict | None:
+    if isinstance(status, dict) and "official_quota" in status:
+        return _dict_field(status, "official_quota")
+    return _dict_field(status, "official_usage")
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -371,6 +381,22 @@ INLINE_FILE_SCHEMA = _schema(
     "content",
 )
 
+JOB_ID_SCHEMA = {"type": "string", "pattern": f"^{PRODUCED_JOB_ID.pattern}$"}
+SUBMISSION_OPTIONS = {
+    "timeout_sec": {
+        "type": "integer", "default": 0, "maximum": 604800,
+        "anyOf": [{"const": 0}, {"minimum": 30}],
+        "description": "Guest runtime limit in seconds. Zero allows unlimited runtime.",
+    },
+    "wait_sec": {
+        "type": "integer", "minimum": 0, "maximum": 3600, "default": 600,
+        "description": "Wait this long for the result, then detach. Zero detaches immediately.",
+    },
+    "async_job": {"type": "boolean", "default": False, "description": "Detach immediately after submission."},
+    "allow_high_quota": {"type": "boolean", "default": False,
+                         "description": "Allow xhigh/max effort above the configured quota threshold."},
+}
+
 TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
     "claude_vm_status": (
         "Check the isolated guest VM bridge health, daemon heartbeat, optional gateway ports, "
@@ -417,18 +443,8 @@ TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
                         "or 'new' (or 'none'/'fresh'/'reset') to start a fresh session."
                     ),
                 },
-                "max_turns": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 50,
-                    "default": 10,
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "minimum": 30,
-                    "maximum": 1800,
-                    "default": 420,
-                },
+                "max_turns": {"type": "integer", "minimum": 1, "maximum": 500, "default": 25},
+                **SUBMISSION_OPTIONS,
             },
             "prompt",
         ),
@@ -483,21 +499,29 @@ TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
                         "or 'new' (or 'none'/'fresh'/'reset') to start a fresh session."
                     ),
                 },
-                "max_turns": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 50,
-                    "default": 15,
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "minimum": 30,
-                    "maximum": 1800,
-                    "default": 600,
-                },
+                "max_turns": {"type": "integer", "minimum": 1, "maximum": 500, "default": 80},
+                **SUBMISSION_OPTIONS,
             },
             "prompt",
         ),
+    ),
+    "claude_job_status": (
+        "Read live progress or the terminal result of a guest job.",
+        _schema({"job_id": JOB_ID_SCHEMA}, "job_id"),
+    ),
+    "claude_job_wait": (
+        "Wait for a guest job, saving clean completions to the project's sessions.",
+        _schema({
+            "job_id": JOB_ID_SCHEMA, "project_slug": {"type": "string"},
+            "wait_sec": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 600},
+        }, "job_id"),
+    ),
+    "claude_job_cancel": (
+        "Request cancellation of a guest job and collect any partial output.",
+        _schema({
+            "job_id": JOB_ID_SCHEMA,
+            "wait_sec": {"type": "integer", "minimum": 0, "maximum": 120, "default": 30},
+        }, "job_id"),
     ),
 }
 
@@ -546,6 +570,7 @@ class ClaudeVMBridgeServer:
         self.jobs_dir = self.root / "jobs"
         self.queued_dir = self.jobs_dir / "queued"
         self.running_dir = self.jobs_dir / "running"
+        self.cancel_dir = self.jobs_dir / "cancel"
         self.staged_dir = self.jobs_dir / "staged"
         self.completed_dir = self.jobs_dir / "completed"
         self.cooldown_range = cooldown_range if cooldown_range is not None else (
@@ -572,19 +597,28 @@ class ClaudeVMBridgeServer:
             self.running_dir,
             self.staged_dir,
             self.completed_dir,
+            self.cancel_dir,
         ):
             if any(
                 gate.is_reparse_or_symlink(path)
                 for path in reversed((d, *d.parents)) if os.path.lexists(path)
             ):
                 raise ToolExecutionError({"error": "unsafe_queue_path", "message": "Bridge directory is unsafe."})
+            if d == self.cancel_dir:
+                config_loader.reject_reparse_chain(self.cancel_dir)
             if not d.is_dir():
-                d.mkdir(parents=True, exist_ok=True)
+                try:
+                    d.mkdir(parents=True, exist_ok=True)
+                except PermissionError:
+                    # Only the upgraded daemon can add cancel to a locked jobs tree.
+                    if d != self.cancel_dir or not self.jobs_dir.is_dir():
+                        raise
 
     def _count_json_files(self, folder: Path) -> int:
         if not folder.is_dir():
             return 0
-        return sum(1 for p in folder.glob("*.json") if not p.name.startswith("."))
+        return sum(1 for p in folder.glob("*.json")
+                   if not p.name.startswith(".") and not p.name.endswith(".progress.json"))
 
     def _count_completed(self) -> int:
         if not self.completed_dir.is_dir():
@@ -683,6 +717,8 @@ class ClaudeVMBridgeServer:
             "daemon_stale": daemon_stale,
             "heartbeat_age_sec": heartbeat_age_sec,
             "daemon_status": status_json,
+            "official_quota": _extract_official_quota(status_json),
+            "active_job_progress": _dict_field(status_json, "active_job_progress"),
             "queues": {
                 "queued": self._count_json_files(self.queued_dir),
                 "running": self._count_json_files(self.running_dir),
@@ -981,6 +1017,13 @@ class ClaudeVMBridgeServer:
             raise ToolExecutionError({"error": "bridge_installing", "message": "Bridge submission is paused for installation."})
         queued_cnt = self._count_json_files(self.queued_dir)
         running_cnt = self._count_json_files(self.running_dir)
+        if not queued_cnt and not running_cnt:
+            status = _read_json_safe(self.state_dir / "status.json")
+            active_id = status.get("active_job_id") if isinstance(status, dict) else None
+            if (isinstance(active_id, str) and PRODUCED_JOB_ID.fullmatch(active_id)
+                    and not (self.completed_dir / active_id / "result.json").is_file()
+                    and self._evaluate_daemon_status(status)[0]):
+                running_cnt = 1
         if queued_cnt > 0 or running_cnt > 0:
             raise ToolExecutionError(
                 {
@@ -1355,11 +1398,13 @@ class ClaudeVMBridgeServer:
         )
 
     def _trip_circuit_breaker(self, reason: str, job_id: str) -> None:
-        now = time.time()
-        blocked_until = (now + self.rate_limit_cooldown_sec) if reason == "rate_limited" else None
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now = now_dt.timestamp()
+        blocked_dt = (now_dt + dt.timedelta(seconds=self.rate_limit_cooldown_sec)) if reason == "rate_limited" else None
+        blocked_until = blocked_dt.timestamp() if blocked_dt is not None else None
         until_iso = (
-            dt.datetime.fromtimestamp(blocked_until, dt.timezone.utc).isoformat().replace("+00:00", "Z")
-            if blocked_until is not None
+            blocked_dt.isoformat().replace("+00:00", "Z")
+            if blocked_dt is not None
             else None
         )
         _atomic_write_json(
@@ -1368,7 +1413,7 @@ class ClaudeVMBridgeServer:
                 "tripped": True,
                 "reason": reason,
                 "job_id": job_id,
-                "tripped_at": _utc_iso(),
+                "tripped_at": now_dt.isoformat().replace("+00:00", "Z"),
                 "tripped_ts": now,
                 "blocked_until": blocked_until,
                 "until": until_iso,
@@ -1633,37 +1678,282 @@ class ClaudeVMBridgeServer:
             sessions_map[project_slug] = {"session_id": session_id, "updated_at": now_iso}
             _atomic_write_json(sessions_path, {"schema_version": 1, "sessions": sessions_map})
 
-    def _daemon_actively_owns_job(self, job_id: str) -> bool:
-        status_json = _read_json_safe(self.state_dir / "status.json")
-        daemon_healthy, _, _ = self._evaluate_daemon_status(status_json)
-        if not daemon_healthy or not isinstance(status_json, dict):
-            return False
-        return status_json.get("active_job_id") == job_id
+    @staticmethod
+    def _validate_wait(wait_sec: int, minimum: int, maximum: int) -> None:
+        if not _is_strict_int(wait_sec) or not minimum <= wait_sec <= maximum:
+            raise ToolExecutionError({
+                "error": "invalid_argument",
+                "message": f"wait_sec must be an integer between {minimum} and {maximum}",
+            })
 
-    def _wait_for_result(self, job_id: str, result_path: Path, timeout_sec: int) -> tuple[dict[str, Any] | None, float]:
-        start = time.monotonic()
-        base_limit = max(0.0, float(timeout_sec) + float(self.poll_grace_sec))
-        max_limit = max(base_limit, float(timeout_sec) + float(self.poll_grace_sec) + ACTIVE_STAGE_EXTRA_GRACE_SEC)
-        deadline = start + base_limit
-        max_deadline = start + max_limit
-        reported_limit = max(0.0, float(timeout_sec) + float(self.poll_grace_sec))
+    @staticmethod
+    def _validate_job_id(job_id: str) -> None:
+        if not isinstance(job_id, str) or not PRODUCED_JOB_ID.fullmatch(job_id):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "Invalid job_id."})
 
+    def _check_quota(self, effort: str, allow_high_quota: bool) -> None:
+        watermark = self.config["policy"]["quota_high_watermark_percent"]
+        if not watermark or allow_high_quota or effort not in ("xhigh", "max"):
+            return
+        status = _read_json_safe(self.state_dir / "status.json")
+        window = _dict_field(_extract_official_quota(status), "five_hour")
+        used = window.get("used_percent") if window else None
+        if type(used) in (int, float) and used >= watermark:
+            raise ToolExecutionError({
+                "error": "quota_high_watermark", "retryable": False,
+                "five_hour_used_percent": used, "threshold_percent": watermark,
+                "message": (f"Five-hour quota usage is {used}% (threshold {watermark}%). "
+                            "Choose high or lower effort, wait for reset, or set allow_high_quota=true."),
+            })
+
+    def _wait_for_result(self, job_id: str, result_path: Path, wait_sec: int) -> tuple[dict | None, float]:
+        deadline = time.monotonic() + wait_sec
         while True:
-            if result_path.is_file():
-                parsed = _read_json_safe(result_path)
-                if isinstance(parsed, dict):
-                    return parsed, reported_limit
-            now_mono = time.monotonic()
-            if now_mono >= deadline:
-                if now_mono < max_deadline and self._daemon_actively_owns_job(job_id):
-                    deadline = min(max_deadline, now_mono + max(self.poll_interval, 5.0))
-                    reported_limit = deadline - start
-                else:
-                    return None, reported_limit
+            result = _read_json_safe(result_path)
+            if isinstance(result, dict):
+                return result, wait_sec
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                continue
+                return None, wait_sec
             time.sleep(min(self.poll_interval, remaining))
+
+    def _live_job(self, job_id: str, *, submitted: dict | None = None) -> dict | None:
+        # A daemon claim moves the descriptor atomically from queued to running.
+        queued = self.queued_dir / f"{job_id}.json"
+        running = self.running_dir / f"{job_id}.json"
+        is_queued = queued.is_file()
+        is_running = running.is_file()
+        status = _read_json_safe(self.state_dir / "status.json")
+        owned = isinstance(status, dict) and status.get("active_job_id") == job_id
+        progress = _read_json_safe(self.running_dir / f"{job_id}.progress.json")
+        if not isinstance(progress, dict):
+            progress = _dict_field(status, "active_job_progress") if owned else None
+        if not (is_queued or is_running or owned or submitted or progress is not None):
+            return None
+        metadata = submitted or _read_json_safe(running if is_running else queued)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        session_id = (progress or {}).get("session_id")
+        partial = (progress or {}).get("partial_response_text") or ""
+        return {
+            "job_id": job_id, "state": "running" if is_running or owned or not is_queued else "queued",
+            "project_slug": metadata.get("project_slug"), "model": metadata.get("model"),
+            "progress": progress, "partial_response_text": partial, "response_text": "",
+            "changed_files": [], "outputs_dir": str(self.completed_dir / job_id / "outputs"),
+            "session_id": session_id,
+            "resumable_session_id": (
+                session_id if isinstance(session_id, str) and gate.UUID_RE.fullmatch(session_id) else None
+            ),
+            "official_quota": _extract_official_quota(status),
+        }
+
+    @staticmethod
+    def _detach(live: dict) -> dict:
+        return {
+            **live, "detached": True,
+            "message": "Job is running in the background inside the guest VM. "
+                       "Call claude_job_wait or claude_job_status with job_id to follow progress, "
+                       "or claude_job_cancel to stop and salvage partial output.",
+        }
+
+    def _job_snapshot(self, job_id: str) -> tuple[dict | None, dict | None]:
+        self._validate_job_id(job_id)
+        path = self.completed_dir / job_id / "result.json"
+        result = _read_json_safe(path)
+        if isinstance(result, dict):
+            return result, None
+        live = self._live_job(job_id)
+        if live:
+            return None, live
+        # Publication precedes descriptor removal. Close the race with the first read.
+        result = _read_json_safe(path)
+        if isinstance(result, dict):
+            return result, None
+        raise ToolExecutionError({"error": "job_not_found", "job_id": job_id, "message": "Unknown job_id."})
+
+    def claude_job_status(self, job_id: str) -> dict[str, Any]:
+        result, live = self._job_snapshot(job_id)
+        if live is not None:
+            return live
+        return self._terminal_result(job_id, result, inspect_only=True)
+
+    def claude_job_wait(
+        self, job_id: str, project_slug: str | None = None, wait_sec: int = 600
+    ) -> dict[str, Any]:
+        self._validate_wait(wait_sec, 1, 3600)
+        if project_slug is not None and (
+            not isinstance(project_slug, str) or not gate.PROJECT_SLUG_RE.fullmatch(project_slug)
+            or ".." in project_slug
+        ):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "Invalid project_slug."})
+        result, live = self._job_snapshot(job_id)
+        if result is None:
+            payload = self._follow_job(job_id, wait_sec, project_slug=project_slug or live.get("project_slug"))
+            if payload.get("detached"):
+                payload["state"] = "running"
+            return payload
+        return self._terminal_result(job_id, result, project_slug=project_slug)
+
+    def claude_job_cancel(self, job_id: str, wait_sec: int = 30) -> dict[str, Any]:
+        self._validate_wait(wait_sec, 0, 120)
+        result, live = self._job_snapshot(job_id)
+        if result is not None:
+            return self._terminal_result(job_id, result, cancelling=True)
+
+        # Only the privileged daemon publishes results. Use the same durable request
+        # on both sides of the claim race, including when another client holds client.lock.
+        path = self.cancel_dir / f"{job_id}.json"
+        config_loader.reject_reparse_chain(path)
+        request = {"job_id": job_id, "requested_at": _utc_iso()}
+        _atomic_write_json(path, request)
+        if live["state"] == "queued" or not self._evaluate_daemon_status(
+            _read_json_safe(self.state_dir / "status.json")
+        )[0]:
+            self._kick_daemon()
+        try:
+            payload = self._follow_job(job_id, wait_sec, project_slug=live.get("project_slug"), cancelling=True)
+        finally:
+            # Completion may race publication of our request after daemon cleanup.
+            if (self.completed_dir / job_id / "result.json").is_file():
+                try:
+                    observed = _observe_descriptor(path, 4096)
+                    if json.loads(observed[1]) == request:
+                        _unlink_observed_descriptor(path, observed, 4096)
+                except (OSError, ValueError, RecursionError):
+                    pass
+        if payload.get("detached"):
+            payload.update(cancel_requested=True, message="Cancellation requested. Use claude_job_status to follow progress.")
+        return payload
+
+    def _follow_job(
+        self, job_id: str, wait_sec: int, *, project_slug: str | None = None,
+        model: str | None = None, effort: str | None = None, resumed_from_id: str | None = None,
+        resume_mode: str | None = None, cancelling: bool = False,
+    ) -> dict:
+        result, _ = self._wait_for_result(job_id, self.completed_dir / job_id / "result.json", wait_sec)
+        if result is None:
+            result, live = self._job_snapshot(job_id)
+            if live is not None:
+                live["project_slug"] = project_slug or live["project_slug"]
+                live["model"] = model or live["model"]
+                return self._detach(live)
+        return self._terminal_result(
+            job_id, result, project_slug=project_slug, model=model, effort=effort,
+            resumed_from_id=resumed_from_id, resume_mode=resume_mode, cancelling=cancelling,
+        )
+
+    def _terminal_result(
+        self, job_id: str, result_data: dict, *, project_slug: str | None = None,
+        model: str | None = None, effort: str | None = None, resumed_from_id: str | None = None,
+        resume_mode: str | None = None, cancelling: bool = False, inspect_only: bool = False,
+    ) -> dict:
+        project_slug = project_slug or result_data.get("project_slug")
+        if not project_slug:
+            # Older result files may overlap with the original claim descriptor.
+            for directory in (self.queued_dir, self.running_dir):
+                record = _read_json_safe(directory / f"{job_id}.json")
+                if isinstance(record, dict) and record.get("project_slug"):
+                    project_slug = record["project_slug"]
+                    break
+        effort = effort or result_data.get("effort") or "auto"
+        session_id = result_data.get("session_id")
+        state = str(result_data.get("state") or "unknown")
+        error_msg = result_data.get("error")
+        response_payload = {
+            "job_id": job_id, "project_slug": project_slug, "progress": None,
+            "state": state,
+            "model": result_data.get("model", model),
+            "session_id": session_id,
+            "response_text": result_data.get("response_text", ""),
+            "changed_files": result_data.get("changed_files") or [],
+            "outputs_dir": str(self.completed_dir / job_id / "outputs"),
+            "duration_ms": result_data.get("duration_ms"),
+            "error": error_msg,
+            "official_quota": (_dict_field(result_data, "official_quota")
+                               or _extract_official_quota(_read_json_safe(self.state_dir / "status.json"))),
+            "rate_limits": result_data.get("rate_limits"),
+            "partial_response_text": "",
+            "resumable_session_id": None,
+        }
+
+        unsupported_effort = False
+        # Escalate structured error diagnostics into fail-closed enforcement states (never scan clean replies).
+        if state != "completed" or error_msg:
+            raw_meta = result_data.get("raw_cli_meta")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            err_diag = "\n".join(
+                value[:16384] for value in (error_msg, meta.get("stderr"), meta.get("diagnostic"))
+                if isinstance(value, str)
+            )
+            if state != "account_restricted" and ACCOUNT_RESTRICTED_RE.search(err_diag):
+                state = "account_restricted"
+                response_payload["state"] = state
+            elif state not in ("account_restricted", "policy_blocked") and POLICY_BLOCK_RE.search(err_diag):
+                state = "policy_blocked"
+                response_payload["state"] = state
+            elif state == "error" and effort != "auto" and EFFORT_UNSUPPORTED_RE.search(err_diag):
+                unsupported_effort = True
+
+        if state in ("policy_blocked", "account_restricted"):
+            response_payload["response_text"] = ""
+        elif state != "completed" or error_msg:
+            response_payload["partial_response_text"] = response_payload["response_text"]
+            if isinstance(session_id, str) and gate.UUID_RE.fullmatch(session_id):
+                response_payload["resumable_session_id"] = session_id
+        if inspect_only:
+            return response_payload
+
+        self._record_last_call(job_id)
+        if unsupported_effort:
+            message = "The guest Claude CLI or selected model does not support this thinking effort."
+            response_payload.update(error=message, message=message, retryable=False)
+            raise ToolExecutionError(response_payload)
+        if cancelling and state == "cancelled":
+            return response_payload
+
+        # Never retry on non-retryable states; trip circuit breaker & surface as isError=true.
+        if state in NON_RETRYABLE_STATES:
+            self._trip_circuit_breaker(state, job_id)
+            response_payload["retryable"] = False
+            if state == "rate_limited":
+                response_payload["message"] = (
+                    "Claude Pro rate limit reached inside the isolated guest VM. Circuit breaker tripped for 1800s; "
+                    "do NOT retry automatically."
+                )
+            elif state == "account_restricted":
+                response_payload["message"] = (
+                    "Anthropic account appears restricted/suspended (e.g. claude.ai/restricted). "
+                    "Hard circuit breaker tripped (manual review required). Do NOT retry or create alt accounts."
+                )
+            elif state == "policy_blocked":
+                response_payload["message"] = (
+                    "Request triggered an Anthropic Usage Policy / safeguard block (e.g. cryptanalysis). "
+                    "Hard circuit breaker tripped (manual clear required). Do NOT reword or retry this prompt."
+                )
+            else:
+                response_payload["message"] = (
+                    "Claude Code inside the isolated guest VM requires login (auth_required). Circuit breaker tripped; "
+                    "open the VM desktop and run 'Claude Code Login' shortcut once. Do NOT retry automatically."
+                )
+            response_payload["error"] = response_payload["message"]
+            raise ToolExecutionError(response_payload)
+
+        if state != "completed" or error_msg:
+            response_payload["message"] = str(error_msg or f"Job finished with state={state}")
+            raise ToolExecutionError(response_payload)
+
+        # Save session ONLY after verifying clean completion and valid UUID.
+        if (isinstance(project_slug, str) and gate.PROJECT_SLUG_RE.fullmatch(project_slug)
+                and ".." not in project_slug and isinstance(session_id, str) and session_id.strip()):
+            self._save_session_id(
+                project_slug,
+                session_id.strip(),
+                resumed_from_id=resumed_from_id,
+                resume_mode=resume_mode,
+            )
+
+        return response_payload
+
     def _record_last_call(self, job_id: str) -> None:
         _atomic_write_json(
             self.state_dir / "last_call.json",
@@ -1744,9 +2034,12 @@ class ClaudeVMBridgeServer:
         allow_bash: bool = False,
         model: str | None = None,
         resume_session_id: str | None = None,
-        max_turns: int = 10,
-        timeout_sec: int = 420,
+        max_turns: int = 25,
+        timeout_sec: int = 0,
         effort: Any = _EFFORT_OMITTED,
+        wait_sec: int = 600,
+        async_job: bool = False,
+        allow_high_quota: bool = False,
     ) -> dict[str, Any]:
         if model is None:
             model = self.default_model
@@ -1754,12 +2047,13 @@ class ClaudeVMBridgeServer:
             raise ToolExecutionError(
                 {"error": "invalid_argument", "message": f"model must be one of {VALID_MODELS}, got {model!r}"}
             )
-        if not _is_strict_int(max_turns) or max_turns < 1 or max_turns > 50:
-            raise ToolExecutionError({"error": "invalid_argument", "message": "max_turns must be an integer between 1 and 50"})
-        if not _is_strict_int(timeout_sec) or timeout_sec < 30 or timeout_sec > 1800:
-            raise ToolExecutionError(
-                {"error": "invalid_argument", "message": "timeout_sec must be an integer between 30 and 1800"}
-            )
+        if not _is_strict_int(max_turns) or not 1 <= max_turns <= 500:
+            raise ToolExecutionError({"error": "invalid_argument", "message": "max_turns must be an integer in 1..500"})
+        if not _is_strict_int(timeout_sec) or (timeout_sec != 0 and not 30 <= timeout_sec <= 604800):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "timeout_sec must be 0 or an integer in 30..604800"})
+        self._validate_wait(wait_sec, 0, 3600)
+        if not isinstance(async_job, bool) or not isinstance(allow_high_quota, bool):
+            raise ToolExecutionError({"error": "invalid_argument", "message": "async_job and allow_high_quota must be booleans"})
         if not isinstance(allow_bash, bool):
             raise ToolExecutionError({"error": "invalid_argument", "message": "allow_bash must be a boolean"})
 
@@ -1821,7 +2115,7 @@ class ClaudeVMBridgeServer:
 
         staging_created = False
         queued_record = None
-        result_data: dict[str, Any] | None = None
+        detached = False
         try:
             # 3. Single-flight lock, post-lock circuit breaker / budget re-verification, and configured pacing.
             lock_path = self._acquire_lock(job_id)
@@ -1829,6 +2123,7 @@ class ClaudeVMBridgeServer:
             self._sweep_staging(job_id)
             self._check_call_budget()
             self._enforce_cooldown()
+            self._check_quota(effort, allow_high_quota)
 
             # 4. Resolve session_id ('auto', 'new'/'none'/'fresh'/'reset', or strict UUID).
             resolved_session, resumed_from_id, _ = self._resolve_session_id_with_origin(
@@ -1883,104 +2178,24 @@ class ClaudeVMBridgeServer:
 
             self._record_call_history(job_id, mode)
 
-            # 8. Poll jobs/completed/<job_id>/result.json up to timeout_sec + poll_grace_sec (extended up to +165s while daemon actively owns job_id).
-            result_path = self.completed_dir / job_id / "result.json"
-            outputs_dir = self.completed_dir / job_id / "outputs"
-            result_data, poll_limit = self._wait_for_result(job_id, result_path, timeout_sec)
+            if async_job or wait_sec == 0:
+                detached = True
+                return self._detach(self._live_job(job_id, submitted=job_record))
 
-            self._record_last_call(job_id)
-
-            if result_data is None:
-                raise ToolExecutionError(
-                    {
-                        "error": "timeout",
-                        "job_id": job_id,
-                        "message": f"Timed out after {poll_limit:.0f}s waiting for {result_path}",
-                    }
-                )
-
-            session_id = result_data.get("session_id")
-            state = str(result_data.get("state") or "unknown")
-            error_msg = result_data.get("error")
-            response_payload = {
-                "job_id": result_data.get("job_id", job_id),
-                "state": state,
-                "model": result_data.get("model", model),
-                "session_id": session_id,
-                "response_text": result_data.get("response_text", ""),
-                "changed_files": result_data.get("changed_files") or [],
-                "outputs_dir": str(outputs_dir),
-                "duration_ms": result_data.get("duration_ms"),
-                "error": error_msg,
-            }
-
-            # Escalate structured error diagnostics into fail-closed enforcement states (never scan clean replies).
-            if state not in ("completed", "ok", "success") or error_msg:
-                raw_meta = result_data.get("raw_cli_meta")
-                meta = raw_meta if isinstance(raw_meta, dict) else {}
-                err_diag = "\n".join(
-                    value[:16384] for value in (error_msg, meta.get("stderr"), meta.get("diagnostic"))
-                    if isinstance(value, str)
-                )
-                if state != "account_restricted" and ACCOUNT_RESTRICTED_RE.search(err_diag):
-                    state = "account_restricted"
-                    response_payload["state"] = state
-                elif state not in ("account_restricted", "policy_blocked") and POLICY_BLOCK_RE.search(err_diag):
-                    state = "policy_blocked"
-                    response_payload["state"] = state
-                elif state == "error" and effort != "auto" and EFFORT_UNSUPPORTED_RE.search(err_diag):
-                    message = "The guest Claude CLI or selected model does not support this thinking effort."
-                    response_payload.update(error=message, message=message, response_text="", retryable=False)
-                    raise ToolExecutionError(response_payload)
-
-            # Never retry on non-retryable states; trip circuit breaker & surface as isError=true.
-            if state in NON_RETRYABLE_STATES:
-                self._trip_circuit_breaker(state, job_id)
-                response_payload["retryable"] = False
-                if state == "rate_limited":
-                    response_payload["message"] = (
-                        "Claude Pro rate limit reached inside the isolated guest VM. Circuit breaker tripped for 1800s; "
-                        "do NOT retry automatically."
-                    )
-                elif state == "account_restricted":
-                    response_payload["message"] = (
-                        "Anthropic account appears restricted/suspended (e.g. claude.ai/restricted). "
-                        "Hard circuit breaker tripped (manual review required). Do NOT retry or create alt accounts."
-                    )
-                elif state == "policy_blocked":
-                    response_payload["message"] = (
-                        "Request triggered an Anthropic Usage Policy / safeguard block (e.g. cryptanalysis). "
-                        "Hard circuit breaker tripped (manual clear required). Do NOT reword or retry this prompt."
-                    )
-                else:
-                    response_payload["message"] = (
-                        "Claude Code inside the isolated guest VM requires login (auth_required). Circuit breaker tripped; "
-                        "open the VM desktop and run 'Claude Code Login' shortcut once. Do NOT retry automatically."
-                    )
-                response_payload.update(error=response_payload["message"], response_text="")
-                raise ToolExecutionError(response_payload)
-
-            if state not in ("completed", "ok", "success") or error_msg:
-                response_payload["message"] = str(error_msg or f"Job finished with state={state}")
-                raise ToolExecutionError(response_payload)
-
-            # Save session ONLY after verifying clean completion and valid UUID.
-            if isinstance(session_id, str) and session_id.strip():
-                self._save_session_id(
-                    project_slug,
-                    session_id.strip(),
-                    resumed_from_id=resumed_from_id,
-                    resume_mode=resume_session_id,
-                )
-
-            return response_payload
+            payload = self._follow_job(
+                job_id, wait_sec, project_slug=project_slug, model=model, effort=effort,
+                resumed_from_id=resumed_from_id, resume_mode=resume_session_id,
+            )
+            detached = bool(payload.get("detached"))
+            return payload
+        except BaseException:
+            if queued_record is not None and not detached:
+                self._withdraw_queued_job(lock_path, job_id, queued_record)
+            raise
         finally:
             try:
-                if lock_path is not None and self._owns_lock(lock_path, job_id):
-                    if queued_record is not None and result_data is None:
-                        self._withdraw_queued_job(lock_path, job_id, queued_record)
-                    if staging_created:
-                        self._remove_staging(job_id)
+                if staging_created and not detached and self._owns_lock(lock_path, job_id):
+                    self._remove_staging(job_id)
             except (OSError, ValueError):
                 pass
             finally:
@@ -1994,9 +2209,12 @@ class ClaudeVMBridgeServer:
         inline_files: list[dict[str, Any]] | None = None,
         model: str | None = None,
         resume_session_id: str | None = None,
-        max_turns: int = 10,
-        timeout_sec: int = 420,
+        max_turns: int = 25,
+        timeout_sec: int = 0,
         effort: Any = _EFFORT_OMITTED,
+        wait_sec: int = 600,
+        async_job: bool = False,
+        allow_high_quota: bool = False,
     ) -> dict[str, Any]:
         return self._run_job(
             mode="ask",
@@ -2011,6 +2229,9 @@ class ClaudeVMBridgeServer:
             resume_session_id=resume_session_id,
             max_turns=max_turns,
             timeout_sec=timeout_sec,
+            wait_sec=wait_sec,
+            async_job=async_job,
+            allow_high_quota=allow_high_quota,
         )
 
     def claude_code(
@@ -2023,9 +2244,12 @@ class ClaudeVMBridgeServer:
         allow_bash: bool = False,
         model: str | None = None,
         resume_session_id: str | None = None,
-        max_turns: int = 15,
-        timeout_sec: int = 600,
+        max_turns: int = 80,
+        timeout_sec: int = 0,
         effort: Any = _EFFORT_OMITTED,
+        wait_sec: int = 600,
+        async_job: bool = False,
+        allow_high_quota: bool = False,
     ) -> dict[str, Any]:
         return self._run_job(
             mode="code",
@@ -2040,6 +2264,9 @@ class ClaudeVMBridgeServer:
             resume_session_id=resume_session_id,
             max_turns=max_turns,
             timeout_sec=timeout_sec,
+            wait_sec=wait_sec,
+            async_job=async_job,
+            allow_high_quota=allow_high_quota,
         )
 
 

@@ -681,18 +681,59 @@ class AdapterTests(unittest.TestCase):
                 restart_task("*")
             shell.assert_not_called()
 
-    def test_hyperv_preset_rejects_running_vm_without_confirmation(self):
+    def test_hyperv_offline_compute_scripts(self):
         adapter = HyperVAdapter(self.config["vm"])
-        preset = self.config["vm"]["memory_presets_mb"][0]
-        with patch("backend.adapters.hyperv.powershell", return_value="confirm") as shell:
-            with self.assertRaises(BackendError) as raised:
-                adapter.apply_preset(preset, False)
-        self.assertEqual(raised.exception.code, "CONFIRM_RESTART_REQUIRED")
-        script, values = shell.call_args.args
-        self.assertIn("Set-VMMemory -VM $vm -DynamicMemoryEnabled $true", script)
-        self.assertEqual(values["STUDIO_ALLOW_RESTART"], "no")
-        self.assertEqual(values["STUDIO_MIN_MB"], str(preset["min_mb"]))
-        self.assertNotIn(adapter.config["vm_name"], script)
+        with patch("backend.adapters.hyperv.powershell") as shell:
+            adapter.set_memory({"dynamic_memory": True, "memory_min_mb": 4096,
+                                "memory_startup_mb": 4096, "memory_max_mb": 8192})
+            script, values = shell.call_args.args
+            self.assertIn("Set-VMMemory -VM $vm -DynamicMemoryEnabled $true", script)
+            self.assertIn("$vm.State -ne 'Off'", script)
+            self.assertLess(script.index("Get-VMGpuPartitionAdapter -VM"), script.index("Set-VMMemory"))
+            self.assertEqual(values["STUDIO_MIN_MB"], "4096")
+            self.assertNotIn(adapter.config["vm_name"], script)
+            adapter.set_memory({"dynamic_memory": False, "memory_startup_mb": 8192})
+            script, values = shell.call_args.args
+            self.assertIn("-DynamicMemoryEnabled $false", script)
+            self.assertEqual(values["STUDIO_STARTUP_MB"], "8192")
+            adapter.set_cpu(8)
+            script, values = shell.call_args.args
+            self.assertIn("Set-VMProcessor -VM $vm -Count", script)
+            self.assertEqual(values["STUDIO_CPU_COUNT"], "8")
+            for call in shell.call_args_list:
+                script = call.args[0]
+                self.assertIn(r"Global\ClaudeVM-Studio-$($vm.Id)", script)
+                self.assertIn("AbandonedMutexException", script)
+                self.assertLess(script.index("WaitOne(15000)"), script.index("$vm.State"))
+                self.assertLess(script.index("$vm.State"), script.index("Set-VM"))
+                self.assertLess(script.index("Set-VM"), script.index("ReleaseMutex"))
+            shell.return_value = "GPU_REQUIRES_FIXED_MEMORY\r\n"
+            with self.assertRaises(BackendError) as error:
+                adapter.set_memory({"dynamic_memory": True, "memory_min_mb": 4096,
+                                    "memory_startup_mb": 4096, "memory_max_mb": 8192})
+            self.assertEqual(error.exception.code, "GPU_REQUIRES_FIXED_MEMORY")
+
+    def test_gpu_count_classification(self):
+        from backend.adapters.hyperv import gpu_partition
+
+        for state, count in (("unknown", None), ("unavailable", None), ("detached", 0),
+                             ("attached", 1), ("conflict", 2)):
+            sample = {"state": state, "adapter_count": count}
+            self.assertEqual(gpu_partition(sample), sample)
+        for value in (-1, True, "1", None, 2):
+            self.assertEqual(gpu_partition({"state": "attached", "adapter_count": value})["state"], "conflict")
+
+    def test_gpu_query_failure_preserves_vm_metrics(self):
+        data = dict(state="Off", cpu_count=8, dynamic_memory=False, memory_startup_mb=8192,
+                    memory_assigned_mb=4096, memory_min_mb=1024, memory_max_mb=16384)
+        with patch("backend.adapters.hyperv.powershell",
+                   side_effect=[json.dumps(data), BackendError("COMMAND_FAILED", "fixture")]):
+            vm = HyperVAdapter(self.config["vm"]).inspect()
+        self.assertEqual(vm["gpu_partition"], {"state": "unknown", "adapter_count": None})
+        self.assertEqual(vm["cpu_count"], 8)
+        self.assertEqual(vm["memory_assigned_mb"], 0)
+        self.assertEqual(vm["memory_min_mb"], 8192)
+        self.assertEqual(vm["memory_max_mb"], 8192)
 
     def test_hyperv_inspect_imports_only_the_pinned_system_manifest(self):
         with patch("backend.adapters.hyperv.powershell", return_value='{"state":"Running"}') as shell:

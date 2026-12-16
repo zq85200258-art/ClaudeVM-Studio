@@ -1,8 +1,12 @@
+import { DEFAULT_CPUS, DEFAULT_FIXED_MB, dynamicLock } from '../utils/compute';
 import { hasPlaintextConfigFields } from '../utils/configAi';
 import { ISOLATION_CHECKS } from '../types/api';
 import type {
   ApiEnvelope,
   CockpitSnapshot,
+  ComputePresetRequest,
+  VmSnapshot,
+  WorkspaceActionOptions,
   EditableConfig,
   ProfileCatalog,
   IsolationAudit,
@@ -140,6 +144,8 @@ function createInitialMockConfig(): EditableConfig {
         fixed_resolution: '1920x1080',
         dpi_scale_percent: 100,
       },
+      cpu_presets: [...DEFAULT_CPUS],
+      fixed_memory_presets_mb: [...DEFAULT_FIXED_MB],
       memory_presets_mb: [
         { id: 'light', label: '轻量 (4–8 GB)', min_mb: 4096, startup_mb: 4096, max_mb: 8192 },
         { id: 'balanced', label: '均衡 (4–12 GB)', min_mb: 4096, startup_mb: 4096, max_mb: 12288 },
@@ -205,6 +211,8 @@ function createInitialMockConfig(): EditableConfig {
 }
 
 function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
+  const presets = cfg.vm.memory_presets_mb;
+  const memory = presets.find((preset) => preset.id === 'balanced') ?? presets[0];
   return {
     mode: 'mock',
     profile_name: cfg.profile_name,
@@ -214,11 +222,13 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       uptime_sec: 5420,
       uptime_started_at: futureIso(-5420 / 3600),
       cpu_count: 4,
-      dynamic_memory: true,
-      memory_assigned_mb: 4096,
-      memory_demand_mb: 2380,
-      memory_min_mb: 4096,
-      memory_max_mb: 12288,
+      dynamic_memory: Boolean(memory),
+      gpu_partition: { state: 'detached', adapter_count: 0 },
+      memory_startup_mb: memory?.startup_mb ?? 0,
+      memory_assigned_mb: memory?.startup_mb ?? 0,
+      memory_demand_mb: 2048,
+      memory_min_mb: memory?.min_mb ?? 0,
+      memory_max_mb: memory?.max_mb ?? 0,
       host_ram_free_mb: 16384,
       host_ram_total_mb: 32768,
       rdp_state: 'disconnected',
@@ -313,6 +323,8 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       theme: cfg.ui.theme,
       language: cfg.ui.language,
       poll_interval_ms: cfg.ui.poll_interval_ms,
+      cpu_presets: cfg.vm.cpu_presets ?? [...DEFAULT_CPUS],
+      fixed_memory_presets_mb: cfg.vm.fixed_memory_presets_mb ?? [...DEFAULT_FIXED_MB],
       memory_presets_mb: cfg.vm.memory_presets_mb,
     },
   };
@@ -441,6 +453,13 @@ function mockCollision(profiles: Iterable<ProfileDefinition>): string | undefine
 
 function mockProfileError(profile: ProfileDefinition): string | undefined {
   const { vm, identity, network, bridge } = profile;
+  const validPresets = (values: number[], valid: (n: number) => boolean) =>
+    values.length > 0 && new Set(values).size === values.length
+    && values.every((n) => Number.isSafeInteger(n) && n > 0 && valid(n));
+  if (!validPresets(vm.cpu_presets ?? DEFAULT_CPUS, (n) => n <= 128)
+    || !validPresets(vm.fixed_memory_presets_mb ?? DEFAULT_FIXED_MB, (n) => n % 1024 === 0)) {
+    return '算力档位须为不重复的正整数，处理器最多 128 核，固定内存须为整 GB';
+  }
   if (!profile.profile_name.trim()) return '请输入工作区名称';
   if (vm.provider !== 'hyperv' || (vm.vm_id && identity.vm_id && vm.vm_id.toLowerCase() !== identity.vm_id.toLowerCase())) {
     return '虚拟机绑定无效';
@@ -1441,6 +1460,16 @@ class StudioBridgeClient {
     );
   }
 
+  async applyComputePreset(
+    payload: ComputePresetRequest,
+    options: WorkspaceActionOptions = {}
+  ): Promise<ApiEnvelope<VmSnapshot>> {
+    return this.callAction<VmSnapshot>(
+      'vm_apply_compute_preset',
+      withExpectedEpoch({ ...payload }, options.expectedSnapshotEpoch)
+    );
+  }
+
   async applyMemoryPreset(
     presetId: string,
     allowRestart: boolean,
@@ -1764,6 +1793,8 @@ class StudioBridgeClient {
         rdp: { ...this.mockConfig.vm.rdp, ...(patch.vm.rdp ?? {}) },
       };
       this.mockState.vm.name = this.mockConfig.vm.vm_name;
+      this.mockState.config_summary.cpu_presets = this.mockConfig.vm.cpu_presets ?? [...DEFAULT_CPUS];
+      this.mockState.config_summary.fixed_memory_presets_mb = this.mockConfig.vm.fixed_memory_presets_mb ?? [...DEFAULT_FIXED_MB];
       this.mockState.config_summary.memory_presets_mb = this.mockConfig.vm.memory_presets_mb;
       this.mockState.vm.policies.clipboard_enabled = this.mockConfig.vm.rdp.redirect_clipboard;
     }
@@ -1899,7 +1930,7 @@ class StudioBridgeClient {
 
   private mockBinding(profile: ProfileDefinition): string {
     const { vm, network, bridge, identity, account_label } = structuredClone(profile);
-    const { memory_presets_mb: _, rdp: { host, port }, ...target } = vm;
+    const { memory_presets_mb: _, cpu_presets: _cpu, fixed_memory_presets_mb: _fixed, rdp: { host, port }, ...target } = vm;
     const { plan: __, default_model: ___, default_effort: ____, ...binding } = bridge;
     const { gateway_name: _____, probe_ports, ...route } = network;
     return JSON.stringify({ vm: { ...target, rdp: { host, port } },
@@ -1919,6 +1950,15 @@ class StudioBridgeClient {
       ok: false, data: null, error: { code, message }, timestamp: nowIso(),
     });
 
+    if (name === 'vm_apply_compute_preset') {
+      const allowed = ['cpu_count', 'fixed_memory_mb', 'allow_restart', 'expected_snapshot_epoch'];
+      const epoch = payload.expected_snapshot_epoch;
+      if (Object.keys(payload).some((key) => !allowed.includes(key))
+        || (epoch !== undefined && (typeof epoch !== 'string' || !epoch.trim()))) {
+        return fail('INVALID_PAYLOAD', '请选择有效的算力档位');
+      }
+    }
+
     const fencedActions = [
       'save_config',
       'window_fullscreen',
@@ -1926,6 +1966,7 @@ class StudioBridgeClient {
       'vm_connect',
       'vm_disconnect',
       'vm_power',
+      'vm_apply_compute_preset',
       'vm_apply_memory_preset',
       'vm_toggle_clipboard',
       'network_verify',
@@ -2167,8 +2208,8 @@ class StudioBridgeClient {
         if (this.mockState.vm.state !== 'Running') this.mockState.vm.uptime_started_at = nowIso();
         this.mockState.vm.state = 'Running';
         if (this.mockState.vm.memory_assigned_mb === 0) {
-          this.mockState.vm.memory_assigned_mb = this.mockState.vm.memory_min_mb;
-          this.mockState.vm.memory_demand_mb = 2380;
+          this.mockState.vm.memory_assigned_mb = this.mockState.vm.memory_startup_mb;
+          this.mockState.vm.memory_demand_mb = 2048;
         }
         this.mockState.vm.rdp_state = 'connected';
         this.mockState.vm.rdp_status_text = '已连接 · 画面自适应';
@@ -2192,8 +2233,8 @@ class StudioBridgeClient {
           this.mockState.vm.uptime_started_at = null;
         } else if (action === 'restart' || this.mockState.vm.state !== 'Running') {
           this.mockState.vm.state = 'Running';
-          this.mockState.vm.memory_assigned_mb = this.mockState.vm.memory_min_mb;
-          this.mockState.vm.memory_demand_mb = 2380;
+          this.mockState.vm.memory_assigned_mb = this.mockState.vm.memory_startup_mb;
+          this.mockState.vm.memory_demand_mb = 2048;
           this.mockState.vm.rdp_status_text = '待连接';
           this.mockState.vm.uptime_sec = 0;
           this.mockState.vm.uptime_started_at = nowIso();
@@ -2202,15 +2243,47 @@ class StudioBridgeClient {
         return ok(this.mockState.vm);
       }
 
+      case 'vm_apply_compute_preset':
       case 'vm_apply_memory_preset': {
-        const preset = this.mockState.config_summary.memory_presets_mb.find((p) => p.id === payload.preset_id);
-        if (preset) {
-          this.mockState.vm.dynamic_memory = true;
-          this.mockState.vm.memory_min_mb = preset.min_mb;
-          this.mockState.vm.memory_max_mb = preset.max_mb;
-          this.mockState.vm.memory_assigned_mb = preset.startup_mb;
+        const { vm, config_summary: presets } = this.mockState;
+        const { cpu_count: cpu, fixed_memory_mb: fixed, allow_restart = false } = payload;
+        const legacy = name === 'vm_apply_memory_preset';
+        const preset = legacy ? presets.memory_presets_mb.find((p) => p.id === payload.preset_id) : undefined;
+        if (typeof allow_restart !== 'boolean'
+          || (legacy ? typeof payload.preset_id !== 'string' || !payload.preset_id || cpu !== undefined || fixed !== undefined
+            : cpu === undefined && fixed === undefined)
+          || (cpu !== undefined && (typeof cpu !== 'number' || !Number.isInteger(cpu) || !presets.cpu_presets.includes(cpu)))
+          || (fixed !== undefined && (typeof fixed !== 'number' || !Number.isInteger(fixed) || !presets.fixed_memory_presets_mb.includes(fixed)))) {
+          return fail('INVALID_PAYLOAD', '请选择有效的算力档位');
         }
-        return ok(this.mockState.vm);
+        if (legacy && !preset) {
+          return fail('NOT_FOUND', '未找到指定档位');
+        }
+        const lock = preset && dynamicLock(vm);
+        if (lock) return fail(lock.code, lock.message);
+        if (vm.state !== 'Running' && vm.state !== 'Off') {
+          return fail('VM_STATE_UNSUPPORTED', '请在运行中或关机时应用配置');
+        }
+        const running = vm.state === 'Running';
+        if (running && !allow_restart) return fail('CONFIRM_RESTART_REQUIRED', '请确认重启虚拟机');
+        const startup = preset?.startup_mb ?? fixed ?? vm.memory_startup_mb;
+        if (cpu !== undefined) vm.cpu_count = cpu;
+        if (preset || fixed !== undefined) {
+          vm.dynamic_memory = Boolean(preset);
+          vm.memory_startup_mb = startup;
+          vm.memory_min_mb = preset?.min_mb ?? startup;
+          vm.memory_max_mb = preset?.max_mb ?? startup;
+        }
+        vm.memory_assigned_mb = running ? startup : 0;
+        if (running) {
+          vm.uptime_sec = 0;
+          vm.uptime_started_at = nowIso();
+          vm.rdp_attached = false;
+          vm.rdp_state = 'disconnected';
+          vm.rdp_status_text = '待连接';
+          vm.rdp_resolution = '';
+        }
+        return ok(vm);
       }
 
       case 'vm_toggle_clipboard':

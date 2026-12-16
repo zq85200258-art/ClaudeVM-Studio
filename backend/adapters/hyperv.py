@@ -25,10 +25,73 @@ GET_VM = LOAD_HYPERV + r"""
 if ($env:STUDIO_VM_ID) {
     $vm = Get-VM -Id ([Guid]$env:STUDIO_VM_ID)
 } else {
-    $vm = Get-VM | Where-Object { $_.Name -eq $env:STUDIO_VM_NAME }
+    $vm = Get-VM | Where-Object { [string]::Equals($_.Name, $env:STUDIO_VM_NAME, [StringComparison]::OrdinalIgnoreCase) }
 }
 if (@($vm).Count -ne 1 -or $null -eq $vm) { throw 'VM unavailable' }
 """
+
+OFF_ONLY = """if ($vm.State -ne 'Off') { throw 'VM must be off' }
+"""
+
+COMPUTE_LOCK = r"""
+$mutex = [Threading.Mutex]::new($false, "Global\ClaudeVM-Studio-$($vm.Id)")
+$held = $false
+try {
+    try { $held = $mutex.WaitOne(15000) }
+    catch [Threading.AbandonedMutexException] { $held = $true }
+    if (!$held) { throw 'VM operation busy' }
+    $vm = Get-VM -Id $vm.Id -ErrorAction Stop
+    if (!$env:STUDIO_VM_ID -and ![string]::Equals($vm.Name, $env:STUDIO_VM_NAME, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'VM binding changed'
+    }
+""" + OFF_ONLY
+
+COMPUTE_UNLOCK = """
+} finally {
+    if ($held) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}
+"""
+
+# The process wrapper discards stderr. Return only a known conflict marker.
+DYNAMIC_GPU_CHECK = """
+try {
+    if (Get-Command -Name Get-VMGpuPartitionAdapter -Module Hyper-V -ErrorAction SilentlyContinue) {
+        if (@(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop).Count -gt 0) {
+            throw 'GPU partitions require fixed memory'
+        }
+    }
+} catch {
+    if ($_.Exception.Message -ne 'GPU partitions require fixed memory') { throw }
+    return 'GPU_REQUIRES_FIXED_MEMORY'
+}
+"""
+
+GPU_SAMPLE = """
+$gpu = @{state='unknown'; adapter_count=$null}
+try {
+    if (Get-Command -Name Get-VMGpuPartitionAdapter -Module Hyper-V -ErrorAction SilentlyContinue) {
+        $devices = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)
+        $gpu.adapter_count = $devices.Count
+        if ($devices.Count -eq 0) { $gpu.state = 'detached' }
+        elseif ($devices.Count -eq 1 -and $null -ne $devices[0]) { $gpu.state = 'attached' }
+        else { $gpu.state = 'conflict' }
+    } else { $gpu.state = 'unavailable' }
+} catch {}
+"""
+
+
+def gpu_partition(sample=None):
+    if not isinstance(sample, dict):
+        return {"state": "unknown", "adapter_count": None}
+    state, n = sample.get("state"), sample.get("adapter_count")
+    if state in ("unknown", "unavailable") and n is None:
+        return {"state": state, "adapter_count": None}
+    if type(n) is not int or n < 0:
+        return {"state": "conflict", "adapter_count": None}
+    expected = {0: "detached", 1: "attached"}.get(n, "conflict")
+    return {"state": expected if state == expected else "conflict", "adapter_count": n}
+
 
 INSPECT = """
 $system = $null
@@ -46,6 +109,7 @@ try {
     uptime_sec = [long]$vm.Uptime.TotalSeconds
     cpu_count = [int]$vm.ProcessorCount
     dynamic_memory = [bool]$vm.DynamicMemoryEnabled
+    memory_startup_mb = [long]($vm.MemoryStartup / 1MB)
     memory_assigned_mb = [long]($vm.MemoryAssigned / 1MB)
     memory_demand_mb = [long]($vm.MemoryDemand / 1MB)
     memory_min_mb = [long]($vm.MemoryMinimum / 1MB)
@@ -63,10 +127,10 @@ if ($vm.State -eq 'Running') { Stop-VM -VM $vm }
 elseif ($vm.State -ne 'Off') { throw 'VM must be running or off' }
 """
 METRICS = (
-    "uptime_sec", "cpu_count", "memory_assigned_mb", "memory_demand_mb",
+    "uptime_sec", "cpu_count", "memory_startup_mb", "memory_assigned_mb", "memory_demand_mb",
     "memory_min_mb", "memory_max_mb", "host_ram_free_mb", "host_ram_total_mb",
 )
-STATES = {"Running", "Off", "Starting", "Stopping", "Saved"}
+STATES = {"Running", "Off", "Starting", "Stopping", "Saved", "Paused"}
 
 
 def vm_snapshot(config):
@@ -76,6 +140,7 @@ def vm_snapshot(config):
         **dict.fromkeys(METRICS, 0),
         "uptime_started_at": None,
         "dynamic_memory": False,
+        "gpu_partition": gpu_partition(),
         "rdp_state": "disconnected",
         "rdp_resolution": "",
         "rdp_status_text": "Disconnected",
@@ -166,6 +231,15 @@ class HyperVAdapter:
             result["dynamic_memory"] = data.get("dynamic_memory") is True
             if isinstance(data.get("state"), str) and data["state"] in STATES:
                 result["state"] = data["state"]
+            if result["state"] == "Off":
+                result["memory_assigned_mb"] = 0
+            if not result["dynamic_memory"]:
+                result["memory_min_mb"] = result["memory_max_mb"] = result["memory_startup_mb"]
+            try:
+                raw = self._run(GPU_SAMPLE + "$gpu | ConvertTo-Json -Compress", timeout=4)
+                result["gpu_partition"] = gpu_partition(json.loads(raw))
+            except (BackendError, ValueError, OSError):
+                pass
             if isinstance(data.get("name"), str):
                 result["name"] = data["name"]
             if result["state"] == "Running" and type(data.get("uptime_sec")) is int:
@@ -175,30 +249,33 @@ class HyperVAdapter:
     def power(self, action):
         self._run({"start": START, "stop": STOP, "restart": STOP + "\nStart-VM -VM $vm | Out-Null\n"}[action], timeout=45)
 
-    def apply_preset(self, preset, allow_restart):
-        result = self._run(
+    def host_logical_cpus(self):
+        try:
+            return int(self._run(
+                "(Get-CimInstance -ClassName Win32_ComputerSystem).NumberOfLogicalProcessors", timeout=6,
+            ))
+        except (BackendError, ValueError):
+            return 0
+
+    def set_cpu(self, count):
+        self._run(COMPUTE_LOCK + "Set-VMProcessor -VM $vm -Count ([int]$env:STUDIO_CPU_COUNT)" + COMPUTE_UNLOCK,
+                  timeout=30, STUDIO_CPU_COUNT=str(count))
+
+    def set_memory(self, memory):
+        values = {"STUDIO_STARTUP_MB": str(memory["memory_startup_mb"])}
+        if memory["dynamic_memory"]:
+            script = DYNAMIC_GPU_CHECK + """
+                Set-VMMemory -VM $vm -DynamicMemoryEnabled $true `
+                    -MinimumBytes ([long]$env:STUDIO_MIN_MB * 1MB) `
+                    -StartupBytes ([long]$env:STUDIO_STARTUP_MB * 1MB) `
+                    -MaximumBytes ([long]$env:STUDIO_MAX_MB * 1MB)
             """
-            $running = $vm.State -eq 'Running'
-            if ($running -and $env:STUDIO_ALLOW_RESTART -ne 'yes') {
-                Write-Output 'confirm'
-            } else {
-                if ($running) { Stop-VM -VM $vm }
-                elseif ($vm.State -ne 'Off') { throw 'VM must be running or off' }
-                try {
-                    Set-VMMemory -VM $vm -DynamicMemoryEnabled $true `
-                        -MinimumBytes ([long]$env:STUDIO_MIN_MB * 1MB) `
-                        -StartupBytes ([long]$env:STUDIO_STARTUP_MB * 1MB) `
-                        -MaximumBytes ([long]$env:STUDIO_MAX_MB * 1MB)
-                } finally {
-                    if ($running) { Start-VM -VM $vm | Out-Null }
-                }
-            }
-            """,
-            timeout=65,
-            STUDIO_ALLOW_RESTART="yes" if allow_restart else "no",
-            STUDIO_MIN_MB=str(preset["min_mb"]),
-            STUDIO_STARTUP_MB=str(preset["startup_mb"]),
-            STUDIO_MAX_MB=str(preset["max_mb"]),
-        )
-        if result.strip() == "confirm":
-            raise BackendError("CONFIRM_RESTART_REQUIRED", "Applying this preset requires restarting the VM.")
+            values.update(STUDIO_MIN_MB=str(memory["memory_min_mb"]), STUDIO_MAX_MB=str(memory["memory_max_mb"]))
+        else:
+            script = """
+                Set-VMMemory -VM $vm -DynamicMemoryEnabled $false `
+                    -StartupBytes ([long]$env:STUDIO_STARTUP_MB * 1MB)
+            """
+        result = self._run(COMPUTE_LOCK + script + COMPUTE_UNLOCK, timeout=30, **values)
+        if result.strip() == "GPU_REQUIRES_FIXED_MEMORY":
+            raise BackendError("GPU_REQUIRES_FIXED_MEMORY", "GPU partitions require fixed memory.")

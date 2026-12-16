@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from .adapters.egress import EgressAdapter, TraceCancellation
-from .adapters.hyperv import HyperVAdapter
+from .adapters.hyperv import GPU_SAMPLE, HyperVAdapter, gpu_partition
 from .adapters.windows import audit_powershell
 from .common import BackendError, ROOT, reject_reparse_chain
 from .config_store import _catalog_collisions, _promote, _topology, canonical_host
@@ -21,10 +21,21 @@ from .config_store import _catalog_collisions, _promote, _topology, canonical_ho
 CHECKS = (
     "rdp_locks", "profile_uniqueness", "placeholders", "guest_locale", "guest_timezone",
     "guest_clock", "egress_boundary", "proxied_egress", "identity_drift",
+    "gpu_acceleration", "memory_footprint",
 )
 
 # No subprocess diagnostics or user-controlled values cross the audit API boundary.
 RESULTS = {
+    "GPU_NOT_ATTACHED": ("warn", "No GPU partition is attached."),
+    "GPU_DEVICE_READY": ("pass", "GPU 设备和驱动已识别，应用加速请运行专项验证"),
+    "GPU_DRIVER_ERROR": ("fail", "The guest reported a GPU device error."),
+    "GPU_DEVICE_MISSING": ("warn", "The guest did not report a GPU device."),
+    "GPU_UNVERIFIED": ("warn", "GPU device and driver evidence is incomplete."),
+    "MEMORY_FIXED": ("pass", "Fixed startup memory is a whole number of GiB."),
+    "MEMORY_DYNAMIC_FRACTIONAL": ("warn", "Dynamic memory currently assigns a fractional GiB."),
+    "MEMORY_DYNAMIC": ("warn", "Dynamic memory can change the assigned size."),
+    "GPU_MEMORY_CONFLICT": ("fail", "The attached GPU requires fixed memory."),
+    "MEMORY_UNAVAILABLE": ("skip", "Memory evidence is insufficient."),
     "DEMO": ("skip", "Live evidence is unavailable in demo mode."),
     "DEADLINE": ("skip", "The audit reached its time limit."),
     "RDP_LOCKED": ("pass", "Compiled, Studio and guest redirection locks agree."),
@@ -79,7 +90,7 @@ $dll = $env:STUDIO_NATIVE_DLL
 if ([ClaudeVMNative.NativeRdpHost]::HasLockedRedirectionPolicy()) { 'locked' } else { 'unlocked' }
 """
 
-HOST_EVIDENCE = r"""
+HOST_EVIDENCE = GPU_SAMPLE + r"""
 $inputData = ConvertFrom-Json -InputObject $env:STUDIO_AUDIT_INPUT
 $idMatches = $null
 if ($inputData.vm_id) {
@@ -118,6 +129,9 @@ try {
     if ($timeService.Count -eq 1) { $sync = [bool]$timeService[0].Enabled }
 } catch {}
 @{running=($vm.State -eq 'Running'); id_matches=$idMatches; mac_matches=$macMatches;
+    gpu_partition=$gpu; dynamic_memory=$vm.DynamicMemoryEnabled
+    memory_startup_mb=[long]($vm.MemoryStartup / 1MB)
+    memory_assigned_mb=[long]($vm.MemoryAssigned / 1MB)
     switches=$switches; integration_sync=$sync} | ConvertTo-Json -Compress
 """
 
@@ -324,6 +338,41 @@ $guestScript = {
         } catch { return 'unknown' }
     }
     $result.boundary = GuestBoundary $settings.gateway
+    try {
+        $cards = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='Display' OR PNPClass='ComputeAccelerator'" -ErrorAction Stop |
+            Where-Object {
+                ($_.PNPDeviceID -like 'VMBUS\*' -or $_.PNPDeviceID -like 'PCI\*') -and
+                $_.PNPDeviceID -notlike 'PCI\VEN_1414&DEV_008C*' -and
+                $_.Name -notmatch 'Microsoft Basic|Hyper-V Video|Remote Display|GDI Generic|BasicDisplay'
+            })
+        if (!$cards.Count) { $result.gpu_device = 'missing' }
+        elseif (@($cards | Where-Object {
+            $null -eq $_.ConfigManagerErrorCode -or $_.ConfigManagerErrorCode -ne 0
+        }).Count) { $result.gpu_device = 'error' }
+        else {
+            # GPU-PV binds an inbox proxy while the vendor package lives in HostDriverStore.
+            $packages = Join-Path ([Environment]::SystemDirectory) 'HostDriverStore\FileRepository\*\*.inf'
+            $hasPackage = @(Get-ChildItem -Path $packages -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch '^(basicdisplay|basicrender|wvmbusvideo|rdpidd)\.inf$' }).Count -gt 0
+            $verified = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop |
+                Where-Object {
+                    if ($_.DeviceID -notin @($cards.PNPDeviceID)) { return $false }
+                    if ($_.DeviceID -like 'PCI\VEN_1414&DEV_008E*') {
+                        return $_.InfName -ieq 'vrd.inf' -and $_.DriverProviderName -eq 'Microsoft' -and $hasPackage
+                    }
+                    if ($_.DeviceID -like 'PCI\VEN_1414&DEV_008A*') {
+                        return $_.InfName -ieq 'vca.inf' -and $_.DriverProviderName -eq 'Microsoft' -and $hasPackage
+                    }
+                    ![string]::IsNullOrWhiteSpace($_.DriverVersion) -and
+                    ![string]::IsNullOrWhiteSpace($_.DriverProviderName) -and
+                    $_.DriverProviderName -ne 'Microsoft' -and
+                    $_.InfName -notin @('vrd.inf', 'vca.inf', 'basicdisplay.inf', 'basicrender.inf', 'wvmbusvideo.inf', 'rdpidd.inf')
+                } | Select-Object -ExpandProperty DeviceID)
+            if (!@($cards | Where-Object { $_.PNPDeviceID -notin $verified }).Count) {
+                $result.gpu_device = 'ready'
+            }
+        }
+    } catch {}
     return $result
 }
 
@@ -667,6 +716,32 @@ def _verdicts(profile, native, host, guest, unavailable):
         identity_code = "IDENTITY_UNKNOWN"
     yield "identity_drift", identity_code
 
+    gpu = gpu_partition(host.get("gpu_partition"))["state"]
+    if gpu in ("detached", "unavailable"):
+        gpu_code = "GPU_NOT_ATTACHED"
+    elif not guest and unavailable in ("GUEST_OFF", "GUEST_CREDENTIAL_MISSING"):
+        gpu_code = unavailable
+    elif gpu == "attached":
+        device = guest.get("gpu_device")
+        gpu_code = ("GPU_DEVICE_READY" if device == "ready" else
+                    "GPU_DRIVER_ERROR" if device == "error" else
+                    "GPU_DEVICE_MISSING" if device == "missing" else "GPU_UNVERIFIED")
+    else:
+        gpu_code = "GPU_UNVERIFIED"
+    yield "gpu_acceleration", gpu_code
+
+    dynamic = host.get("dynamic_memory")
+    size = host.get("memory_assigned_mb" if dynamic else "memory_startup_mb")
+    memory_code = "MEMORY_UNAVAILABLE"
+    if dynamic is True and gpu in ("attached", "conflict"):
+        memory_code = "GPU_MEMORY_CONFLICT"
+    elif type(size) is int and size > 0:
+        if dynamic is True:
+            memory_code = "MEMORY_DYNAMIC_FRACTIONAL" if size % 1024 else "MEMORY_DYNAMIC"
+        elif dynamic is False and size % 1024 == 0:
+            memory_code = "MEMORY_FIXED"
+    yield "memory_footprint", memory_code
+
 
 def inspect_isolation(binding, profile, operation, installed, *, native=ROOT / "native" / "ClaudeVMNative.dll"):
     vm, identity, network = (profile[key] for key in ("vm", "identity", "network"))
@@ -692,7 +767,8 @@ def inspect_isolation(binding, profile, operation, installed, *, native=ROOT / "
     # Record host/native stage verdicts incrementally before running the guest stage
     # so a guest timeout preserves already-collected host and native evidence.
     for check, code in _verdicts(profile, native_policy, host, {}, unavailable):
-        if check in ("rdp_locks", "egress_boundary", "identity_drift") or unavailable != "GUEST_UNAVAILABLE":
+        if (check in ("rdp_locks", "egress_boundary", "identity_drift", "memory_footprint")
+                or code == "GPU_NOT_ATTACHED" or unavailable != "GUEST_UNAVAILABLE"):
             operation.record(check, code)
 
     if host.get("running") is True and vm["credential_ref"] and host.get("id_matches") is not False:

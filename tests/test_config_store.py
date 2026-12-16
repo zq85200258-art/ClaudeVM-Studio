@@ -31,6 +31,39 @@ class ConfigStoreTests(unittest.TestCase):
         self.local = self.root / "config.local.json"
         self.enterContext(patch.dict(os.environ, {"APPDATA": str(self.root / "appdata")}))
 
+    def test_legacy_config_keeps_schema(self):
+        path = self.root / "legacy.json"
+        raw = b'{"schema_version":"1.1","vm":{}}'
+        path.write_bytes(raw)
+        config = ConfigStore(path).current()[0]
+        self.assertEqual(config["schema_version"], "1.1")
+        self.assertEqual(config["vm"]["cpu_presets"], [4, 8, 12])
+        self.assertEqual(config["vm"]["fixed_memory_presets_mb"], [8192, 12288, 16384])
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_catalog_projection_adds_compute_defaults(self):
+        from backend.config_store import _promote
+
+        config = json.loads(self.before)
+        for key in ("cpu_presets", "fixed_memory_presets_mb"):
+            del config["vm"][key]
+        path = self.root / "catalog.json"
+        raw = json.dumps(_promote(config)).encode()
+        path.write_bytes(raw)
+        store = ConfigStore(path)
+        self.assertTrue(store.is_catalog)
+        projected = store.current()[0]
+        self.assertEqual(projected["schema_version"], "1.1")
+        self.assertEqual(projected["vm"], json.loads(self.before)["vm"])
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_reject_boolean_cpu_and_memory(self):
+        config = json.loads(self.before)
+        for key, invalid in (("cpu_presets", [129]), ("fixed_memory_presets_mb", [1025])):
+            for bad in ([], [True], [False], [0], [-1024], [1.5], ["4"], [4, 4], [1024, 1024], None, invalid):
+                with self.subTest(key=key, value=bad):
+                    self.assertTrue(validate_profile(merge(config, {"vm": {key: bad}})))
+
     def test_config_discovery_and_local_override(self):
         store = ConfigStore(root=self.root)
         self.assertEqual(store.current()[1:], (self.example.resolve(), True))

@@ -216,7 +216,11 @@ SAMPLING_DEFAULTS = {
 }
 PROFILE_DEFAULTS = {
     "sampling": SAMPLING_DEFAULTS,
-    "vm": {"rdp": {"dynamic_resize": True, "fixed_resolution": "1920x1080"}},
+    "vm": {
+        "rdp": {"dynamic_resize": True, "fixed_resolution": "1920x1080"},
+        "cpu_presets": [4, 8, 12],
+        "fixed_memory_presets_mb": [8192, 12288, 16384],
+    },
     "bridge": {"default_effort": "auto", "config_path": ""},
 }
 SCHEMA = {
@@ -232,6 +236,8 @@ SCHEMA = {
             "dynamic_resize": boolean, "fixed_resolution": choice("", "1920x1080", "1600x900"),
             "dpi_scale_percent": integer(100, 500),
         },
+        "cpu_presets": [integer(1, 128)],
+        "fixed_memory_presets_mb": [lambda n: type(n) is int and n > 0 and n % 1024 == 0],
         "memory_presets_mb": [PRESET],
     },
     "network": {
@@ -294,6 +300,10 @@ def validate_profile(value: dict, base: Path | None = None) -> list[str]:
     errors = list(field_errors(value, SCHEMA))
     if errors:
         return errors
+    for key in ("cpu_presets", "fixed_memory_presets_mb"):
+        presets = value["vm"][key]
+        if not presets or len(set(presets)) != len(presets):
+            errors.append(f"vm.{key} must contain one or more distinct values.")
     for path, entries in (
         ("vm.memory_presets_mb", value["vm"]["memory_presets_mb"]),
         ("network.probe_ports", value["network"]["probe_ports"]),
@@ -348,6 +358,8 @@ V1_1_DEFAULTS = json.loads(r"""{
       "fixed_resolution": "1920x1080",
       "dpi_scale_percent": 100
     },
+    "cpu_presets": [4, 8, 12],
+    "fixed_memory_presets_mb": [8192, 12288, 16384],
     "memory_presets_mb": [
       { "id": "light", "label": "轻量 (4–8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
       { "id": "balanced", "label": "均衡 (4–12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },
@@ -501,7 +513,8 @@ def _new_profile(key):
 
 def _topology(profile):
     vm, network, bridge = (deepcopy(profile[key]) for key in ("vm", "network", "bridge"))
-    del vm["memory_presets_mb"]
+    for field in ("memory_presets_mb", "cpu_presets", "fixed_memory_presets_mb"):
+        vm.pop(field, None)
     for key in ("redirect_clipboard", "dynamic_resize", "fixed_resolution", "dpi_scale_percent"):
         vm["rdp"].pop(key)
     network.pop("gateway_name")

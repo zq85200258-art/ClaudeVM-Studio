@@ -1,4 +1,4 @@
-# ClaudeVM Studio — Backend-Frontend API Contract (`v2.1`)
+# ClaudeVM Studio — Backend-Frontend API Contract (`v2.2`)
 
 This document is the single source of truth between the **React + TypeScript + Vite Frontend (`frontend/`)** and the **Python 3.12 Backend (`backend/`)**.
 
@@ -83,11 +83,13 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
   },
   "vm": {
     "name": "Example VM",
-    "state": "Running | Off | Starting | Stopping | Saved | Unknown",
+    "state": "Running | Off | Starting | Stopping | Saved | Paused | Unknown",
     "uptime_sec": 3600,
     "uptime_started_at": "2026-12-08T07:00:00Z",
     "cpu_count": 4,
     "dynamic_memory": true,
+    "memory_startup_mb": 4096,
+    "gpu_partition": { "state": "detached", "adapter_count": 0 },
     "memory_assigned_mb": 4096,
     "memory_demand_mb": 2375,
     "memory_min_mb": 4096,
@@ -188,6 +190,8 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "theme": "light",
     "language": "zh-CN",
     "poll_interval_ms": 5000,
+    "cpu_presets": [4, 8, 12],
+    "fixed_memory_presets_mb": [8192, 12288, 16384],
     "memory_presets_mb": [
       { "id": "light", "label": "Light (4-8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
       { "id": "balanced", "label": "Balanced (4-12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },
@@ -251,7 +255,14 @@ Switching requires an acknowledged native detach before writing the active ID. A
 
 Use the desktop API or `POST /api/v1/actions/<method>`. Run only on explicit operator request. A profile can be inactive or have its RDP session disconnected. One audit can run at a time. Cancel concurrently through the separate action. `cancelled: true` acknowledges cancellation, and the pending run returns `AUDIT_CANCELLED`. A second run returns `AUDIT_BUSY` until the preceding worker exits. An unexpected audit failure returns `AUDIT_UNAVAILABLE`. A stale revision or a binding change returns `PROFILE_CHANGED`. Theme, plan and clipboard edits preserve the audit.
 
-Each response has nine entries in this order: `rdp_locks`, `profile_uniqueness`, `placeholders`, `guest_locale`, `guest_timezone`, `guest_clock`, `egress_boundary`, `proxied_egress` and `identity_drift`. Status is `pass`, `warn`, `fail` or `skip`. Codes are stable and summaries are fixed redacted text. An uncompleted check at the 30-second wall deadline returns `skip` with `DEADLINE`. Demo returns `skip` with `DEMO` for every check. Results are advisory and kept in memory.
+Each response contains eleven ordered checks beginning with `rdp_locks`, `profile_uniqueness`, `placeholders`, `guest_locale`, `guest_timezone`, `guest_clock`, `egress_boundary`, `proxied_egress`, `identity_drift`, `gpu_acceleration` and `memory_footprint`. Status is `pass`, `warn`, `fail` or `skip`. Codes are stable and summaries are fixed redacted text. An uncompleted check at the 30-second wall deadline returns `skip` with `DEADLINE`. Demo returns `skip` with `DEMO` for every check. Results are advisory and kept in memory.
+
+| Check | pass | warn | fail | skip |
+| --- | --- | --- | --- | --- |
+| GPU acceleration | `GPU_DEVICE_READY` | `GPU_NOT_ATTACHED`, `GPU_DEVICE_MISSING`, `GPU_UNVERIFIED` | `GPU_DRIVER_ERROR` | `GUEST_OFF`, `GUEST_CREDENTIAL_MISSING` |
+| Memory footprint | `MEMORY_FIXED` | `MEMORY_DYNAMIC`, `MEMORY_DYNAMIC_FRACTIONAL` | `GPU_MEMORY_CONFLICT` | `MEMORY_UNAVAILABLE` |
+
+GPU readiness confirms guest device and driver recognition. Application acceleration needs a separate workload test. Fixed memory uses the startup size. Dynamic memory uses the current allocation, with a separate warning for fractional GiB. A GPU partition with dynamic memory takes precedence over allocation warnings.
 
 The compiled RDP query runs without opening an ActiveX session. Guest evidence requires a running VM and an accessible PSCredential CLIXML in the current Windows context. The locale check compares the configured route country with the guest home region, and omits the region comparison when no country is configured. The boundary check uses the `vm_relay` literal as the approved gateway and resolver, with unverified routes or firewall policy reported as unknown. A configured HTTPS trace uses the selected SOCKS listener once. The trace observes that host route, while the boundary check measures guest evidence separately.
 
@@ -263,7 +274,7 @@ On a Running VM with the static MAC in place, use `-Apply -RenameGuest -GuestCom
 
 ## 3. VM & Embedded RDP Endpoints
 
-For schema `2.0` catalogs, every mutating VM, network, companion-service, and bridge action (`vm_connect`, `vm_disconnect`, `vm_power`, `vm_apply_memory_preset`, `vm_toggle_clipboard`, `network_verify`, `network_restart_gateway`, `service_action`, `bridge_reset_breaker`, `bridge_reset_session`, `bridge_restart_daemon`, `bridge_update_plan_settings`, `bridge_refresh_quota`) requires `expected_snapshot_epoch` from the active snapshot and returns `PROFILE_CHANGED` when missing or mismatched. Plain `1.1` profiles accept the legacy payload when `expected_snapshot_epoch` is omitted and enforce it when supplied.
+For schema `2.0` catalogs, every mutating VM, network, companion-service, and bridge action (`vm_connect`, `vm_disconnect`, `vm_power`, `vm_apply_compute_preset`, `vm_apply_memory_preset`, `vm_toggle_clipboard`, `network_verify`, `network_restart_gateway`, `service_action`, `bridge_reset_breaker`, `bridge_reset_session`, `bridge_restart_daemon`, `bridge_update_plan_settings`, `bridge_refresh_quota`) requires `expected_snapshot_epoch` from the active snapshot and returns `PROFILE_CHANGED` when missing or mismatched. Plain `1.1` profiles accept the legacy payload when `expected_snapshot_epoch` is omitted and enforce it when supplied.
 
 ### 3.1 `vm_connect()`
 
@@ -281,6 +292,22 @@ Disconnects the embedded RDP session cleanly while keeping the VM running in the
 ### 3.4 `vm_apply_memory_preset(payload)`
 - Input: `{ "preset_id": "light | balanced | heavy", "allow_restart": true }`
 - Applies Hyper-V dynamic memory bounds (requires brief VM stop/start if running; returns error `CONFIRM_RESTART_REQUIRED` if `allow_restart` is false and VM is running).
+
+### 3.4.1 `vm_apply_compute_preset(payload)`
+
+Desktop and `POST /api/v1/actions/vm_apply_compute_preset` accept the same JSON object. A combined request can use the following fields.
+
+```json
+{ "cpu_count": 8, "fixed_memory_mb": 12288, "allow_restart": true, "expected_snapshot_epoch": "<current epoch>" }
+```
+
+Supply at least one size. Each size must be a JSON integer from the corresponding active `config_summary.cpu_presets` or `fixed_memory_presets_mb` list. Omitted sizes retain their current settings. Booleans, unknown sizes and unrecognized fields return `INVALID_PAYLOAD`. The epoch rule above applies. Success returns the updated VM block in `data` with `ok: true`.
+
+The optional profile arrays default to the lists shown in the snapshot. Both require distinct positive integers and at least one entry. CPU counts range from 1 through 128. Fixed sizes are multiples of 1024 MiB. Preset edits preserve the active binding and snapshot epoch.
+
+`memory_startup_mb` is the configured boot size. Fixed memory reports that size for both minimum and maximum. Off VMs retain configured sizes and report zero assigned memory. The read-only `gpu_partition` reports `detached` (0), `attached` (1), `conflict` (multiple or invalid), `unknown` (query failed) or `unavailable` (feature absent). An unavailable count is null.
+
+Both preset actions accept Off and Running VMs. Other states return `VM_STATE_UNSUPPORTED`. Running requires explicit `allow_restart: true` or returns `CONFIRM_RESTART_REQUIRED`. Capacity checks can return `HOST_RESOURCES_INSUFFICIENT`. A busy Bridge returns `ACTION_BUSY` and a failed desktop detach returns `NATIVE_RDP_FAILED`. Dynamic presets reject attached or conflicting partitions with `GPU_REQUIRES_FIXED_MEMORY` and uncertain evidence with `GPU_STATE_UNKNOWN`. Readback mismatches return `COMPUTE_VERIFY_FAILED`. A failed restore returns `COMPUTE_ROLLBACK_REQUIRED` and leaves the VM off for manual review.
 
 ### 3.5 `vm_toggle_clipboard(payload)`
 - Input: `{ "enabled": true | false }`

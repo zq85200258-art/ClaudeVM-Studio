@@ -34,6 +34,196 @@ class LiveBackendTests(unittest.TestCase):
         self.vm_probe = self.enterContext(patch("backend.live_backend.HyperVAdapter.inspect", autospec=True))
         self.vm_probe.side_effect = lambda adapter: vm_snapshot(adapter.config)
 
+    def _compute_fixture(self, state="Running"):
+        events = []
+        dock = Mock()
+        dock.quiesce.side_effect = lambda: events.append("detach")
+        with patch.object(LiveBackend, "_work"), patch.object(LiveBackend, "_work_medium"):
+            backend = LiveBackend(self.store, desktop=True, dock=dock)
+        self.addCleanup(backend.close)
+        vm = vm_snapshot(self.store.current()[0]["vm"])
+        vm.update(state=state, cpu_count=4, dynamic_memory=True, memory_startup_mb=4096,
+                  memory_min_mb=4096, memory_max_mb=12288, host_ram_free_mb=8192,
+                  memory_assigned_mb=4096 if state == "Running" else 0,
+                  gpu_partition={"state": "detached", "adapter_count": 0})
+        adapter = self.enterContext(patch("backend.live_backend.HyperVAdapter")).return_value
+        adapter.inspect.side_effect = lambda: dict(vm)
+        adapter.host_logical_cpus.return_value = 8
+
+        def power(action):
+            events.append(action)
+            vm.update(state="Off" if action == "stop" else "Running",
+                      memory_assigned_mb=0 if action == "stop" else vm["memory_startup_mb"])
+
+        def cpu(value):
+            self.assertEqual(vm["state"], "Off")
+            events.append(("cpu", value))
+            vm["cpu_count"] = value
+
+        def memory(values):
+            self.assertEqual(vm["state"], "Off")
+            events.append("memory")
+            vm.update({key: value for key, value in values.items() if key != "cpu_count"})
+
+        @contextmanager
+        def guard():
+            events.append("guard")
+            try:
+                yield lambda: None
+            finally:
+                events.append("release")
+
+        backend._bridge_adapter.hold_restart_guard = guard
+        adapter.power.side_effect = power
+        adapter.set_cpu.side_effect = cpu
+        adapter.set_memory.side_effect = memory
+        self.backend, self.adapter, self.events, self.vm = backend, adapter, events, vm
+        self.api = BackendAPI(backend)
+
+    def test_gpu_blocks_legacy_dynamic_preset(self):
+        self._compute_fixture()
+        for state, error in (("attached", "GPU_REQUIRES_FIXED_MEMORY"), ("conflict", "GPU_REQUIRES_FIXED_MEMORY"),
+                             ("unknown", "GPU_STATE_UNKNOWN")):
+            self.vm["gpu_partition"]["state"] = state
+            result = self.api.vm_apply_memory_preset({"preset_id": "light", "allow_restart": True})
+            self.assertEqual(result["error"]["code"], error)
+        self.assertEqual(self.events, [])
+
+    def test_compute_offline_stays_off(self):
+        self._compute_fixture("Off")
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "fixed_memory_mb": 8192})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["state"], "Off")
+        self.assertEqual(result["data"]["memory_assigned_mb"], 0)
+        self.assertEqual(self.events, [("cpu", 8), "memory"])
+
+    def test_compute_requires_restart_confirmation(self):
+        self._compute_fixture()
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8})
+        self.assertEqual(result["error"]["code"], "CONFIRM_RESTART_REQUIRED")
+        self.assertEqual(self.events, [])
+
+    def test_compute_capacity_and_unsupported_states(self):
+        self._compute_fixture()
+        for request in ({"cpu_count": 12}, {"fixed_memory_mb": 16384}):
+            result = self.api.vm_apply_compute_preset({**request, "allow_restart": True})
+            self.assertEqual(result["error"]["code"], "HOST_RESOURCES_INSUFFICIENT")
+        for state in ("Saved", "Paused", "Starting", "Stopping", "Unknown"):
+            self.vm["state"] = state
+            result = self.api.vm_apply_compute_preset({"cpu_count": 8, "allow_restart": True})
+            self.assertEqual(result["error"]["code"], "VM_STATE_UNSUPPORTED")
+        self.assertEqual(self.events, [])
+
+    def test_rdp_detaches_before_vm_mutation(self):
+        self._compute_fixture()
+        result = self.api.vm_apply_compute_preset({"fixed_memory_mb": 12288, "allow_restart": True})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.events, ["guard", "detach", "stop", "memory", "start", "release"])
+        self.assertFalse(result["data"]["dynamic_memory"])
+        self.assertEqual(result["data"]["memory_assigned_mb"], 12288)
+        self.events.clear()
+        result = self.api.vm_apply_memory_preset({"preset_id": "light", "allow_restart": True})
+        self.assertTrue(result["data"]["dynamic_memory"])
+        self.assertEqual(self.events, ["guard", "detach", "stop", "memory", "start", "release"])
+
+    def test_failed_detach_prevents_vm_mutation(self):
+        self._compute_fixture()
+        self.backend.dock.quiesce.side_effect = RuntimeError
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "allow_restart": True})
+        self.assertEqual(result["error"]["code"], "NATIVE_RDP_FAILED")
+        self.assertEqual(self.events, ["guard", "release"])
+
+    def test_busy_bridge_blocks_restart(self):
+        self._compute_fixture()
+        self.backend._bridge_adapter.hold_restart_guard = Mock(side_effect=BackendError("ACTION_BUSY", "busy"))
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "allow_restart": True})
+        self.assertEqual(result["error"]["code"], "ACTION_BUSY")
+        self.assertEqual(self.events, [])
+
+    def test_legacy_target_change_rejects_previous_epoch(self):
+        self._compute_fixture()
+        epoch = self.backend.snapshot()["snapshot_epoch"]
+        self.backend.dock.disconnect.return_value = disconnected_layout()
+        self.backend.save_config({"vm": {"vm_name": "another-vm"}})
+        self.assertNotEqual(self.backend.snapshot()["snapshot_epoch"], epoch)
+        result = self.api.vm_apply_memory_preset({"preset_id": "light", "allow_restart": True,
+                                                  "expected_snapshot_epoch": epoch})
+        self.assertEqual(result["error"]["code"], "PROFILE_CHANGED")
+        self.assertEqual(self.events, [])
+
+    def test_start_error_after_boot_restores_running_settings(self):
+        self._compute_fixture()
+        power = self.adapter.power.side_effect
+
+        def timeout(action):
+            power(action)
+            if action == "start" and self.vm["cpu_count"] == 8:
+                raise BackendError("COMMAND_FAILED", "timeout")
+
+        self.adapter.power.side_effect = timeout
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "fixed_memory_mb": 8192, "allow_restart": True})
+        self.assertEqual(result["error"]["code"], "COMMAND_FAILED")
+        self.assertEqual(self.events[-6:], ["start", "stop", "memory", ("cpu", 4), "start", "release"])
+        self.assertEqual(self.vm["state"], "Running")
+        self.assertTrue(self.vm["dynamic_memory"])
+
+    def test_start_readback_and_recovery_readback(self):
+        self._compute_fixture()
+        power = self.adapter.power.side_effect
+        for recover, code in [(True, "COMPUTE_VERIFY_FAILED"), (False, "COMPUTE_ROLLBACK_REQUIRED")]:
+            def start(action):
+                if action == "stop" or (recover and self.vm["cpu_count"] == 4):
+                    power(action)
+
+            self.adapter.power.side_effect = start
+            result = self.api.vm_apply_compute_preset({"cpu_count": 8, "allow_restart": True})
+            self.assertEqual(result["error"]["code"], code)
+            self.assertEqual(self.vm["cpu_count"], 4)
+            self.assertEqual(self.vm["state"], "Running" if recover else "Off")
+
+    def test_dynamic_readback_checks_gpu(self):
+        for state, code in [("attached", "GPU_REQUIRES_FIXED_MEMORY"), ("conflict", "GPU_REQUIRES_FIXED_MEMORY"),
+                            ("unknown", "GPU_STATE_UNKNOWN")]:
+            with self.assertRaises(BackendError) as error:
+                LiveBackend._verify_compute({"state": "Off", "dynamic_memory": True, "gpu_partition": {"state": state}},
+                                            {"dynamic_memory": True})
+            self.assertEqual(error.exception.code, code)
+
+    def test_partial_compute_failure_rolls_back(self):
+        self._compute_fixture()
+        self.adapter.set_memory.side_effect = BackendError("COMMAND_FAILED", "failed")
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "fixed_memory_mb": 8192, "allow_restart": True})
+        self.assertEqual(result["error"]["code"], "COMMAND_FAILED")
+        self.assertEqual(self.events, ["guard", "detach", "stop", ("cpu", 8), ("cpu", 4), "start", "release"])
+        self.assertEqual(self.backend.snapshot()["vm"]["cpu_count"], 4)
+
+    def test_memory_timeout_after_commit_restores_dynamic_bounds(self):
+        self._compute_fixture()
+        set_memory = self.adapter.set_memory.side_effect
+
+        def fail_after_write(values):
+            set_memory(values)
+            if not values["dynamic_memory"]:
+                raise BackendError("COMMAND_FAILED", "timeout")
+
+        self.adapter.set_memory.side_effect = fail_after_write
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "fixed_memory_mb": 8192, "allow_restart": True})
+        self.assertEqual(result["error"]["code"], "COMMAND_FAILED")
+        self.assertTrue(self.vm["dynamic_memory"])
+        self.assertEqual(self.vm["memory_max_mb"], 12288)
+        self.assertEqual(self.events[-4:], ["memory", ("cpu", 4), "start", "release"])
+
+    def test_compute_verification_and_failed_rollback(self):
+        self._compute_fixture()
+        self.adapter.set_cpu.side_effect = lambda n: self.vm.update(cpu_count=6)
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8, "allow_restart": True})
+        self.assertEqual(result["error"]["code"], "COMPUTE_ROLLBACK_REQUIRED")
+        self.assertEqual(self.backend.snapshot()["vm"]["state"], "Off")
+        self.assertNotIn("start", self.events)
+        self.adapter.set_cpu.side_effect = None
+        result = self.api.vm_apply_compute_preset({"cpu_count": 8})
+        self.assertEqual(result["error"]["code"], "COMPUTE_VERIFY_FAILED")
+
     def test_catalog_switch_validates_detach_commit_and_requires_explicit_connect(self):
         first_id = "00000000-0000-4000-8000-000000000001"
         second_id = "00000000-0000-4000-8000-000000000002"
@@ -946,6 +1136,7 @@ class LiveBackendTests(unittest.TestCase):
                 (api.vm_connect, {}),
                 (api.vm_disconnect, {}),
                 (api.vm_power, {"action": "start"}),
+                (api.vm_apply_compute_preset, {"cpu_count": 8, "allow_restart": True}),
                 (api.vm_apply_memory_preset, {"preset_id": "balanced", "allow_restart": True}),
                 (api.vm_toggle_clipboard, {"enabled": False}),
                 (api.network_verify, {}),

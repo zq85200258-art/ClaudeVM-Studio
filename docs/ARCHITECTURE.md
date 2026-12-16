@@ -17,7 +17,7 @@
 |  +-------------v-------------------------------v---------------+  |
 |  | Python 3.12 Backend Service Layer (backend/)                |  |
 |  | - ConfigStore (config.local.json + schema validation)       |  |
-|  | - HyperVAdapter (VM state, dynamic RAM, start/stop/presets) |  |
+|  | - HyperVAdapter (VM state, GPU, power, CPU and RAM) |  |
 |  | - EgressProbeAdapter (TCP ports, exit IP/country, gateway)  |  |
 |  | - BridgeMonitorAdapter (status/quota/breaker/sessions)      |  |
 |  | - CompanionServiceAdapter (user-configured service slots)   |  |
@@ -48,3 +48,13 @@ The frontend communicates through a single typed adapter (`frontend/src/services
 1. **Desktop mode**: `window.pywebview.api.<method>(payload)` (production app).
 2. **HTTP dev mode**: `http://127.0.0.1:18790/api/v1/...` (Vite HMR frontend talking to the local Python backend directly during development).
 3. **Built-in Mock mode**: Pure TypeScript realistic state simulator when neither `pywebview` nor local HTTP backend is running (instant browser preview & CI UI checks).
+
+## 5. Compute presets and workstation readiness
+
+Both the 1.1 reader and the 2.0 catalog projection fill absent CPU and fixed memory lists in memory. The topology comparison excludes all three preset lists. Editing choices preserves the workspace epoch. GPU state comes from a bounded read-only Hyper-V query isolated from the primary VM metrics.
+
+Live preset actions take the action lock and VM block before checking the epoch under the state lock. They compare the target CPU count with host logical processors and startup memory with free RAM plus the running VM's reclaimable allocation. Dynamic memory requires a verified detached partition or an unavailable GPU feature.
+
+For a running VM, an enabled Bridge holds its restart guard through the operation. The desktop must acknowledge detachment before shutdown. Hyper-V setters require an offline VM. The backend verifies the original settings, applies the requested fields and reads back the result. A failed write triggers restoration and verification while offline. Only a previously running VM with verified settings may restart. The VM generation fences older samples and the VM section publishes the final observation even after a failed change.
+
+The two workstation checks follow the original nine isolation checks. GPU and memory evidence share the existing host and guest probes, cancellation token, single worker, eight-second operation budget and thirty-second overall deadline. The guest returns only a device verdict. The response uses fixed codes and summaries and excludes driver details and device identifiers.

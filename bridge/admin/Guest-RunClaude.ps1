@@ -7,9 +7,10 @@ param(
     [Parameter(Mandatory = $true)][string]$PromptFile,
     [ValidateSet('opus', 'sonnet')][string]$Model = 'opus',
     [string]$ResumeSessionId = '',
-    [int]$MaxTurns = 10,
+    [ValidateRange(1, 500)][int]$MaxTurns = 50,
     [switch]$AllowBash,
-    [int]$TimeoutSec = 420,
+    [ValidateRange(-2147483648, 604800)][int]$TimeoutSec = 0,
+    [int]$MaxApiErrorRetries = 2,
     [string]$Effort = '',
     [string]$ExpectedExitIP = '',
     [string]$ExpectedCountry = '',
@@ -74,6 +75,8 @@ $runDir = Join-Path (Join-Path $GuestControlRoot 'runs') $JobId
 $outputsDir = Join-Path $runDir 'outputs'
 $workspaceDir = Join-Path $GuestWorkspaceRoot $ProjectSlug
 $resultPath = Join-Path $runDir 'result.json'
+$cancelPath = Join-Path $runDir 'cancel.request'
+$sessionUuidRegex = '\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z'
 $claudeBin = Join-Path $GuestProfileDir '.local\bin'
 $claudeExe = Join-Path $claudeBin 'claude.exe'
 $gitRoot = Join-Path $env:ProgramFiles 'Git'
@@ -87,7 +90,7 @@ foreach ($directory in @($runDir, $outputsDir, $workspaceDir)) {
 function Write-Utf8NoBom {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Content
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
     )
     $parent = Split-Path -Path $Path -Parent
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
@@ -280,53 +283,67 @@ function Add-StreamQuotaWindow {
     if ($Status) { $window.status = $Status }
 }
 
+function New-ClaudeOutput {
+    return @{
+        result = $null
+        saw_result_frame = $false
+        windows = @{}
+        session_id = ''
+        last_text = ''
+        text_buffer = [Text.StringBuilder]::new()
+        turn_open = $false
+        last_message_id = $null
+        new_text = $true
+        turns_seen = 0
+        last_event_type = ''
+        last_tool = ''
+        api_retry_count = 0
+        last_api_error = ''
+        diagnostic = ''
+        stream_error = $false
+        rate_limit_rejected = $false
+    }
+}
+
 function Read-ClaudeOutput {
-    param([string]$Text, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
-    $lines = $Text -split "\r?\n"
-    $frames = New-Object System.Collections.Generic.List[object]
-    $wholeJson = $false
-    if ($Text.TrimStart().StartsWith('[')) {
+    param([string]$Text, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [hashtable]$State)
+    # Share the parser between a complete transcript and incremental JSONL reads.
+    $incremental = $null -ne $State
+    if (-not $incremental) { $State = New-ClaudeOutput }
+    $frames = [Collections.Generic.List[object]]::new()
+    $trimmed = $Text.Trim()
+    if ($trimmed.StartsWith('[') -or $trimmed.StartsWith('{')) {
         try {
-            $decoded = ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+            $decoded = ConvertFrom-Json -InputObject $trimmed -ErrorAction Stop
             foreach ($frame in $decoded) { if ($null -ne $frame) { $frames.Add($frame) } }
-            $wholeJson = $true
         } catch {}
     }
-    if ($frames.Count -eq 0) {
-        foreach ($line in $lines) {
-            $line = $line.Trim()
-            if ($line.StartsWith('{') -and $line.EndsWith('}')) {
-                try {
-                    $frame = ConvertFrom-Json -InputObject $line -ErrorAction Stop
-                    if ($null -ne $frame) { $frames.Add($frame) }
-                } catch {}
-            }
+    if ($frames.Count -eq 0 -and -not $incremental -and $Text.Contains("`n")) {
+        foreach ($line in ($Text -split "\r?\n")) {
+            Read-ClaudeOutput -Text $line -Now $Now -State $State
         }
-    }
-    if ($frames.Count -eq 0 -and $Text.TrimStart().StartsWith('{')) {
-        try {
-            $frame = ConvertFrom-Json -InputObject $Text -ErrorAction Stop
-            if ($null -ne $frame) { $frames.Add($frame) }
-            $wholeJson = $true
-        } catch {}
+    } elseif ($frames.Count -eq 0 -and $trimmed -and -not $trimmed.StartsWith('{')) {
+        $State.diagnostic = $trimmed.Substring(0, [Math]::Min(4096, $trimmed.Length))
     }
 
-    $parsed = $null
-    $sawResultFrame = $false
-    $sessionId = ''
-    $lastText = ''
-    $rateLimitRejected = $false
-    $streamError = $false
-    $windows = @{}
-    $rateTypes = @{ fivehour = 'five_hour'; sevenday = 'seven_day'; sevendayopus = 'seven_day_opus' }
+    $windows = $State.windows
+    $connectionPattern = 'ECONNRESET|connection (?:was )?(?:dropped|reset|closed)'
     foreach ($frame in $frames) {
         $type = Get-QuotaField $frame 'type'
-        $frameSessionId = Get-QuotaField $frame 'session_id'
-        if ($frameSessionId -is [string] -and -not [string]::IsNullOrWhiteSpace($frameSessionId)) {
-            $sessionId = $frameSessionId
+        $subtype = Get-QuotaField $frame 'subtype'
+        $message = Get-QuotaField $frame 'message'
+        $event = Get-QuotaField $frame 'event'
+        $eventType = Get-QuotaField $event 'type'
+        $State.last_event_type = if ($type -eq 'stream_event') { $eventType } else { $type }
+        foreach ($source in @($frame, $message, $event, (Get-QuotaField $event 'message'))) {
+            $id = Get-QuotaField $source 'session_id'
+            if ($id -is [string] -and $id -cmatch $sessionUuidRegex) {
+                $State.session_id = $id
+                break
+            }
         }
         if ($type -eq 'result') {
-            $parsed = $frame
+            $State.result = $frame
             $hasTerminalField = (
                 ((Get-QuotaField $frame 'is_error') -is [bool]) -or
                 ((Get-QuotaField $frame 'subtype') -is [string] -and -not [string]::IsNullOrWhiteSpace((Get-QuotaField $frame 'subtype'))) -or
@@ -334,46 +351,17 @@ function Read-ClaudeOutput {
                 ($null -ne $frame.PSObject.Properties['error'] -and $null -ne $frame.error) -or
                 ($null -ne $frame.PSObject.Properties['errors'] -and $null -ne $frame.errors)
             )
-            if ($hasTerminalField) { $sawResultFrame = $true }
+            if ($hasTerminalField) { $State.saw_result_frame = $true }
         } elseif (-not $type -and $null -ne $frame.PSObject.Properties['result']) {
-            $parsed = $frame
+            $State.result = $frame
         }
 
-        if ((Get-QuotaField $frame 'is_error') -eq $true) { $streamError = $true }
-        $message = Get-QuotaField $frame 'message'
-        if ($type -eq 'assistant') {
-            $content = Get-QuotaField $message 'content'
-            if ($null -eq $content) { $content = Get-QuotaField $frame 'content' }
-            $text = if ($content -is [string]) { $content } else {
-                $blocks = foreach ($block in $content) {
-                    if ((Get-QuotaField $block 'type') -eq 'text') { Get-QuotaField $block 'text' }
-                }
-                $blocks -join "`n"
-            }
-            if (-not [string]::IsNullOrWhiteSpace($text)) { $lastText = $text }
-        }
-
-        $errorDetail = Get-QuotaField $frame 'error'
-        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $message 'error' }
-        if ($null -eq $errorDetail -and ($type -eq 'error' -or (Get-QuotaField $frame 'subtype') -match '(^|_)error($|_)')) {
-            $errorDetail = $message
-        }
-        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $frame 'error_message' }
-        if ($null -ne $errorDetail -and $errorDetail -isnot [string]) {
-            $errorDetail = Get-QuotaField $errorDetail 'message'
-        }
-        if ($errorDetail -is [string] -and -not [string]::IsNullOrWhiteSpace($errorDetail)) {
-            $lastText = $errorDetail
-        }
-        foreach ($detail in (Get-QuotaField $frame 'errors')) {
-            if ($detail -isnot [string]) { $detail = Get-QuotaField $detail 'message' }
-            if ($detail -is [string] -and -not [string]::IsNullOrWhiteSpace($detail)) { $lastText = $detail }
-        }
         if ($type -eq 'rate_limit_event') {
             $info = Get-QuotaField $frame 'rate_limit_info'
             $status = Convert-QuotaStatus (Get-QuotaField $info 'status')
             if ($null -eq $status) { $status = Convert-QuotaStatus (Get-QuotaField $frame 'status') }
-            if ($status -eq 'rejected') { $rateLimitRejected = $true }
+            if ($status -eq 'rejected') { $State.rate_limit_rejected = $true }
+            $rateTypes = @{ fivehour = 'five_hour'; sevenday = 'seven_day'; sevendayopus = 'seven_day_opus' }
             $kind = Get-QuotaField $info 'rateLimitType'
             if ($kind -is [string]) {
                 $name = $rateTypes[($kind -replace '[_-]', '')]
@@ -395,28 +383,104 @@ function Read-ClaudeOutput {
                 }
             }
         }
-    }
-    if (-not $lastText -and $null -eq $parsed) {
-        # Keep plain stdout diagnostics without treating telemetry frames as assistant text.
-        if ($frames.Count -eq 0) {
-            $lastText = $Text.Trim()
-        } elseif (-not $wholeJson) {
-            $plainLines = foreach ($line in $lines) {
-                $line = $line.Trim()
-                if ($line -and -not $line.StartsWith('{')) { $line }
-            }
-            $lastText = ($plainLines -join "`n").Trim()
+
+        $isError = (Get-QuotaField $frame 'is_error') -eq $true
+        if ($isError) { $State.stream_error = $true }
+        $isApiError = $type -eq 'system' -and $subtype -eq 'api_error'
+        $errorDetail = Get-QuotaField $frame 'error'
+        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $event 'error' }
+        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $message 'error' }
+        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $frame 'error_message' }
+        if ($null -eq $errorDetail) { $errorDetail = Get-QuotaField $frame 'errors' }
+        $systemConnectionError = $type -eq 'system' -and $message -is [string] -and $message -match $connectionPattern
+        if ($null -eq $errorDetail -and ($isError -or $systemConnectionError -or $type -eq 'error' -or $subtype -match '(^|_)error($|_)')) {
+            $errorDetail = $message
         }
-        $lastText = $lastText.Substring(0, [Math]::Min(4096, $lastText.Length))
+        if ($errorDetail -or $isApiError -or $isError -or $type -eq 'error' -or $eventType -eq 'error') {
+            $details = foreach ($item in $errorDetail) {
+                if ($item -is [string]) { $item } else {
+                    Get-QuotaField $item 'code'
+                    Get-QuotaField $item 'message'
+                }
+            }
+            $detail = ($details -join ' ').Trim()
+            if ($detail) { $State.diagnostic = $detail }
+            $errorFrame = if ($frames.Count -eq 1) { $trimmed } else { $frame | ConvertTo-Json -Compress -Depth 10 }
+            if ($isApiError -or $errorFrame -match $connectionPattern) {
+                $State.api_retry_count++
+                if (-not $detail) { $detail = $errorFrame.Substring(0, [Math]::Min(512, $errorFrame.Length)) }
+                $State.last_api_error = $detail
+                continue
+            }
+            # The CLI can send a synthetic assistant message containing only an error.
+            if ($type -eq 'assistant') {
+                $State.stream_error = $true
+                continue
+            }
+        }
+
+        # One message can produce a start and several assistant block snapshots.
+        # Without IDs, pair the first snapshot with the pending start.
+        $isStart = $type -eq 'stream_event' -and $eventType -eq 'message_start'
+        if ($isStart -or $type -eq 'assistant') {
+            $source = if ($isStart) { Get-QuotaField $event 'message' } else { $message }
+            $messageId = Get-QuotaField $source 'id'
+            $sameTurn = if ($messageId -and $State.last_message_id) {
+                $messageId -ceq $State.last_message_id
+            } else {
+                -not $isStart -and $State.turn_open
+            }
+            if (-not $sameTurn) {
+                $State.turns_seen++
+                $State.new_text = $true
+            }
+            if ($messageId -or -not $sameTurn) { $State.last_message_id = $messageId }
+            $State.turn_open = $isStart
+        }
+        if ($type -eq 'stream_event') {
+            if ($eventType -eq 'content_block_start') {
+                $block = Get-QuotaField $event 'content_block'
+                if ((Get-QuotaField $block 'type') -eq 'tool_use') {
+                    $State.last_tool = Get-QuotaField $block 'name'
+                }
+            } elseif ($eventType -eq 'content_block_delta') {
+                $delta = Get-QuotaField $event 'delta'
+                $kind = Get-QuotaField $delta 'type'
+                $chunk = Get-QuotaField $delta 'text'
+                if ($kind -eq 'text_delta' -and $chunk -is [string] -and $chunk.Length) {
+                    if ($State.new_text) { [void]$State.text_buffer.Clear() }
+                    $State.new_text = $false
+                    [void]$State.text_buffer.Append($chunk)
+                    $State.api_retry_count = 0
+                } elseif ($kind -and $kind -ne 'text_delta') {
+                    $State.api_retry_count = 0
+                }
+            }
+        } elseif ($type -eq 'assistant') {
+            $content = Get-QuotaField $message 'content'
+            if ($null -eq $content) { $content = Get-QuotaField $frame 'content' }
+            $blocks = foreach ($block in $content) {
+                if ($block -is [string]) {
+                    if ($block.Length) { $block }
+                } else {
+                    $kind = Get-QuotaField $block 'type'
+                    if ($kind -eq 'text') { Get-QuotaField $block 'text' }
+                    if ($kind -eq 'tool_use') { $State.last_tool = Get-QuotaField $block 'name' }
+                }
+            }
+            $fullText = $blocks -join "`n"
+            # A tool-only snapshot carries no replacement text.
+            if ($fullText.Length) {
+                [void]$State.text_buffer.Clear().Append($fullText)
+            }
+            $State.new_text = $true
+            if ($content) { $State.api_retry_count = 0 }
+        }
     }
-    return @{
-        result = $parsed
-        saw_result_frame = $sawResultFrame
-        windows = $windows
-        session_id = $sessionId
-        last_text = $lastText
-        stream_error = $streamError
-        rate_limit_rejected = $rateLimitRejected
+    if (-not $incremental) {
+        $State.last_text = $State.text_buffer.ToString()
+        if (-not $State.last_text -and -not $State.result) { $State.last_text = $State.diagnostic }
+        return $State
     }
 }
 
@@ -439,7 +503,6 @@ function Write-ResultJson {
         }
     }
     $cfArray = [string[]]$cfList.ToArray()
-    $sessionUuidRegex = '\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z'
     $cleanSessionId = if ($null -ne $SessionId -and $SessionId -cmatch $sessionUuidRegex) { [string]$SessionId } else { $null }
     $metaToWrite = $RawCliMeta
     $payload = [ordered]@{
@@ -479,8 +542,10 @@ function Write-ResultJson {
         $json = $payload | ConvertTo-Json -Depth 10
         if ($utf8Check.GetByteCount($json) -gt $maxResultBytes) {
             $payload['raw_cli_meta'] = [ordered]@{ truncated = $true }
-            if ($metaToWrite -is [System.Collections.IDictionary] -and $metaToWrite.Contains('exit_code')) {
-                $payload['raw_cli_meta']['exit_code'] = $metaToWrite['exit_code']
+            foreach ($key in @('exit_code', 'partial', 'turns_seen', 'api_retry_count', 'rate_limits')) {
+                if ($metaToWrite -is [System.Collections.IDictionary] -and $metaToWrite.Contains($key)) {
+                    $payload['raw_cli_meta'][$key] = $metaToWrite[$key]
+                }
             }
             $json = $payload | ConvertTo-Json -Depth 10
         }
@@ -516,11 +581,11 @@ function Write-ResultJson {
             finished_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             model         = $Model
             session_id    = $cleanSessionId
-            response_text = ''
+            response_text = $ResponseText.Substring(0, [Math]::Min(8192, $ResponseText.Length))
             changed_files = [string[]]@()
             duration_ms   = [int64]$stopwatch.ElapsedMilliseconds
             error         = 'Guest result envelope exceeded the 4 MiB transport byte limit.'
-            raw_cli_meta  = [ordered]@{ truncated = $true }
+            raw_cli_meta  = $payload['raw_cli_meta']
         }
         $json = $payload | ConvertTo-Json -Depth 5
         $utf8Bytes = $utf8Check.GetBytes($json)
@@ -820,6 +885,7 @@ $argList.Add('-p')
 $argList.Add('--output-format')
 $argList.Add('stream-json')
 $argList.Add('--verbose')
+$argList.Add('--include-partial-messages')
 $argList.Add('--model')
 $argList.Add($Model)
 $argList.Add('--max-turns')
@@ -851,12 +917,75 @@ if ($Mode -eq 'ask') {
 $argString = ($argList | ForEach-Object { Quote-WinArg $_ }) -join ' '
 
 # =============================================================================
-# 4. Run claude.exe Bound to Win32 Job Object + Hard Timeout
+# 4. Run Claude in a kill-on-close Job Object and consume live JSONL.
 # =============================================================================
+function Get-LiveRateLimits {
+    param([hashtable]$Windows)
+    $rateLimits = @{}
+    foreach ($name in $Windows.Keys) {
+        $window = $Windows[$name]
+        if ($null -eq $window.used_percent -and $null -eq $window.resets_at) { continue }
+        $rateLimits[$name] = @{
+            used_percent = $window.used_percent
+            resets_at = if ($null -ne $window.resets_at) { $window.resets_at.ToString('o') } else { $null }
+            status = $window.status
+        }
+    }
+    return $rateLimits
+}
+
+function Write-AtomicText {
+    param([string]$Path, [string]$Content)
+    Assert-GuestPath $Path
+    $tmp = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
+    try {
+        Write-Utf8NoBom -Path $tmp -Content $Content
+        Set-AtomicFile -TempPath $tmp -Path $Path
+    } finally {
+        if ([IO.File]::Exists($tmp)) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Write-ClaudeProgress {
+    param([hashtable]$State, [int]$ProcessId)
+    $liveText = $State.text_buffer.ToString()
+    $progress = [ordered]@{
+        job_id = $JobId
+        pid = $ProcessId
+        state = 'running'
+        updated_at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        elapsed_ms = [long]$stopwatch.ElapsedMilliseconds
+        session_id = if ($State.session_id) { $State.session_id } else { $null }
+        turns_seen = [int]$State.turns_seen
+        last_event_type = [string]$State.last_event_type
+        last_tool = [string]$State.last_tool
+        partial_chars = [int]$liveText.Length
+        api_retry_count = [int]$State.api_retry_count
+        rate_limits = Get-LiveRateLimits $State.windows
+    }
+    try {
+        Write-AtomicText (Join-Path $runDir 'partial-response.txt') $liveText
+        Write-AtomicText (Join-Path $runDir 'progress.json') ($progress | ConvertTo-Json -Depth 5)
+    } catch {
+        # A locked progress file must not interrupt the CLI or final collection.
+        Write-Warning "Progress update failed: $($_.Exception.Message)"
+    }
+}
+
 $hJob = [IntPtr]::Zero
 $proc = $null
+$procId = 0
 $timedOut = $false
-$stdoutText = ''
+$cancelled = $false
+$networkInterrupted = $false
+$executionError = ''
+$stdinError = ''
+$stdin = $null
+$cliOutput = New-ClaudeOutput
+$progressDirty = $false
+$stderrTask = $null
 $stderrText = ''
 $exitCode = -1
 
@@ -880,6 +1009,7 @@ try {
     if (-not $proc.Start()) {
         throw 'Failed to start claude.exe process'
     }
+    $procId = [int]$proc.Id
 
     $assigned = [ClaudeVMJobObject.NativeJob]::AssignProcess($hJob, $proc.Handle)
     if (-not $assigned -and -not $proc.HasExited) {
@@ -887,103 +1017,135 @@ try {
         throw 'Failed to assign guest Claude process to Job Object.'
     }
 
-    $pidMetaPath = Join-Path $runDir 'claude-runner.pid.json'
-    Assert-GuestPath $pidMetaPath
+    $deadlineMs = if ($TimeoutSec -gt 0) { $stopwatch.ElapsedMilliseconds + 1000L * $TimeoutSec }
+    $stdoutTask = $proc.StandardOutput.ReadLineAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
     $pidMetaJson = (@{
-        pid         = [int]$proc.Id
+        pid         = $procId
         start_ticks = [long]$proc.StartTime.ToUniversalTime().Ticks
     } | ConvertTo-Json -Compress)
-    $pidMetaTmp = '{0}.{1}.tmp' -f $pidMetaPath, [guid]::NewGuid().ToString('N')
-    try {
-        Write-Utf8NoBom -Path $pidMetaTmp -Content $pidMetaJson
-        Set-AtomicFile -TempPath $pidMetaTmp -Path $pidMetaPath
-    } finally {
-        if ([System.IO.File]::Exists($pidMetaTmp)) {
-            Remove-Item -LiteralPath $pidMetaTmp -Force -ErrorAction SilentlyContinue
+    Write-AtomicText (Join-Path $runDir 'claude-runner.pid.json') $pidMetaJson
+    Write-ClaudeProgress $cliOutput $procId
+    $lastProgressMs = $stopwatch.ElapsedMilliseconds
+
+    # A large prompt must not block the cancellation or timeout checks.
+    $inputBytes = [Text.Encoding]::UTF8.GetBytes($promptText)
+    $stdin = $proc.StandardInput.BaseStream
+    $stdinTask = $stdin.WriteAsync($inputBytes, 0, $inputBytes.Length)
+    $nextCheckMs = 0L
+    $exited = $false
+    while ($true) {
+        $nowMs = $stopwatch.ElapsedMilliseconds
+        if ($nowMs -ge $nextCheckMs -or $networkInterrupted) {
+            $nextCheckMs = $nowMs + 50
+            $exited = $proc.HasExited
+            if (-not $exited -and -not $networkInterrupted -and $hJob -ne [IntPtr]::Zero) {
+                if (Test-Path -LiteralPath $cancelPath) {
+                    $cancelled = $true
+                } elseif ($TimeoutSec -gt 0 -and $nowMs -ge $deadlineMs) {
+                    $timedOut = $true
+                }
+            }
+            # Close inherited pipe writers too, then drain already delivered lines to EOF.
+            if ($hJob -ne [IntPtr]::Zero -and ($exited -or $cancelled -or $timedOut -or $networkInterrupted)) {
+                [ClaudeVMJobObject.NativeJob]::CloseJob($hJob)
+                $hJob = [IntPtr]::Zero
+                if (-not $exited -and -not $proc.WaitForExit(1000)) {
+                    try { $proc.Kill() } catch {}
+                }
+                $exited = $proc.HasExited
+            }
+            if ($progressDirty -and ($nowMs - $lastProgressMs) -ge 2000) {
+                Write-ClaudeProgress $cliOutput $procId
+                $lastProgressMs = $nowMs
+                $progressDirty = $false
+            }
         }
-    }
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-    # Feed prompt via UTF-8 stdin and close stream
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $stdinWriter = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
-    $stdinWriter.Write($promptText)
-    $stdinWriter.Flush()
-    $stdinWriter.Close()
-
-    $waitMs = [Math]::Max(5, $TimeoutSec) * 1000
-    if (-not $proc.WaitForExit($waitMs)) {
-        $timedOut = $true
-        if ($proc.Id -ne $PID) {
-            try {
-                & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /PID $proc.Id /T /F 2>$null | Out-Null
-            } catch {}
-            try {
-                if (-not $proc.HasExited) { $proc.Kill() }
-            } catch {}
+        if ($null -ne $stdinTask -and $stdinTask.IsCompleted) {
+            if ($stdinTask.IsFaulted -or $stdinTask.IsCanceled) {
+                $stdinError = 'Failed to send the prompt to claude.exe.'
+            }
+            try { $stdin.Close() } catch {}
+            $stdin = $null
+            $stdinTask = $null
         }
-        [ClaudeVMJobObject.NativeJob]::CloseJob($hJob)
-        $hJob = [IntPtr]::Zero
-    } else {
-        $exitCode = $proc.ExitCode
+        if ($null -eq $stdoutTask) {
+            if ($exited) { break }
+            [void]$proc.WaitForExit(50)
+            continue
+        }
+        if (-not $stdoutTask.IsCompleted) {
+            [void]$stdoutTask.Wait(50)
+            continue
+        }
+        if ($stdoutTask.IsCompleted -and -not $stdoutTask.IsFaulted -and -not $stdoutTask.IsCanceled) {
+            $line = $stdoutTask.Result
+        } else {
+            throw 'Failed to read Claude stdout.'
+        }
+        if ($null -eq $line) {
+            $stdoutTask = $null
+            $nextCheckMs = 0L
+            continue
+        }
+        Read-ClaudeOutput -Text $line -State $cliOutput
+        $progressDirty = $true
+        if (-not ($cancelled -or $timedOut -or $networkInterrupted) -and
+            $MaxApiErrorRetries -gt 0 -and $cliOutput.api_retry_count -ge $MaxApiErrorRetries) {
+            $networkInterrupted = $true
+            $apiRetryCount = $cliOutput.api_retry_count
+            $lastApiError = $cliOutput.last_api_error
+        }
+        $stdoutTask = $proc.StandardOutput.ReadLineAsync()
     }
-
-    try { [void]$stdoutTask.Wait(3000) } catch {}
-    try { [void]$stderrTask.Wait(3000) } catch {}
-    if ($stdoutTask.IsCompleted) { $stdoutText = $stdoutTask.Result }
-    if ($stderrTask.IsCompleted) { $stderrText = $stderrTask.Result }
+    $exitCode = $proc.ExitCode
 } catch {
-    return (Write-ResultJson -State 'error' -ErrorText "Process execution failed: $($_.Exception.Message)")
+    $executionError = "Process execution failed: $($_.Exception.Message)"
 } finally {
     if ($hJob -ne [IntPtr]::Zero) {
         [ClaudeVMJobObject.NativeJob]::CloseJob($hJob)
-        $hJob = [IntPtr]::Zero
+        if ($procId) {
+            try { [void]$proc.WaitForExit(3000) } catch {}
+        }
     }
-    if ($proc) {
-        try { $proc.Dispose() } catch {}
+    try { if ($stdin) { $stdin.Close() } } catch {}
+    if ($null -ne $stderrTask) {
+        try { [void]$stderrTask.Wait(3000) } catch {}
+        if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted -and -not $stderrTask.IsCanceled) {
+            $stderrText = $stderrTask.Result
+        }
     }
+    if ($progressDirty) { Write-ClaudeProgress $cliOutput $procId }
+    if ($proc) { $proc.Dispose() }
 }
 
 # =============================================================================
 # 5. Save Native Quota Observations and Collect Workspace Changes
 # =============================================================================
-$trimOut = $stdoutText.Trim()
+$cliOutput.last_text = $cliOutput.text_buffer.ToString()
 $quotaNow = [DateTimeOffset]::UtcNow
-$cliOutput = Read-ClaudeOutput -Text $trimOut -Now $quotaNow
-$rateLimits = @{}
+$rateLimits = Get-LiveRateLimits $cliOutput.windows
 if ($cliOutput.windows.Count -gt 0) {
     try {
         $null = Write-QuotaCache -Path (Join-Path $GuestControlRoot ('state\' + $StreamCache)) -Windows $cliOutput.windows -Now $quotaNow
     } catch {
-        # Quota telemetry must not change the job outcome.
-    }
-    foreach ($name in $cliOutput.windows.Keys) {
-        $window = $cliOutput.windows[$name]
-        if ($null -eq $window.used_percent -and $null -eq $window.resets_at) { continue }
-        $rateLimits[$name] = @{
-            used_percent = $window.used_percent
-            resets_at = if ($null -ne $window.resets_at) { $window.resets_at.ToString('o') } else { $null }
-            status = $window.status
-        }
+        Write-Warning "Quota cache update failed: $($_.Exception.Message)"
     }
 }
 $remainingOutputBytes = 16MB
 $changedFiles = New-Object System.Collections.Generic.List[string]
-$postSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
+$collectionError = ''
+try {
+    $postSnap = Get-WorkspaceSnapshot -RootDir $workspaceDir
+} catch {
+    $collectionError = "Workspace snapshot failed: $($_.Exception.Message)"
+    $postSnap = @{}
+}
 foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
-    $isChanged = $false
-    if (-not $preSnap.ContainsKey($relPath)) {
-        $isChanged = $true
-    } else {
-        $before = $preSnap[$relPath]
-        $after = $postSnap[$relPath]
-        if ($before.Ticks -ne $after.Ticks -or $before.Length -ne $after.Length) {
-            $isChanged = $true
-        }
-    }
-    if ($isChanged) {
+    $before = $preSnap[$relPath]
+    $after = $postSnap[$relPath]
+    if ($before -and $before.Ticks -eq $after.Ticks -and $before.Length -eq $after.Length) { continue }
+    try {
         $srcFile = Resolve-GuestOutputPath $workspaceDir $relPath
         $dstFile = Resolve-GuestOutputPath $outputsDir $relPath
         $bytes = [BridgeFileBoundary]::Read($srcFile, $remainingOutputBytes).Bytes
@@ -993,6 +1155,8 @@ foreach ($relPath in ($postSnap.Keys | Sort-Object)) {
         $stream = [IO.File]::Open($dstFile, 'CreateNew', 'Write', 'None')
         try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
         $changedFiles.Add(($relPath -replace '\\', '/'))
+    } catch {
+        $collectionError = "Workspace output collection failed: $($_.Exception.Message)"
     }
 }
 
@@ -1002,37 +1166,25 @@ if ($stderrText) {
     $cappedStderr = $trimmedStderr.Substring(0, [Math]::Min(32768, $trimmedStderr.Length))
 }
 
-if ($timedOut) {
-    $timeoutMeta = @{ exit_code = $exitCode; stderr = $cappedStderr }
-    if ($rateLimits.Count -gt 0) { $timeoutMeta['rate_limits'] = $rateLimits }
-    return (Write-ResultJson -State 'timeout' -ChangedFiles @($changedFiles) -ErrorText "claude.exe timed out after ${TimeoutSec}s (process tree terminated)" -RawCliMeta $timeoutMeta)
-}
-
 # =============================================================================
-# 6. Parse Claude Code JSON Output & Classify State
+# 6. Classify the outcome after saving quota and workspace changes.
 # =============================================================================
 $parsed = $cliOutput.result
-$sawResultFrame = [bool]$cliOutput.saw_result_frame
+$resolvedSessionId = $cliOutput.session_id
+$resultText = [string](Get-QuotaField $parsed 'result')
+$isCliError = if ($parsed) {
+    (Get-QuotaField $parsed 'is_error') -eq $true -or (Get-QuotaField $parsed 'subtype') -match '^error'
+} else { $cliOutput.stream_error }
 
-$resolvedSessionId = if ($cliOutput.session_id -is [string] -and
-    $cliOutput.session_id -cmatch '\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z') {
-    $cliOutput.session_id
-} else { $null }
-$responseText = $cliOutput.last_text
-$isCliError = $null -eq $parsed -and $cliOutput.stream_error
+if (-not $networkInterrupted) { $apiRetryCount = $cliOutput.api_retry_count }
 $rawMeta = [ordered]@{
     exit_code = $exitCode
+    turns_seen = $cliOutput.turns_seen
+    api_retry_count = $apiRetryCount
 }
-
 if ($rateLimits.Count -gt 0) { $rawMeta['rate_limits'] = $rateLimits }
-
+if ($cappedStderr) { $rawMeta['stderr'] = $cappedStderr }
 if ($parsed) {
-    if ($parsed.PSObject.Properties.Name -contains 'result' -and $null -ne $parsed.result) {
-        $responseText = [string]$parsed.result
-    }
-    if ($parsed.PSObject.Properties.Name -contains 'is_error' -and $parsed.is_error) {
-        $isCliError = $true
-    }
     foreach ($metaKey in @('type', 'subtype', 'num_turns', 'duration_ms', 'duration_api_ms', 'total_cost_usd', 'usage', 'permission_denials')) {
         if ($parsed.PSObject.Properties.Name -contains $metaKey) {
             $rawMeta[$metaKey] = $parsed.$metaKey
@@ -1040,62 +1192,57 @@ if ($parsed) {
     }
 }
 
-if ($cappedStderr) {
-    $rawMeta['stderr'] = $cappedStderr
-}
-
-$structuredErrParts = New-Object System.Collections.Generic.List[string]
-if ($cappedStderr) {
-    $structuredErrParts.Add($cappedStderr)
-}
-if ($parsed) {
-    foreach ($errKey in @('error', 'subtype')) {
-        if ($parsed.PSObject.Properties.Name -contains $errKey -and $parsed.$errKey) {
-            $structuredErrParts.Add([string]$parsed.$errKey)
-        }
-    }
-    if ($parsed.PSObject.Properties.Name -contains 'errors' -and $null -ne $parsed.errors) {
-        foreach ($eItem in @($parsed.errors)) {
-            if ($eItem) { $structuredErrParts.Add([string]$eItem) }
-        }
-    }
-}
-if (($isCliError -or $exitCode -ne 0) -and -not [string]::IsNullOrWhiteSpace($responseText)) {
-    $structuredErrParts.Add($responseText)
-}
-$cliErrorDiag = ($structuredErrParts -join "`n")
-
 $finalState = 'completed'
 $errorMsg = ''
-
-if ($isCliError -or $exitCode -ne 0) {
-    $rawMeta['diagnostic'] = $cliErrorDiag.Substring(0, [Math]::Min(32768, $cliErrorDiag.Length))
+if ($cancelled) {
+    $finalState = 'cancelled'
+    $errorMsg = 'Job cancelled by request.'
+} elseif ($networkInterrupted) {
+    $finalState = 'network_interrupted'
+    $errorMsg = "Aborted after $apiRetryCount consecutive API connection errors ($lastApiError) to prevent silent retry quota burn"
+} elseif ($timedOut) {
+    $finalState = 'timeout'
+    $errorMsg = "claude.exe timed out after ${TimeoutSec}s (process tree terminated)"
+} elseif ($executionError) {
+    $finalState = 'error'
+    $errorMsg = $executionError
+} elseif ($isCliError -or $exitCode -ne 0) {
+    $details = @($cappedStderr, $cliOutput.diagnostic, $resultText, (Get-QuotaField $parsed 'subtype'))
+    $diagnostic = ($details -join "`n").Trim()
+    $rawMeta['diagnostic'] = $diagnostic.Substring(0, [Math]::Min(32768, $diagnostic.Length))
+    $errorMsg = $rawMeta['diagnostic']
     if ($null -eq $parsed -and $exitCode -ne 0 -and $cliOutput.rate_limit_rejected) {
         $finalState = 'rate_limited'
-        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { 'Claude Code reported a rejected rate limit.' }
-    } elseif (Test-AuthRequiredText -Text $cliErrorDiag) {
+        if (-not $errorMsg) { $errorMsg = 'Claude Code reported a rejected rate limit.' }
+    } elseif (Test-AuthRequiredText -Text $diagnostic) {
         $finalState = 'auth_required'
-        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { $cliErrorDiag }
-    } elseif (Test-RateLimitText -Text $cliErrorDiag) {
+    } elseif (Test-RateLimitText -Text $diagnostic) {
         $finalState = 'rate_limited'
-        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { $cliErrorDiag }
     } else {
         $finalState = 'error'
-        $errorMsg = if ($cappedStderr) { $cappedStderr } elseif ($responseText) { $responseText } else { "claude.exe exited with code $exitCode" }
+        if (-not $diagnostic) { $errorMsg = $stdinError }
+        if (-not $errorMsg) { $errorMsg = "claude.exe exited with code $exitCode" }
     }
-    if ($errorMsg -and $errorMsg.Length -gt 32768) {
-        $errorMsg = $errorMsg.Substring(0, 32768)
-    }
-} elseif (-not $sawResultFrame) {
+} elseif ($stdinError) {
+    $finalState = 'error'
+    $errorMsg = $stdinError
+} elseif (-not $cliOutput.saw_result_frame) {
     $finalState = 'error'
     $errorMsg = 'Claude CLI exited without a valid terminal result frame.'
-    $resolvedSessionId = $null
 }
+
+$bestText = $cliOutput.last_text
+if ($resultText -and ($finalState -eq 'completed' -or -not $bestText)) { $bestText = $resultText }
+if ($collectionError) {
+    if ($finalState -eq 'completed') { $finalState = 'error' }
+    $errorMsg = "$errorMsg $collectionError".Trim()
+}
+if ($finalState -ne 'completed') { $rawMeta['partial'] = $true }
 
 return (Write-ResultJson `
     -State $finalState `
     -SessionId $resolvedSessionId `
-    -ResponseText $responseText `
-    -ChangedFiles ([string[]]$changedFiles.ToArray()) `
+    -ResponseText $bestText `
+    -ChangedFiles @($changedFiles) `
     -ErrorText $errorMsg `
     -RawCliMeta $rawMeta)
