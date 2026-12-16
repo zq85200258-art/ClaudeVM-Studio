@@ -1,5 +1,5 @@
 export type TransportKind = 'pywebview' | 'http' | 'mock';
-export type NavTab = 'desktop' | 'network' | 'bridge' | 'settings';
+export type NavTab = 'desktop' | 'workspace' | 'network' | 'bridge' | 'settings';
 export type ThemeMode = 'light' | 'dark';
 export type ColorStyle = 'apple' | 'cool' | 'warm' | 'neutral';
 export type ToastTone = 'info' | 'ok' | 'warn' | 'danger';
@@ -399,3 +399,188 @@ export type PlanSettingsPayload = (
 ) & {
   expected_snapshot_epoch?: string;
 };
+
+/* ==========================================================================
+   AF_HYPERV Workspace Workbench (工作台)
+   ========================================================================== */
+
+export type WorkspaceTransportMode = 'af_hyperv' | 'loopback' | 'mock';
+export type WorkspaceIsolationMode = 'git_worktree' | 'shadow_copy';
+export type WorkspaceModel = 'opus' | 'sonnet';
+export type WorkspaceResumeMode = 'auto' | 'new';
+
+export interface WorkspaceProject {
+  id: string;
+  name: string;
+  slug: string;
+  host_path: string;
+  isolation_mode: WorkspaceIsolationMode;
+  shadow_path: string;
+  branch_name: string;
+  strict_ascii: boolean;
+  ignore_patterns: string[];
+  last_synced_at: string | null;
+  last_session_id: string | null;
+  pending_changes_count: number;
+}
+
+export type WorkspaceRunStatus = 'syncing' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface WorkspaceRunState {
+  run_id: string;
+  project_id: string;
+  status: WorkspaceRunStatus;
+  started_at: string;
+  finished_at: string | null;
+  model: string;
+  effort: string;
+  session_id: string;
+  synced_count: number;
+  error: string;
+  pending_diff_count: number;
+}
+
+export interface WorkspaceListResult {
+  transport_mode: WorkspaceTransportMode;
+  agent_built: boolean;
+  agent_reachable: boolean;
+  projects: WorkspaceProject[];
+  active_run: WorkspaceRunState | null;
+}
+
+export interface WorkspaceBrowseResult {
+  path: string | null;
+  cancelled: boolean;
+}
+
+export interface WorkspaceBindPayload {
+  host_path: string;
+  name?: string;
+  slug?: string;
+  strict_ascii?: boolean;
+  ignore_patterns?: string[];
+}
+
+export interface WorkspaceBindResult {
+  project: WorkspaceProject;
+  projects: WorkspaceProject[];
+}
+
+export interface WorkspaceUpdatePayload {
+  project_id: string;
+  strict_ascii?: boolean;
+  ignore_patterns?: string[];
+  name?: string;
+}
+
+export interface WorkspaceUpdateResult {
+  project: WorkspaceProject;
+}
+
+export interface WorkspaceUnbindResult {
+  removed: boolean;
+  projects: WorkspaceProject[];
+}
+
+export type WorkspaceViolationSeverity = 'block' | 'warn';
+
+export interface WorkspaceScanViolation {
+  path: string;
+  line: number;
+  rule: string;
+  severity: WorkspaceViolationSeverity;
+  message: string;
+}
+
+export interface WorkspaceScanResult {
+  project_id: string;
+  scanned_files: number;
+  synced_candidates: number;
+  ignored_files: number;
+  total_bytes: number;
+  passed: boolean;
+  strict_ascii: boolean;
+  violations: WorkspaceScanViolation[];
+  ignored_summary: Record<string, number>;
+}
+
+export interface WorkspaceRunPayload {
+  project_id: string;
+  prompt: string;
+  model?: WorkspaceModel | string;
+  effort?: ThinkingEffort | string;
+  allow_bash?: boolean;
+  resume_mode?: WorkspaceResumeMode;
+  max_turns?: number;
+  timeout_sec?: number;
+}
+
+export interface WorkspaceRunResult {
+  run: WorkspaceRunState;
+}
+
+export type WorkspaceEventKind = 'status' | 'sync' | 'text' | 'tool_use' | 'tool_result' | 'stderr' | 'done';
+
+export interface WorkspaceStreamEvent {
+  seq: number;
+  ts: string;
+  kind: WorkspaceEventKind;
+  title: string;
+  text: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface WorkspacePollResult {
+  run: WorkspaceRunState;
+  events: WorkspaceStreamEvent[];
+}
+
+export type WorkspaceDiffOp = 'added' | 'modified' | 'deleted';
+
+export interface WorkspaceDiffFile {
+  path: string;
+  op: WorkspaceDiffOp;
+  conflict: boolean;
+  conflict_reason: string;
+  stats: { additions: number; deletions: number };
+  unified_diff: string;
+  base_sha256: string;
+  new_sha256: string;
+}
+
+export interface WorkspaceDiffResult {
+  project_id: string;
+  run_id: string;
+  files: WorkspaceDiffFile[];
+}
+
+export interface WorkspaceApplyPayload {
+  project_id: string;
+  run_id?: string;
+  paths: string[];
+  force_conflicts?: boolean;
+}
+
+export interface WorkspaceApplyResult {
+  applied: string[];
+  skipped: string[];
+  conflicts: string[];
+  remaining_count: number;
+}
+
+export interface WorkspaceDiscardPayload {
+  project_id: string;
+  run_id?: string;
+  paths?: string[];
+}
+
+export interface WorkspaceDiscardResult {
+  discarded: string[];
+  remaining_count: number;
+}
+
+/** Lightweight sidebar badge summary derived from `workspace_list`. */
+export interface WorkspaceActivity {
+  running: boolean;
+  pending: number;
+}

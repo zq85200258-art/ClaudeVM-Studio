@@ -51,7 +51,8 @@ On error (NEVER throw raw stack traces to JS, NEVER leak credentials/passwords):
 | --- | --- |
 | Request and response | `INVALID_PAYLOAD`, `INTERNAL_ERROR` |
 | HTTP transport | `INVALID_REQUEST`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `PERMISSION_DENIED`, `UNAUTHORIZED`, `REQUEST_TIMEOUT`, `SERVER_BUSY` |
-| Configuration and actions | `CONFIG_INVALID`, `CONFIG_WRITE_FAILED`, `NOT_FOUND`, `COMMAND_FAILED`, `VM_OFFLINE`, `GATEWAY_TIMEOUT`, `CONFIRM_RESTART_REQUIRED`, `CONFIRM_BINDING_REQUIRED`, `PROFILE_CHANGED`, `CONFIG_CONFLICT`, `PLATFORM_UNSUPPORTED` |
+| Configuration and actions | `CONFIG_INVALID`, `CONFIG_WRITE_FAILED`, `NOT_FOUND`, `COMMAND_FAILED`, `ACTION_BUSY`, `VM_OFFLINE`, `GATEWAY_TIMEOUT`, `CONFIRM_RESTART_REQUIRED`, `CONFIRM_BINDING_REQUIRED`, `PROFILE_CHANGED`, `CONFIG_CONFLICT`, `PLATFORM_UNSUPPORTED` |
+| Workspace Workbench | `WORKSPACE_GATE_BLOCKED`, `WORKSPACE_TRANSPORT_UNAVAILABLE`, `WORKSPACE_SYNC_FAILED` |
 | Desktop RDP | `CREDENTIAL_UNAVAILABLE`, `NATIVE_RDP_NOT_BUILT`, `NATIVE_RDP_DESKTOP_REQUIRED`, `NATIVE_RDP_DEPENDENCY_MISSING`, `NATIVE_RDP_LOAD_FAILED`, `NATIVE_RDP_FAILED`, `WINDOW_FULLSCREEN_FAILED` |
 | Launcher diagnostics | `DESKTOP_DEPENDENCY_MISSING`, `DESKTOP_START_FAILED`, `FRONTEND_NOT_BUILT`, `STARTUP_FAILED` |
 
@@ -362,3 +363,130 @@ Restarts the configured `daemon_task_name` (if set) when no MCP call or queued/r
 In live mode, atomically writes `quota_refresh_request.json` beside the configured bridge status file. The request contains a UTC `requested_at` timestamp. The backend waits up to 2.5 seconds for `quota_refresh_ack.requested_at` in `status.json` to match `requested_at`.
 
 Returns the current `bridge` block as response data, including when the daemon is offline or the wait expires. In mock mode, it returns the current mock bridge block. The quota's `sampled_at` is the newest valid sample time from the active official windows, and `source_kind` is one of `claude_desktop_history`, `claude_code_stream`, `claude_code_statusline`, `claude_local_cache`, `oauth_api`, `mixed`, or `null`. When official quota data is unavailable, `source` is `local_counter` and both fields are `null`.
+
+---
+
+## 6. Workspace Workbench Endpoints (AF_HYPERV + Shadow Worktree)
+
+All Workspace Workbench endpoints are exposed on both `window.pywebview.api.<method>` and `POST /api/v1/actions/<method>` using the standard response envelope.
+
+For schema `2.0` catalogs, every mutating workspace action (`workspace_bind`, `workspace_update`, `workspace_unbind`, `workspace_scan`, `workspace_run`, `workspace_cancel`, `workspace_apply`, `workspace_discard`) requires `expected_snapshot_epoch` from the active snapshot and returns `PROFILE_CHANGED` when missing or mismatched. Plain `1.1` profiles accept requests without `expected_snapshot_epoch` and enforce it whenever supplied.
+
+The seven core `get_snapshot()` sections remain unchanged. Workspace registry state is persisted atomically in `state/workspace_projects.json` in live mode and kept in memory in `--mock` mode.
+
+### 6.1 `workspace_list({})`
+Returns current transport mode, native guest agent build/reachability status, bound projects, and any active run:
+```json
+{
+  "transport_mode": "af_hyperv | loopback | mock",
+  "agent_built": true,
+  "agent_reachable": false,
+  "projects": [
+    {
+      "id": "ws_0123456789ab",
+      "name": "my-app",
+      "slug": "my-app",
+      "host_path": "X:\\Projects\\my-app",
+      "isolation_mode": "git_worktree | shadow_copy",
+      "shadow_path": "X:\\ac-plugin\\ClaudeVM-Studio\\state\\workspace_shadows\\ws_0123456789ab\\worktree",
+      "branch_name": "claudevm-shadow/my-app",
+      "strict_ascii": true,
+      "ignore_patterns": ["*.log"],
+      "last_synced_at": null,
+      "last_session_id": null,
+      "pending_changes_count": 0
+    }
+  ],
+  "active_run": null
+}
+```
+Set `CLAUDEVM_HVSOCK_LOOPBACK=127.0.0.1:<port>` to route live mode over IPv4 loopback TCP speaking the identical 4-byte big-endian length-prefixed UTF-8 JSON wire protocol used by `AF_HYPERV`.
+
+### 6.2 `workspace_browse_dir({})`
+Opens a native Windows folder picker (`FolderBrowserDialog`) on a dedicated STA thread in Windows desktop mode without blocking the WinForms RDP dock. Returns `{ "path": null, "cancelled": true }` in HTTP/mock/non-Windows environments or when cancelled.
+
+### 6.3 `workspace_bind(payload)`
+- Input: `{ "host_path": "X:\\Projects\\my-app", "name"?: "My App", "slug"?: "my-app", "strict_ascii"?: true, "ignore_patterns"?: ["*.log"], "expected_snapshot_epoch"?: "..." }`
+- Validates `host_path` as an existing local directory without UNC paths, device names, or reparse points (`reject_reparse_chain`), refusing drive roots (`C:\`, `X:\`), OS directories (`C:\Windows`, `C:\ProgramData`, `C:\Program Files`, `C:\Program Files (x86)`), user profile root, and internal state directories (`CONFIG_INVALID`).
+- Automatically creates an isolated `git worktree` on branch `claudevm-shadow/<slug>` under `state/workspace_shadows/<id>/worktree` when `host_path` is a Git repository root with a valid `HEAD`, falling back cleanly to `shadow_copy` under `state/workspace_shadows/<id>/copy` for non-Git/empty directories or mock mode. The host primary checkout is never modified directly.
+- Returns: `{ "project": WorkspaceProject, "projects": WorkspaceProject[] }`.
+
+### 6.4 `workspace_update(payload)`
+- Input: `{ "project_id": "ws_...", "strict_ascii"?: false, "ignore_patterns"?: [...], "name"?: "...", "expected_snapshot_epoch"?: "..." }`
+- Updates mutable workspace rules/metadata and returns `{ "project": WorkspaceProject }`.
+
+### 6.5 `workspace_unbind(payload)`
+- Input: `{ "project_id": "ws_...", "expected_snapshot_epoch"?: "..." }`
+- Refuses with `ACTION_BUSY` while a run is active on that project. Removes the isolated shadow worktree/copy and pending staging cleanly.
+- Returns: `{ "removed": true, "projects": WorkspaceProject[] }`.
+
+### 6.6 `workspace_scan(payload)`
+- Input: `{ "project_id": "ws_...", "expected_snapshot_epoch"?: "..." }`
+- Refreshes the filtered shadow from `host_path` and runs pre-sync airlock checks reusing `bridge/gate.py` rules.
+- Always auto-ignores `.git/`, `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `.vscode/`, `.idea/`, `.ssh/`, `.aws/`, `.claude/`, `.gemini/`, `.mcp.json`, `node_modules/`, `dist/`, `build/`, `target/`, `__pycache__/`, `.venv/`, `venv/`, binaries, reparse points, files `> 2 MiB`, and user `ignore_patterns`.
+- Secrets/credentials, Anthropic Usage Policy (`aup_*`) matches, and host/VM/proxy identifiers (`host_vm_id`) ALWAYS report `severity: "block"`. Non-ASCII/CJK violations report `severity: "block"` when `strict_ascii: true` and `severity: "warn"` when `strict_ascii: false`.
+- Returns:
+```json
+{
+  "project_id": "ws_0123456789ab",
+  "scanned_files": 24,
+  "synced_candidates": 18,
+  "ignored_files": 6,
+  "total_bytes": 48210,
+  "passed": true,
+  "strict_ascii": true,
+  "violations": [
+    { "path": "src/app.py", "line": 12, "rule": "non_ascii", "severity": "warn", "message": "..." }
+  ],
+  "ignored_summary": { ".git": 1, ".env": 1, "node_modules": 1 }
+}
+```
+
+### 6.7 `workspace_run(payload)`
+- Input: `{ "project_id": "ws_...", "prompt": "...", "model"?: "opus | sonnet", "effort"?: "auto | low | medium | high | xhigh | max", "allow_bash"?: false, "resume_mode"?: "auto | new", "max_turns"?: 15, "timeout_sec"?: 600, "expected_snapshot_epoch"?: "..." }`
+- Enforces single active run (`ACTION_BUSY`), validates prompt and pre-sync files through the airlock (returns `WORKSPACE_GATE_BLOCKED` on any `severity: "block"` violation without echoing secret values), starts a background worker thread performing incremental SHA-256 sync (`sync_manifest` -> `sync_put` / `sync_delete`) and streaming execution (`run_start` -> `run_event` -> `run_done`, fetching any `content_omitted` blobs via `file_get`), and stages returned file diffs under `state/workspace_staging/<run_id>/`.
+- Returns: `{ "run": WorkspaceRunState }`.
+
+### 6.8 `workspace_poll(payload)`
+- Input: `{ "run_id": "run_...", "after_seq"?: 0 }`
+- Returns `{ "run": WorkspaceRunState, "events": WorkspaceStreamEvent[] }` from the thread-safe per-run ring buffer.
+  - `WorkspaceRunState`: `{ "run_id", "project_id", "status": "syncing|running|completed|failed|cancelled", "started_at", "finished_at", "model", "effort", "session_id", "synced_count", "error", "pending_diff_count" }`
+  - `WorkspaceStreamEvent`: `{ "seq", "ts", "kind": "status|sync|text|tool_use|tool_result|stderr|done", "title", "text", "meta"? }`
+
+### 6.9 `workspace_cancel(payload)`
+- Input: `{ "run_id": "run_...", "expected_snapshot_epoch"?: "..." }`
+- Sends a concurrent `run_cancel` frame over the active socket (or cancels mock run immediately) and returns `{ "run": WorkspaceRunState }`.
+
+### 6.10 `workspace_diff(payload)`
+- Input: `{ "project_id": "ws_...", "run_id"?: "run_..." }`
+- Computes live conflict status by comparing current host file SHA-256 against `base_sha256` captured pre-run.
+- Returns:
+```json
+{
+  "project_id": "ws_0123456789ab",
+  "run_id": "run_abcdef012345",
+  "files": [
+    {
+      "path": "src/app.py",
+      "op": "added | modified | deleted",
+      "conflict": false,
+      "conflict_reason": "",
+      "stats": { "additions": 4, "deletions": 1 },
+      "unified_diff": "--- a/src/app.py\n+++ b/src/app.py\n...",
+      "base_sha256": "...",
+      "new_sha256": "..."
+    }
+  ]
+}
+```
+
+### 6.11 `workspace_apply(payload)`
+- Input: `{ "project_id": "ws_...", "run_id"?: "run_...", "paths": ["src/app.py"], "force_conflicts"?: false, "expected_snapshot_epoch"?: "..." }`
+- Strictly validates relative path containment (refuses `..`, reparse points, `.git/**`, `.env*`, `.vscode/**`, `.mcp.json`, private keys -> `INVALID_PAYLOAD`). Refuses while a run is active on the project (`ACTION_BUSY`).
+- Checks current host SHA-256 against `base_sha256` unless `force_conflicts: true`, performs atomic same-volume replacement (`os.replace`) into `host_path`, and keeps the shadow synchronized.
+- Returns: `{ "applied": string[], "skipped": string[], "conflicts": string[], "remaining_count": number }`.
+
+### 6.12 `workspace_discard(payload)`
+- Input: `{ "project_id": "ws_...", "run_id"?: "run_...", "paths"?: ["src/app.py"], "expected_snapshot_epoch"?: "..." }`
+- Discards selected staged paths (or all remaining staged paths when `paths` is omitted) and cleans up empty staging directories.
+- Returns: `{ "discarded": string[], "remaining_count": number }`.

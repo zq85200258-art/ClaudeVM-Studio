@@ -1,6 +1,7 @@
 import {
   Activity,
   Cpu,
+  FolderCode,
   Globe,
   Monitor,
   PanelLeftClose,
@@ -8,7 +9,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import type { CockpitSnapshot, NavTab, ProfileCatalog, TransportKind } from '../types/api';
+import type { CockpitSnapshot, NavTab, ProfileCatalog, TransportKind, WorkspaceActivity } from '../types/api';
 import { SPRING_PILL } from '../utils/springs';
 
 interface GlassSidebarProps {
@@ -21,10 +22,12 @@ interface GlassSidebarProps {
   catalog: ProfileCatalog | null;
   switching: boolean;
   onSwitch: (id: string) => void;
+  workspaceActivity?: WorkspaceActivity;
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Monitor }> = [
   { id: 'desktop', label: '远程桌面', icon: Monitor },
+  { id: 'workspace', label: '工作台', icon: FolderCode },
   { id: 'network', label: '网络与配置', icon: Globe },
   { id: 'bridge', label: 'Claude 桥接', icon: Activity },
   { id: 'settings', label: '虚拟机设置', icon: Settings },
@@ -40,6 +43,7 @@ export function GlassSidebar({
   catalog,
   switching,
   onSwitch,
+  workspaceActivity,
 }: GlassSidebarProps) {
   const activeProfileName = catalog?.profiles.find(({ id }) => id === catalog.active_profile_id)?.profile_name;
   const ramGb = (snapshot.vm.memory_assigned_mb / 1024).toFixed(1);
@@ -92,13 +96,20 @@ export function GlassSidebar({
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
+          const wsRunning = item.id === 'workspace' && Boolean(workspaceActivity?.running);
+          const wsPending = item.id === 'workspace' ? Math.max(0, workspaceActivity?.pending ?? 0) : 0;
+          const activityTitle = wsRunning
+            ? '工作台任务执行中'
+            : wsPending > 0
+              ? `${wsPending} 个改动待审核合入`
+              : undefined;
           return (
             <motion.button
               key={item.id}
               type="button"
               className={`nav-item ${isActive ? 'active' : ''}`}
               onClick={() => onSelectTab(item.id)}
-              title={collapsed ? item.label : undefined}
+              title={collapsed ? (activityTitle ? `${item.label} · ${activityTitle}` : item.label) : activityTitle}
               aria-current={isActive ? 'page' : undefined}
               whileTap={{ scale: 0.975 }}
               transition={SPRING_PILL}
@@ -111,8 +122,21 @@ export function GlassSidebar({
                   aria-hidden="true"
                 />
               )}
-              <Icon size={18} strokeWidth={2} className="nav-item-content" style={{ flexShrink: 0 }} />
+              <span className="nav-item-content nav-icon-wrap">
+                <Icon size={18} strokeWidth={2} style={{ flexShrink: 0 }} />
+                {(wsRunning || wsPending > 0) && (
+                  <span
+                    className={`nav-badge-dot ${wsRunning ? 'running' : 'pending'}`}
+                    aria-label={activityTitle}
+                  />
+                )}
+              </span>
               {!collapsed && <span className="nav-item-content">{item.label}</span>}
+              {!collapsed && wsPending > 0 && (
+                <span className="nav-item-content nav-count tabular" aria-hidden="true">
+                  {wsPending > 99 ? '99+' : wsPending}
+                </span>
+              )}
             </motion.button>
           );
         })}

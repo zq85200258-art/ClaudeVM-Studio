@@ -26,6 +26,9 @@ bridge/backups/
 native/*.dll
 native/*.exe
 native/*.pdb
+# AF_HYPERV workspace transport build outputs (native/Build-HvSocket.ps1) - never commit prebuilt binaries
+native/ClaudeVMHvSock.dll
+native/ClaudeVMGuestAgent.exe
 
 # Python
 __pycache__/
