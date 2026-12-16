@@ -92,6 +92,32 @@ MOCK_CLAUDE = textwrap.dedent(
         emit({"type": "result", "subtype": "success", "is_error": False, "result": "surrogate-ok", "session_id": sid})
         sys.exit(0)
 
+    if "PARTIAL_DELTAS" in prompt:
+        emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_01", "session_id": sid}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello "}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "world! "}}})
+        # Split UTF-16 surrogate pairs across consecutive text_delta frames + standalone 1-char surrogates + dangling high surrogate:
+        sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"split:\\ud83d"}}}\n')
+        sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\\ude80:ok "}}}\n')
+        sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\\ud842"}}}\n')
+        sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\\udfb7 "}}}\n')
+        sys.stdout.write('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"bad:\\ud83d"}}}\n')
+        sys.stdout.flush()
+        emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+        # Oversized delta crossing the 16000 UTF-16 char event cap right inside an emoji:
+        emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "d" * 15999 + "\U0001f600" * 4}}})
+        emit({"type": "stream_event", "event": {"type": "message_stop"}})
+        emit({"type": "assistant", "session_id": sid, "message": {"id": "msg_01", "content": [
+            {"type": "text", "text": "Hello world! split:\U0001f680:ok \U00020bb7"},
+        ]}})
+        # Second turn WITHOUT text_delta chunks must NOT carry from_final:
+        emit({"type": "assistant", "session_id": sid, "message": {"id": "msg_02", "content": [
+            {"type": "text", "text": "ARGS=" + json.dumps(args)},
+        ]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "result": "deltas-ok", "session_id": sid})
+        sys.exit(0)
+
     if "FAIL" in prompt:
         emit({"type": "result", "subtype": "error_max_turns", "is_error": True, "result": "", "session_id": sid})
         sys.exit(1)
@@ -292,8 +318,10 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
         run_id = self.rid("run").replace(".", "-")
         msg = {"type": "run_start", "id": self.rid("start"), "run_id": run_id, "slug": slug, "prompt": prompt,
                "model": "sonnet", "effort": "auto", "allow_bash": False, "resume_session_id": "",
-               "max_turns": 15, "timeout_sec": 600}
+               "max_turns": 15, "timeout_sec": 0}
         msg.update(extra)
+        if "timeout_sec" in extra and extra["timeout_sec"] is None:
+            del msg["timeout_sec"]
         self.client.send(msg)
         events = []
         deadline = time.monotonic() + timeout
@@ -374,7 +402,8 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
         doc = PROTOCOL_DOC.read_text(encoding="utf-8")
         for needle in ("ping", "pong", "sync_manifest", "sync_plan", "sync_put", "sync_ack", "sync_delete",
                        "run_start", "run_event", "run_cancel", "cancel_ack", "run_done", "file_get", "file_data",
-                       "8 MiB", "big-endian", "content_b64", "GuestCommunicationServices", "--loopback-test"):
+                       "8 MiB", "big-endian", "content_b64", "GuestCommunicationServices", "--loopback-test",
+                       "--include-partial-messages", "text_delta", "from_final", "1–500"):
             self.assertIn(needle, doc)
 
     # ------------------------------------------------------------------ protocol
@@ -535,8 +564,8 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
             self.assertIsInstance(e["meta"], dict)
         texts = [e["text"] for e in events if e["kind"] == "text"]
         args = json.loads(next(t for t in texts if t.startswith("ARGS="))[5:])
-        self.assertEqual(args[:9], ["-p", "--output-format", "stream-json", "--verbose", "--model", "sonnet",
-                                    "--max-turns", "7", "--effort"])
+        self.assertEqual(args[:10], ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                                     "--model", "sonnet", "--max-turns", "7", "--effort"])
         self.assertIn("high", args)
         self.assertEqual(args[args.index("--resume") + 1], "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
         self.assertEqual(args[args.index("--allowedTools") + 1], "Read,Grep,Glob,Edit,Write")
@@ -583,8 +612,10 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
         self.assertEqual(done["exit_code"], 1)
         self.assertIn("error_max_turns", done["error"])
         self.assertEqual(done["changed"], [])
-        for bad in ({"model": "opus; rm -rf"}, {"effort": "ultra"}, {"max_turns": 0}, {"timeout_sec": 0},
-                    {"resume_session_id": "--dangerous"}, {"prompt": "   "}, {"slug": "../up"}):
+        for bad in ({"model": "opus; rm -rf"}, {"effort": "ultra"}, {"max_turns": 0}, {"max_turns": 501},
+                    {"max_turns": True}, {"timeout_sec": -1}, {"timeout_sec": 1}, {"timeout_sec": 29},
+                    {"timeout_sec": 86401}, {"timeout_sec": False}, {"resume_session_id": "--dangerous"},
+                    {"prompt": "   "}, {"slug": "../up"}):
             with self.subTest(bad=bad):
                 _, done = self.run_to_done(slug, "EDIT", **bad)
                 self.assertEqual(done["status"], "error")
@@ -596,7 +627,7 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
         run_id = "run-cancel-1"
         self.client.send({"type": "run_start", "id": "s1", "run_id": run_id, "slug": slug, "prompt": "SLEEP forever",
                           "model": "opus", "effort": "auto", "allow_bash": False, "resume_session_id": "",
-                          "max_turns": 15, "timeout_sec": 600})
+                          "max_turns": 500, "timeout_sec": 0})
         self.client.recv_match(lambda f: f.get("type") == "run_event" and f.get("text") == "sleeping", timeout=30)
         pid_file = self.workspace / slug / "grandchild.pid"
         self.assertTrue(wait_until(pid_file.exists, 10))
@@ -644,16 +675,17 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
         slug = "timeoutproj"
         self.assertTrue(self.put(slug, "a.txt", b"a")["ok"])
         started = time.monotonic()
-        _, done = self.run_to_done(slug, "SLEEP", timeout=60, timeout_sec=3)
+        _, done = self.run_to_done(slug, "SLEEP", timeout=60, timeout_sec=30)
         self.assertEqual(done["status"], "timeout")
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertGreaterEqual(time.monotonic() - started, 28)
+        self.assertLess(time.monotonic() - started, 50)
         grandchild = int((self.workspace / slug / "grandchild.pid").read_text())
         self.assertTrue(wait_until(lambda: not pid_alive(grandchild), 10))
 
         (self.workspace / slug / "grandchild.pid").unlink()
         dropper = FrameClient(self.port)
-        dropper.send({"type": "run_start", "id": "s", "run_id": "run-drop", "slug": slug, "prompt": "SLEEP",
-                      "timeout_sec": 600})
+        # Omitted timeout_sec defaults to 0 (unlimited), yet socket disconnect must still kill the job immediately.
+        dropper.send({"type": "run_start", "id": "s", "run_id": "run-drop", "slug": slug, "prompt": "SLEEP"})
         dropper.recv_match(lambda f: f.get("text") == "sleeping", timeout=30)
         pid_file = self.workspace / slug / "grandchild.pid"
         self.assertTrue(wait_until(pid_file.exists, 10))
@@ -778,6 +810,41 @@ class HvSocketBuildAndProtocolTests(unittest.TestCase):
         stderr_evs = [e["text"] for e in events if e["kind"] == "stderr"]
         self.assertTrue(any(s.startswith("e" * 3999 + "\n...[truncated ") for s in stderr_evs))
         self.assertTrue(any(s.startswith("z" * 3999) for s in stderr_evs))
+
+    def test_v220_unlimited_timeout_max_turns_500_and_text_delta_streaming(self):
+        slug = "v220proj"
+        self.assertTrue(self.put(slug, "a.txt", b"a")["ok"])
+        # Omit timeout_sec to verify wire default is 0 (unlimited) and max_turns=500 is accepted.
+        events, done = self.run_to_done(slug, "PARTIAL_DELTAS", max_turns=500, timeout_sec=None)
+        self.assertEqual(done["status"], "ok", done)
+        self.assertEqual(done["session_id"], SESSION_ID)
+        for ev in events:
+            json.dumps(ev, ensure_ascii=False).encode("utf-8")
+
+        accepted = next(e for e in events if e["kind"] == "status" and e["title"] == "accepted")
+        self.assertEqual(accepted["meta"]["timeout_sec"], 0)
+        self.assertEqual(accepted["meta"]["max_turns"], 500)
+
+        deltas = [e for e in events if e["kind"] == "text_delta"]
+        self.assertGreaterEqual(len(deltas), 7)
+        for d in deltas:
+            self.assertEqual(d["title"], "delta")
+            self.assertEqual(d["meta"], {})
+        # First 6 deltas (before the oversized "dddd..." chunk) must reassemble split surrogates & sanitize dangling high surrogate:
+        prefix_stream = "".join(d["text"] for d in deltas if not d["text"].startswith("dddd"))
+        self.assertEqual(prefix_stream, "Hello world! split:\U0001f680:ok \U00020bb7 bad:\ufffd")
+        big_delta = next(d["text"] for d in deltas if d["text"].startswith("dddd"))
+        self.assertEqual(len(big_delta.split("\n...[truncated ", 1)[0]), 15999)
+
+        text_blocks = [e for e in events if e["kind"] == "text"]
+        self.assertEqual(len(text_blocks), 2)
+        self.assertEqual(text_blocks[0]["meta"], {"from_final": True})
+        self.assertEqual(text_blocks[0]["text"], "Hello world! split:\U0001f680:ok \U00020bb7")
+        # Second assistant turn had no text_delta events -> meta must NOT contain from_final.
+        self.assertEqual(text_blocks[1]["meta"], {})
+        args = json.loads(text_blocks[1]["text"][5:])
+        self.assertIn("--include-partial-messages", args)
+        self.assertEqual(args[args.index("--max-turns") + 1], "500")
 
     # ------------------------------------------------------------------ pythonnet client
     def test_pythonnet_hvsocket_client(self):

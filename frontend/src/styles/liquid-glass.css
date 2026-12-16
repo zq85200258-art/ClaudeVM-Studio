@@ -2630,15 +2630,15 @@ button.ws-path:hover { color: var(--accent); }
   color: var(--text-primary);
 }
 
-.ws-event-sync .ws-event-rail,
-.ws-event-status .ws-event-rail { color: var(--info); background: var(--info-soft); }
-.ws-event-text .ws-event-rail,
-.ws-event-tool_use .ws-event-rail { color: var(--accent); background: rgb(var(--accent-rgb) / var(--accent-badge-alpha)); }
-.ws-event-stderr .ws-event-rail,
-.ws-event-tool_result.danger .ws-event-rail { color: var(--danger); background: var(--danger-soft); }
-.ws-event-done.ok .ws-event-rail { color: var(--ok); background: var(--ok-soft); }
-.ws-event-done.warn .ws-event-rail { color: var(--warn); background: var(--warn-soft); }
-.ws-event-done.danger .ws-event-rail { color: var(--danger); background: var(--danger-soft); }
+.ws-kind-sync .ws-event-rail,
+.ws-kind-status .ws-event-rail { color: var(--info); background: var(--info-soft); }
+.ws-kind-text .ws-event-rail,
+.ws-kind-tool_use .ws-event-rail { color: var(--accent); background: rgb(var(--accent-rgb) / var(--accent-badge-alpha)); }
+.ws-kind-stderr .ws-event-rail,
+.ws-kind-tool_result.danger .ws-event-rail { color: var(--danger); background: var(--danger-soft); }
+.ws-kind-done.ok .ws-event-rail { color: var(--ok); background: var(--ok-soft); }
+.ws-kind-done.warn .ws-event-rail { color: var(--warn); background: var(--warn-soft); }
+.ws-kind-done.danger .ws-event-rail { color: var(--danger); background: var(--danger-soft); }
 
 .ws-event-body {
   min-width: 0;
@@ -2663,13 +2663,13 @@ button.ws-path:hover { color: var(--accent); }
   color: var(--text-primary);
 }
 
-.ws-event-status .ws-event-text,
-.ws-event-sync .ws-event-text { color: var(--text-secondary); }
+.ws-kind-status .ws-event-text,
+.ws-kind-sync .ws-event-text { color: var(--text-secondary); }
 
 .ws-event-text.mono { font-size: 11.75px; }
-.ws-event-stderr .ws-event-text { color: var(--danger); }
+.ws-kind-stderr .ws-event-text { color: var(--danger); }
 
-.ws-event-user .ws-event-text {
+.ws-kind-user .ws-event-text {
   padding: 8px 11px;
   border-radius: 12px;
   background: var(--glass-pill-bg);
@@ -2681,7 +2681,7 @@ button.ws-path:hover { color: var(--accent); }
   font-size: 13px;
 }
 
-.ws-event-done .ws-event-text { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.ws-kind-done .ws-event-text { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 
 .ws-tool-badge { font-size: 11px; letter-spacing: 0; }
 
@@ -2735,6 +2735,22 @@ button.ws-path:hover { color: var(--accent); }
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--text-primary);
+}
+
+.ws-caret {
+  display: inline-block;
+  width: 7px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.16em;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0.85;
+  animation: wsCaret 1s steps(2, start) infinite;
+}
+
+@keyframes wsCaret {
+  to { visibility: hidden; }
 }
 
 .ws-typing {
@@ -3150,6 +3166,7 @@ button.glass-pill.ws-jump:hover { transform: translateX(-50%) translateY(-1px); 
 @media (prefers-reduced-motion: reduce) {
   .ws-pulse,
   .nav-badge-dot.running,
+  .ws-caret,
   .ws-typing span { animation: none; }
   .ws-timeline { scroll-behavior: auto; }
 }

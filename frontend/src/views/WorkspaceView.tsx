@@ -16,8 +16,10 @@ import {
   FolderPlus,
   GitBranch,
   GitMerge,
+  Hourglass,
   Play,
   RefreshCw,
+  Repeat,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
@@ -36,6 +38,8 @@ import { GlassSegmented } from '../components/GlassSegmented';
 import { bridgeClient } from '../services/bridge';
 import {
   THINKING_EFFORTS,
+  WORKSPACE_MAX_TURNS_OPTIONS,
+  WORKSPACE_TIMEOUT_OPTIONS,
   type ApiEnvelope,
   type ThinkingEffort,
   type ToastTone,
@@ -167,9 +171,73 @@ function formatElapsed(startIso: string, endIso: string | null, now: number): st
   if (!Number.isFinite(start)) return '--';
   const end = endIso ? Date.parse(endIso) : now;
   const sec = Math.max(0, Math.round(((Number.isFinite(end) ? end : now) - start) / 1000));
-  const m = Math.floor(sec / 60);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   return m > 0 ? `${m}:${String(s).padStart(2, '0')}` : `${s}s`;
+}
+
+const TIMEOUT_LABEL: Record<number, string> = { 0: '不限时', 600: '10 分钟', 1800: '30 分钟' };
+
+/** Append polled events, folding consecutive `text_delta` chunks into one growing event. */
+function mergeStreamEvents(prev: WorkspaceStreamEvent[], fresh: WorkspaceStreamEvent[]): WorkspaceStreamEvent[] {
+  const out = prev.slice();
+  for (const event of fresh) {
+    const last = out[out.length - 1];
+    if (event.kind === 'text_delta' && last?.kind === 'text_delta') {
+      out[out.length - 1] = { ...last, text: last.text + event.text };
+    } else {
+      out.push(event);
+    }
+  }
+  return out.length > MAX_EVENTS ? out.slice(-MAX_EVENTS) : out;
+}
+
+const normalizeText = (value: string) => value.replace(/\s+/g, ' ').trim();
+
+interface TimelineItem {
+  key: string;
+  event: WorkspaceStreamEvent;
+  live?: boolean;
+}
+
+/**
+ * Render streamed `text_delta` blocks as a single assistant bubble and let the
+ * finalized `text` block (same content, or `meta.from_final`) replace it in place
+ * instead of rendering the answer twice.
+ */
+function buildTimelineItems(events: WorkspaceStreamEvent[], active: boolean): TimelineItem[] {
+  const items: TimelineItem[] = [];
+  const unmatched: number[] = [];
+  for (const event of events) {
+    if (event.kind === 'text_delta') {
+      items.push({
+        key: `d-${event.seq}`,
+        event: { ...event, kind: 'text', title: event.title && event.title !== 'delta' ? event.title : 'Claude', meta: { ...event.meta, streamed: true } },
+      });
+      unmatched.push(items.length - 1);
+      continue;
+    }
+    if (event.kind === 'text' && unmatched.length) {
+      const finalText = normalizeText(event.text);
+      let pick = unmatched.findIndex((index) => {
+        const streamed = normalizeText(items[index].event.text);
+        return Boolean(streamed) && (streamed === finalText || finalText.startsWith(streamed) || streamed.startsWith(finalText));
+      });
+      if (pick < 0 && event.meta?.from_final === true) pick = unmatched.length - 1;
+      if (pick >= 0) {
+        const index = unmatched[pick];
+        items[index] = { key: items[index].key, event: { ...event, meta: { ...event.meta, streamed: true } } };
+        unmatched.splice(pick, 1);
+        continue;
+      }
+    }
+    items.push({ key: `e-${event.seq}`, event });
+  }
+  const tail = unmatched[unmatched.length - 1];
+  if (active && tail !== undefined && tail === items.length - 1) items[tail] = { ...items[tail], live: true };
+  return items;
 }
 
 function shortId(value: string | null | undefined, size = 8): string {
@@ -300,6 +368,8 @@ export function WorkspaceView({
   const [effort, setEffort] = useState<ThinkingEffort>(defaultEffort);
   const [allowBash, setAllowBash] = useState(false);
   const [resumeMode, setResumeMode] = useState<WorkspaceResumeMode>('auto');
+  const [timeoutSec, setTimeoutSec] = useState<number>(0);
+  const [maxTurns, setMaxTurns] = useState<number>(15);
 
   // Scan
   const [scans, setScans] = useState<Record<string, WorkspaceScanResult>>(cached?.scans ?? {});
@@ -347,6 +417,9 @@ export function WorkspaceView({
   runRef.current = run;
   const selected = projects.find((p) => p.id === selectedId) ?? null;
   const runActive = isActiveStatus(run?.status);
+  const timelineItems = useMemo(() => buildTimelineItems(events, runActive), [events, runActive]);
+  const streamingLive = Boolean(timelineItems[timelineItems.length - 1]?.live);
+  const lastEventTextLen = events.length ? events[events.length - 1].text.length : 0;
   const runForSelected = run && selected && run.project_id === selected.id ? run : null;
   const scan = selected ? scans[selected.id] ?? null : null;
   const scanVisible = Boolean(scan && selected && !scanHidden[selected.id]);
@@ -503,10 +576,7 @@ export function WorkspaceView({
           .sort((a, b) => a.seq - b.seq);
         if (fresh.length) {
           lastSeqRef.current = fresh[fresh.length - 1].seq;
-          setEvents((prev) => {
-            const merged = [...prev, ...fresh];
-            return merged.length > MAX_EVENTS ? merged.slice(-MAX_EVENTS) : merged;
-          });
+          setEvents((prev) => mergeStreamEvents(prev, fresh));
         }
         setRun(res.data.run);
         if (!isActiveStatus(res.data.run.status)) {
@@ -556,7 +626,7 @@ export function WorkspaceView({
     } else if (events.length) {
       setShowJump(true);
     }
-  }, [events.length, submittedPrompt]);
+  }, [events.length, lastEventTextLen, submittedPrompt]);
 
   const onTimelineScroll = () => {
     const el = timelineRef.current;
@@ -739,6 +809,8 @@ export function WorkspaceView({
         effort,
         allow_bash: allowBash,
         resume_mode: resumeMode,
+        timeout_sec: timeoutSec,
+        max_turns: maxTurns,
       },
       expectedEpoch
     );
@@ -1303,7 +1375,7 @@ export function WorkspaceView({
                 </div>
               )}
               {submittedPrompt && (
-                <div className="ws-event ws-event-user">
+                <div className="ws-event ws-kind-user">
                   <span className="ws-event-time tabular">{run ? formatClock(run.started_at) : ''}</span>
                   <span className="ws-event-rail"><User size={13} /></span>
                   <div className="ws-event-body">
@@ -1312,10 +1384,11 @@ export function WorkspaceView({
                   </div>
                 </div>
               )}
-              {events.map((event) => (
+              {timelineItems.map(({ key, event, live }) => (
                 <TimelineEvent
-                  key={event.seq}
+                  key={key}
                   event={event}
+                  live={live}
                   expanded={expandedResults.has(event.seq)}
                   onToggle={() =>
                     setExpandedResults((prev) => {
@@ -1327,7 +1400,7 @@ export function WorkspaceView({
                   }
                 />
               ))}
-              {runActive && (
+              {runActive && !streamingLive && (
                 <div className="ws-typing" aria-hidden="true">
                   <span /><span /><span />
                 </div>
@@ -1388,6 +1461,32 @@ export function WorkspaceView({
                   >
                     {THINKING_EFFORTS.map((value) => (
                       <option key={value} value={value}>{value}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="ws-inline-field" title="任务时长上限（不限时 = 长任务模式，仍可随时中止）">
+                  <Hourglass size={13} />
+                  <select
+                    className="btn btn-sm"
+                    value={timeoutSec}
+                    onChange={(e) => setTimeoutSec(Number(e.target.value))}
+                    aria-label="任务时长上限"
+                  >
+                    {WORKSPACE_TIMEOUT_OPTIONS.map((value) => (
+                      <option key={value} value={value}>{TIMEOUT_LABEL[value] ?? `${Math.round(value / 60)} 分钟`}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="ws-inline-field" title="最大对话轮数（--max-turns，上限 500）">
+                  <Repeat size={13} />
+                  <select
+                    className="btn btn-sm tabular"
+                    value={maxTurns}
+                    onChange={(e) => setMaxTurns(Number(e.target.value))}
+                    aria-label="最大轮数"
+                  >
+                    {WORKSPACE_MAX_TURNS_OPTIONS.map((value) => (
+                      <option key={value} value={value}>{value} 轮</option>
                     ))}
                   </select>
                 </label>
@@ -1789,10 +1888,12 @@ function TimelineEvent({
   event,
   expanded,
   onToggle,
+  live = false,
 }: {
   event: WorkspaceStreamEvent;
   expanded: boolean;
   onToggle: () => void;
+  live?: boolean;
 }) {
   const meta = event.meta ?? {};
   const tool =
@@ -1847,7 +1948,7 @@ function TimelineEvent({
 
   return (
     <motion.div
-      className={`ws-event ws-event-${event.kind} ${tone}`}
+      className={`ws-event ws-kind-${event.kind} ${tone}`}
       initial={{ opacity: 0, y: 5 }}
       animate={{ opacity: 1, y: 0 }}
       transition={SPRING_SURFACE}
@@ -1884,9 +1985,10 @@ function TimelineEvent({
               {badge}
               {event.kind !== 'tool_use' && event.kind !== 'text' && event.title && <strong>{event.title}</strong>}
             </div>
-            {event.text && (
+            {(event.text || live) && (
               <div className={`ws-event-text ${event.kind === 'tool_use' || event.kind === 'stderr' ? 'mono' : ''}`}>
                 {event.kind === 'text' ? renderInline(event.text) : event.text}
+                {live && <span className="ws-caret" aria-hidden="true" />}
               </div>
             )}
           </>

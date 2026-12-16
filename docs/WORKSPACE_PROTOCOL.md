@@ -122,11 +122,12 @@ and the same 4 MiB limit as `sync_put`.
 ### run_start → run_event* → run_done
 ```json
 {"type":"run_start","id":"s1","run_id":"r-123","slug":"my-app","prompt":"...","model":"opus","effort":"auto",
- "allow_bash":false,"resume_session_id":"","max_turns":15,"timeout_sec":600}
+ "allow_bash":false,"resume_session_id":"","max_turns":15,"timeout_sec":0}
 ```
 * Validation: `run_id` is 1–64 characters from `[A-Za-z0-9._-]`. `model` is `opus`, `sonnet`, `haiku` or a
   `claude-*` token. `effort` is one of `auto|low|medium|high|xhigh|max`. `resume_session_id` is empty or a UUID.
-  `max_turns` is 1–200 and `timeout_sec` is 1–86400.
+  `max_turns` is an integer 1–500 (default `15`), and `timeout_sec` is an integer `0` (unlimited / no wall-clock
+  guillotine, default `0` when omitted) or 30–86400.
 * The agent runs one active run at a time. A second `run_start` gets `run_done` with status `error` and code
   `RUN_BUSY`.
 * **Every `run_start` produces exactly one `run_done`.** Validation failures produce it immediately.
@@ -139,18 +140,19 @@ and the same 4 MiB limit as `sync_put`.
        no descendant can escape the job.
      * `CREATE_NO_WINDOW`, working directory `<workspace_root>\<slug>`.
      * Only the three stdio pipe handles are inheritable (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
-     * Arguments: `-p --output-format stream-json --verbose --model <model> --max-turns <N>`, plus
-       `--effort <e>` when not `auto`, plus `--resume <uuid>` when set, plus
+     * Arguments: `-p --output-format stream-json --verbose --include-partial-messages --model <model> --max-turns <N>`,
+       plus `--effort <e>` when not `auto`, plus `--resume <uuid>` when set, plus
        `--allowedTools Read,Grep,Glob,Edit,Write[,Bash]`.
      * The **prompt goes through stdin as UTF-8**. It never appears on the command line, and no shell is involved.
-  3. **Streaming.** Each stdout NDJSON line becomes a `run_event` frame:
+  3. **Streaming.** Each stdout NDJSON line becomes zero or more `run_event` frames:
      ```json
-     {"type":"run_event","run_id":"r-123","seq":1,"ts":"2026-12-15T04:57:19.123Z","kind":"text","title":"assistant","text":"...","meta":{}}
+     {"type":"run_event","run_id":"r-123","seq":1,"ts":"2026-12-15T04:57:19.123Z","kind":"text_delta","title":"delta","text":"...","meta":{}}
      ```
      | Claude stream-json | kind | title | meta |
      | --- | --- | --- | --- |
      | `system/init` | `status` | `init` | `session_id`, `model`, `tools` |
-     | assistant `text` block | `text` | `assistant` | |
+     | `stream_event` `content_block_delta` (`delta.type == "text_delta"`) | `text_delta` | `delta` | `{}` (trailing high surrogates buffered across delta boundaries) |
+     | assistant `text` block | `text` | `assistant` | `{"from_final":true}` when preceded by `text_delta` chunks for that block, else `{}` |
      | assistant `thinking` block | `status` | `thinking` | |
      | assistant `tool_use` block | `tool_use` | tool name | `tool_use_id`, `name` (text = JSON input) |
      | user `tool_result` block | `tool_result` | tool name | `tool_use_id`, `is_error`, `name` |
@@ -160,14 +162,16 @@ and the same 4 MiB limit as `sync_put`.
 
      The agent also emits `status` events titled `accepted`, `snapshot`, `launch` (`pid`, `allowed_tools`) and
      `diff`. `seq` starts at 1 and increases by one per event within the run. Event text is capped at 16 000
-     characters, stdout lines at 4 MiB, and stderr at 2 000 events.
+     UTF-16 code units (never splitting a surrogate pair; unpaired surrogates become `\ufffd`), stdout lines at
+     4 MiB, and stderr at 2 000 events.
   4. **Cancel.** `{"type":"run_cancel","id":"c1","run_id":"r-123"}` is read on the same connection while the run
      streams, or on any other connection. The agent calls `TerminateJobObject` immediately and replies
      `{"type":"cancel_ack","id":"c1","ok":true,"run_id":"r-123"}`. That ack is always written **before** the run's
      `run_done`. An unknown `run_id` gets `ok:false`, `RUN_NOT_FOUND`.
-  5. **Timeout.** Once `timeout_sec` passes, the job object is killed and the status is `timeout`. If the client
-     connection drops, the run is cancelled. Normal exits also terminate the job, which reaps any leftover
-     background processes.
+  5. **Timeout & disconnect.** When `timeout_sec == 0` (the default), no wall-clock timer is enforced; once an
+     explicit `timeout_sec` (30–86400) passes, the job object is killed and the status is `timeout`. Regardless of
+     `timeout_sec`, if the client connection drops (or sends `run_cancel`), the job object is immediately killed.
+     Normal exits also terminate the job, which reaps any leftover background processes.
   6. **Post-run diff.** Compares the workspace with the pre-run snapshot. Reparse points and protected paths
      (`.git/**`, `.claude/**`, `.env*`, `.mcp.json`) are skipped.
 

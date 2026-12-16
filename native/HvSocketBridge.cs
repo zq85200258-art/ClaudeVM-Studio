@@ -1735,6 +1735,8 @@ namespace ClaudeVMNative.HvSocket
         public bool ResultIsError;
         public string ResultSubtype = "";
         public int StderrEvents;
+        public bool PendingTextDelta;
+        public char PendingDeltaHighSurrogate;
         public readonly Dictionary<string, string> ToolNames = new Dictionary<string, string>(StringComparer.Ordinal);
 
         public RunContext(RunRequest request) { Request = request; }
@@ -2190,10 +2192,18 @@ namespace ClaudeVMNative.HvSocket
             Guid resume;
             if (r.ResumeSessionId.Length > 0 && !Guid.TryParseExact(r.ResumeSessionId, "D", out resume))
                 throw new ProtocolException("BAD_REQUEST", "resume_session_id must be a UUID.");
+            object rawTurns = Json.Raw(msg, "max_turns");
+            if (rawTurns != null && !(rawTurns is long))
+                throw new ProtocolException("BAD_REQUEST", "max_turns must be an integer.");
             long turns = Json.Long(msg, "max_turns", 15);
-            long timeout = Json.Long(msg, "timeout_sec", 600);
-            if (turns < 1 || turns > 200) throw new ProtocolException("BAD_REQUEST", "max_turns must be 1..200.");
-            if (timeout < 1 || timeout > 86400) throw new ProtocolException("BAD_REQUEST", "timeout_sec must be 1..86400.");
+            if (turns < 1 || turns > 500) throw new ProtocolException("BAD_REQUEST", "max_turns must be 1..500.");
+
+            object rawTimeout = Json.Raw(msg, "timeout_sec");
+            if (rawTimeout != null && !(rawTimeout is long))
+                throw new ProtocolException("BAD_REQUEST", "timeout_sec must be an integer.");
+            long timeout = Json.Long(msg, "timeout_sec", 0);
+            if (timeout != 0 && (timeout < 30 || timeout > 86400))
+                throw new ProtocolException("BAD_REQUEST", "timeout_sec must be 0 (unlimited) or 30..86400.");
             r.MaxTurns = (int)turns;
             r.TimeoutSec = (int)timeout;
 
@@ -2310,6 +2320,7 @@ namespace ClaudeVMNative.HvSocket
             argv.Add("--output-format");
             argv.Add("stream-json");
             argv.Add("--verbose");
+            argv.Add("--include-partial-messages");
             argv.Add("--model");
             argv.Add(r.Model);
             argv.Add("--max-turns");
@@ -2384,7 +2395,8 @@ namespace ClaudeVMNative.HvSocket
                     Thread outReader = StartReader(proc.StdOut, false);
                     Thread errReader = StartReader(proc.StdErr, true);
 
-                    int outcome = proc.Wait(_ctx.CancelEvent, checked(r.TimeoutSec * 1000));
+                    int waitMs = r.TimeoutSec <= 0 ? Timeout.Infinite : checked(r.TimeoutSec * 1000);
+                    int outcome = proc.Wait(_ctx.CancelEvent, waitMs);
                     if (outcome == 1) { cancelled = true; proc.TerminateJob(1); }
                     else if (outcome == 2) { timedOut = true; _ctx.TimedOut = true; proc.TerminateJob(1); }
                     else proc.TerminateJob(0); // reap leftover descendants holding the pipes
@@ -2584,6 +2596,10 @@ namespace ClaudeVMNative.HvSocket
                                 line[line.Length - 1] = '\ufffd';
                             HandleLine(line.ToString(), overflow, isStderr);
                         }
+                        if (!isStderr)
+                        {
+                            FlushPendingDeltaSurrogate();
+                        }
                     }
                 }
                 catch (IOException) { }
@@ -2660,11 +2676,47 @@ namespace ClaudeVMNative.HvSocket
             return sb.ToString();
         }
 
+        private void EmitTextDelta(string chunk)
+        {
+            if (string.IsNullOrEmpty(chunk)) return;
+            if (_ctx.PendingDeltaHighSurrogate != '\0')
+            {
+                chunk = _ctx.PendingDeltaHighSurrogate.ToString() + chunk;
+                _ctx.PendingDeltaHighSurrogate = '\0';
+            }
+            if (char.IsHighSurrogate(chunk[chunk.Length - 1]))
+            {
+                _ctx.PendingDeltaHighSurrogate = chunk[chunk.Length - 1];
+                chunk = chunk.Substring(0, chunk.Length - 1);
+            }
+            if (chunk.Length > 0)
+            {
+                _ctx.PendingTextDelta = true;
+                Emit("text_delta", "delta", chunk, null);
+            }
+        }
+
+        private void FlushPendingDeltaSurrogate()
+        {
+            if (_ctx.PendingDeltaHighSurrogate != '\0')
+            {
+                _ctx.PendingDeltaHighSurrogate = '\0';
+                _ctx.PendingTextDelta = true;
+                Emit("text_delta", "delta", "\ufffd", null);
+            }
+        }
+
+        private void CaptureSessionId(Dictionary<string, object> d)
+        {
+            if (d == null) return;
+            string sid = Json.Str(d, "session_id", "");
+            if (sid.Length > 0 && sid.Length <= 128) _ctx.SessionId = sid;
+        }
+
         private void MapStreamJson(Dictionary<string, object> obj)
         {
             string type = Json.Str(obj, "type", "");
-            string sid = Json.Str(obj, "session_id", "");
-            if (sid.Length > 0 && sid.Length <= 128) _ctx.SessionId = sid;
+            CaptureSessionId(obj);
             switch (type)
             {
                 case "system":
@@ -2679,9 +2731,38 @@ namespace ClaudeVMNative.HvSocket
                     else Emit("status", "system:" + subtype, "", Meta("subtype", subtype));
                     break;
                 }
+                case "stream_event":
+                {
+                    Dictionary<string, object> ev = Json.Obj(obj, "event");
+                    if (ev == null) break;
+                    CaptureSessionId(ev);
+                    CaptureSessionId(Json.Obj(ev, "message"));
+                    string evType = Json.Str(ev, "type", "");
+                    if (evType == "message_start")
+                    {
+                        FlushPendingDeltaSurrogate();
+                        _ctx.PendingTextDelta = false;
+                    }
+                    else if (evType == "content_block_stop" || evType == "message_stop")
+                    {
+                        FlushPendingDeltaSurrogate();
+                    }
+                    else if (evType == "content_block_delta")
+                    {
+                        Dictionary<string, object> delta = Json.Obj(ev, "delta");
+                        if (delta != null && Json.Str(delta, "type", "") == "text_delta")
+                        {
+                            string chunk = Json.Str(delta, "text", "");
+                            if (chunk.Length > 0) EmitTextDelta(chunk);
+                        }
+                    }
+                    break;
+                }
                 case "assistant":
                 {
+                    FlushPendingDeltaSurrogate();
                     Dictionary<string, object> message = Json.Obj(obj, "message");
+                    CaptureSessionId(message);
                     List<object> content = Json.Arr(message, "content");
                     if (content == null) break;
                     foreach (object item in content)
@@ -2691,7 +2772,9 @@ namespace ClaudeVMNative.HvSocket
                         string bt = Json.Str(block, "type", "");
                         if (bt == "text")
                         {
-                            Emit("text", "assistant", Json.Str(block, "text", ""), null);
+                            Dictionary<string, object> textMeta = _ctx.PendingTextDelta ? Meta("from_final", true) : null;
+                            _ctx.PendingTextDelta = false;
+                            Emit("text", "assistant", Json.Str(block, "text", ""), textMeta);
                         }
                         else if (bt == "thinking")
                         {
@@ -2710,6 +2793,8 @@ namespace ClaudeVMNative.HvSocket
                 }
                 case "user":
                 {
+                    FlushPendingDeltaSurrogate();
+                    _ctx.PendingTextDelta = false;
                     Dictionary<string, object> message = Json.Obj(obj, "message");
                     List<object> content = Json.Arr(message, "content");
                     if (content == null) break;
@@ -2728,6 +2813,8 @@ namespace ClaudeVMNative.HvSocket
                 }
                 case "result":
                 {
+                    FlushPendingDeltaSurrogate();
+                    _ctx.PendingTextDelta = false;
                     _ctx.ResultSeen = true;
                     _ctx.ResultIsError = Json.Bool(obj, "is_error", false);
                     _ctx.ResultSubtype = Json.Str(obj, "subtype", "");

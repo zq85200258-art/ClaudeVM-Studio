@@ -460,7 +460,7 @@ class MockBackend:
         allow_bash=False,
         resume_mode="auto",
         max_turns=15,
-        timeout_sec=600,
+        timeout_sec=0,
         expected_snapshot_epoch: str | None = None,
     ):
         with self._lock:

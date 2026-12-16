@@ -51,7 +51,7 @@ On error (NEVER throw raw stack traces to JS, NEVER leak credentials/passwords):
 | --- | --- |
 | Request and response | `INVALID_PAYLOAD`, `INTERNAL_ERROR` |
 | HTTP transport | `INVALID_REQUEST`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `PERMISSION_DENIED`, `UNAUTHORIZED`, `REQUEST_TIMEOUT`, `SERVER_BUSY` |
-| Configuration and actions | `CONFIG_INVALID`, `CONFIG_WRITE_FAILED`, `NOT_FOUND`, `COMMAND_FAILED`, `ACTION_BUSY`, `VM_OFFLINE`, `GATEWAY_TIMEOUT`, `CONFIRM_RESTART_REQUIRED`, `CONFIRM_BINDING_REQUIRED`, `PROFILE_CHANGED`, `CONFIG_CONFLICT`, `PLATFORM_UNSUPPORTED` |
+| Configuration and actions | `CONFIG_INVALID`, `CONFIG_WRITE_FAILED`, `NOT_FOUND`, `COMMAND_FAILED`, `ACTION_BUSY`, `VM_OFFLINE`, `VM_STATE_UNSUPPORTED`, `HOST_RESOURCES_INSUFFICIENT`, `GPU_REQUIRES_FIXED_MEMORY`, `GPU_STATE_UNKNOWN`, `COMPUTE_VERIFY_FAILED`, `COMPUTE_ROLLBACK_REQUIRED`, `GATEWAY_TIMEOUT`, `CONFIRM_RESTART_REQUIRED`, `CONFIRM_BINDING_REQUIRED`, `PROFILE_CHANGED`, `CONFIG_CONFLICT`, `PLATFORM_UNSUPPORTED` |
 | Workspace Workbench | `WORKSPACE_GATE_BLOCKED`, `WORKSPACE_TRANSPORT_UNAVAILABLE`, `WORKSPACE_SYNC_FAILED` |
 | Desktop RDP | `CREDENTIAL_UNAVAILABLE`, `NATIVE_RDP_NOT_BUILT`, `NATIVE_RDP_DESKTOP_REQUIRED`, `NATIVE_RDP_DEPENDENCY_MISSING`, `NATIVE_RDP_LOAD_FAILED`, `NATIVE_RDP_FAILED`, `WINDOW_FULLSCREEN_FAILED` |
 | Launcher diagnostics | `DESKTOP_DEPENDENCY_MISSING`, `DESKTOP_START_FAILED`, `FRONTEND_NOT_BUILT`, `STARTUP_FAILED` |
@@ -470,15 +470,17 @@ Opens a native Windows folder picker (`FolderBrowserDialog`) on a dedicated STA 
 ```
 
 ### 6.7 `workspace_run(payload)`
-- Input: `{ "project_id": "ws_...", "prompt": "...", "model"?: "opus | sonnet", "effort"?: "auto | low | medium | high | xhigh | max", "allow_bash"?: false, "resume_mode"?: "auto | new", "max_turns"?: 15, "timeout_sec"?: 600, "expected_snapshot_epoch"?: "..." }`
-- Enforces single active run (`ACTION_BUSY`), validates prompt and pre-sync files through the airlock (returns `WORKSPACE_GATE_BLOCKED` on any `severity: "block"` violation without echoing secret values), starts a background worker thread performing incremental SHA-256 sync (`sync_manifest` -> `sync_put` / `sync_delete`) and streaming execution (`run_start` -> `run_event` -> `run_done`, fetching any `content_omitted` blobs via `file_get`), and stages returned file diffs under `state/workspace_staging/<run_id>/`.
+- Input: `{ "project_id": "ws_...", "prompt": "...", "model"?: "opus | sonnet", "effort"?: "auto | low | medium | high | xhigh | max", "allow_bash"?: false, "resume_mode"?: "auto | new", "max_turns"?: 15, "timeout_sec"?: 0, "expected_snapshot_epoch"?: "..." }`
+  - `max_turns`: integer in `1..500` (default `15`).
+  - `timeout_sec`: `0` (default, unlimited — no wall-clock guillotine; manual `workspace_cancel` and transport disconnect still terminate immediately) or an explicit integer in `30..86400`.
+- Enforces single active run (`ACTION_BUSY`), validates prompt and pre-sync files (including `project.slug`) through the airlock (returns `WORKSPACE_GATE_BLOCKED` on any `severity: "block"` violation without echoing secret values), starts a background worker thread performing incremental SHA-256 sync (`sync_manifest` -> `sync_put` / `sync_delete`) and streaming execution (`run_start` -> `run_event` including `--include-partial-messages` `text_delta` chunks -> `run_done`, fetching any `content_omitted` blobs via ID-matched, SHA-verified `file_get`), and stages returned file diffs under `state/workspace_staging/<run_id>/`.
 - Returns: `{ "run": WorkspaceRunState }`.
 
 ### 6.8 `workspace_poll(payload)`
 - Input: `{ "run_id": "run_...", "after_seq"?: 0 }`
 - Returns `{ "run": WorkspaceRunState, "events": WorkspaceStreamEvent[] }` from the thread-safe per-run ring buffer.
   - `WorkspaceRunState`: `{ "run_id", "project_id", "status": "syncing|running|completed|failed|cancelled", "started_at", "finished_at", "model", "effort", "session_id", "synced_count", "error", "pending_diff_count" }`
-  - `WorkspaceStreamEvent`: `{ "seq", "ts", "kind": "status|sync|text|tool_use|tool_result|stderr|done", "title", "text", "meta"? }`
+  - `WorkspaceStreamEvent`: `{ "seq", "ts", "kind": "status|sync|text|text_delta|tool_use|tool_result|stderr|done", "title", "text", "meta"? }` (consecutive `text_delta` chunks stream incremental assistant tokens; a finalized `text` block following deltas carries `meta.from_final: true` so UIs avoid double-rendering)
 
 ### 6.9 `workspace_cancel(payload)`
 - Input: `{ "run_id": "run_...", "expected_snapshot_epoch"?: "..." }`

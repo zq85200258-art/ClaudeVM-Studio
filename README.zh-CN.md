@@ -33,6 +33,7 @@
 ## 功能
 
 - **内嵌远程桌面（RDP）** 支持自动调整尺寸和无边框全屏。原生组件从 `native/NativeRdpHost.cs` 在本地编译，仓库只保留可审查的源码。
+- **AF_HYPERV 工作台（Workspace）** 在 Studio 内直接绑定宿主机项目目录，自动创建 `git worktree` / 影子副本隔离（不直接改写主工作区），默认过滤 `.git`、`.env`、`node_modules`、`.vscode` 与大体积二进制文件；内置可视化 `gate.py` 同步前安检（密钥、AUP 与宿主机标识强制拦截，`strict_ascii` 支持按项目切换）；通过零 TCP/IP 端口的 `AF_HYPERV` 原生 Socket 将增量文件同步到客机本地 NTFS 目录并驱动官方原版 `claude.exe`，支持 `--include-partial-messages`（`text_delta`）逐字流式输出、`timeout_sec=0` 不限时与最高 500 轮长任务、随时中止（Job Object 清理进程树）以及带冲突检测的红绿 Unified Diff 审核与原子合入/丢弃。
 - **系统托盘与单实例唤醒** 关闭窗口后程序留在托盘。左键单击或再次启动快捷方式即可唤醒窗口。右键查看虚拟机、网络、桥接服务、额度和桌面状态，也可退出启动器。
 - **网络与出口检查** 提供端口探测、出口 IP 和国家验证、网关重启及配套服务卡片。命令数组 `*_command` 只能在 `config.local.json` 中手动编辑，界面和 HTTP API 均禁止注入命令。
 - **Claude MCP 桥接面板** 显示守护进程心跳、虚拟机登录状态、当前模型（`opus`）、五小时和每周额度，以及可选的 Opus 周额度。数据来自本地被动采集。支持按需刷新缓存（`bridge_refresh_quota`）、重置熔断器和查看会话。
@@ -50,8 +51,8 @@ v2.1.0 在修改虚拟机、网络和桥接状态前核对 `expected_snapshot_ep
 ## 架构
 
 - **前端** 位于 `frontend/`，使用 React 19、TypeScript、Vite 和 Motion。
-- **原生控件** 位于 `native/`，使用 C# 5 WinForms 承载 RDP，入口为 `ImportRdp.cs`、`NativeRdpHost.cs` 和 `Build-NativeRdp.ps1`。
-- **后端** 位于 `backend/`，核心用 Python 3.12 标准库实现 [API 契约](docs/API_CONTRACT.md)。Windows 桌面外壳可选装 `pywebview` 和 `pythonnet`。`--dev-http` 默认仅允许模拟模式，访问真实环境需显式使用 `--allow-live-http` 和临时 Bearer 令牌。
+- **原生控件** 位于 `native/`，包含基于 C# 5 WinForms 的 RDP 宿主（`ImportRdp.cs`、`NativeRdpHost.cs`、`Build-NativeRdp.ps1`）以及零外部依赖的 `AF_HYPERV` 宿主通信库与客机常驻代理（`HvSocketBridge.cs`、`Build-HvSocket.ps1`，支持 `--loopback-test` 离线联调测试）。
+- **后端** 位于 `backend/`，核心用 Python 3.12 标准库实现 [API 契约](docs/API_CONTRACT.md) 与影子同步/安检/Diff 合入引擎（`workspace_engine.py`）。Windows 桌面外壳可选装 `pywebview` 和 `pythonnet`。`--dev-http` 默认仅允许模拟模式，访问真实环境需显式使用 `--allow-live-http` 和临时 Bearer 令牌。
 - **MCP 桥接** 位于 `bridge/`，由 Python 3.12 标准库服务（`mcp_server.py`、`gate.py`、`config_loader.py`）和 Windows PowerShell 5.1 脚本（`bridge/admin/*.ps1`）组成。通过 `Install-Bridge.ps1` 一键部署，详见[安装指南](bridge/README.md)。
 - **智能体技能** 位于 `skills/claude-vm/`。[SKILL.md](skills/claude-vm/SKILL.md) 说明如何查询状态、启动任务、查看进度、等待和取消。
 
@@ -110,9 +111,27 @@ python -B -m unittest discover -s tests -v
 python -B -m unittest discover -s bridge -p "test_*.py" -v
 ```
 
+### 5. 部署 `AF_HYPERV` 工作台客机代理（可选）
+
+如需在 Studio 的「工作台」页签中直接同步本地项目并流式操控客机内的官方 `claude.exe`（不启用 SMB、WebDAV 或 RDP 盘符映射，客机无需安装 Python/Node）：
+
+```powershell
+# 1）本地编译 native/ClaudeVMHvSock.dll 与 native/ClaudeVMGuestAgent.exe
+powershell -ExecutionPolicy Bypass -File .\native\Build-HvSocket.ps1
+
+# 2）先预演，再以管理员身份注册 AF_HYPERV 服务 GUID 并经 PowerShell Direct 自动部署客机代理
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\admin\Install-WorkspaceAgent.ps1 -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\admin\Install-WorkspaceAgent.ps1
+
+# 3）无 Hyper-V 环境下离线运行原生回环协议与工作台引擎测试
+python -B -m unittest tests/test_hvsock_build_and_protocol.py tests/test_workspace_engine.py -v
+```
+
+协议帧格式、防侦测隔离边界及 `-SkipGuestDeploy` / `-Uninstall` 参数详见 [AF_HYPERV 工作台通信协议](docs/WORKSPACE_PROTOCOL.md)。
+
 ## 技术提案
 
-[RFC-0001](rfcs/0001-host-direct-edit.md) 和 [RFC-0003](rfcs/0003-l3-wireguard-snat-tcp-alignment.md) 仍为草案，尚未实施。当前方案通过 VMBus 暂存并校验任务，关闭 RDP 驱动器重定向。
+[RFC-0001](rfcs/0001-host-direct-edit.md) 和 [RFC-0003](rfcs/0003-l3-wireguard-snat-tcp-alignment.md) 仍作为架构设计文档保留。默认 MCP 桥接继续使用 VMBus 暂存校验并禁用 RDP 驱动器重定向（`fDisableCdm=1`）；新增的可选「工作台」（`backend/workspace_engine.py` + `native/HvSocketBridge.cs`）在零共享挂载前提下实现了 `AF_HYPERV` 影子同步与人工 Diff 审核合入工作流。
 
 ### [RFC-0001 虚拟机直接编辑宿主机文件](rfcs/0001-host-direct-edit.md)
 
@@ -137,6 +156,7 @@ RFC-0001 重点分析三类风险。
 
 ## 文档
 
+- [AF_HYPERV 工作台通信协议](docs/WORKSPACE_PROTOCOL.md)
 - [实验性 Hyper-V GPU 分区指南](docs/GPU_PV.md)
 - [虚拟机产物隔离导出](docs/ARTIFACT_EXPORT.md)
 - [系统架构](docs/ARCHITECTURE.md)

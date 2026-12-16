@@ -33,6 +33,7 @@ In elevated Windows PowerShell 5.1, use the active Studio profile in `config.loc
 ## Features
 
 - **Native Embedded RDP Stage**: Seamless auto-resizing Hyper-V guest desktop inside a rounded Liquid Glass viewport with native borderless fullscreen transitions (compiled locally from auditable C# source `native/NativeRdpHost.cs` — zero prebuilt binary blobs in git).
+- **AF_HYPERV Workspace Workbench (`工作台`)**: Bind local host projects directly in Studio with automatic `git worktree` / shadow-copy isolation (never mutating your dirty primary checkout directly), built-in `.git`/`.env`/`node_modules`/`.vscode` & binary filters, visual `gate.py` pre-sync airlock diagnostics (secrets/AUP/host-ID always blocked; `strict_ascii` toggleable per project), zero-TCP `AF_HYPERV` incremental SHA-256 sync into guest local NTFS, live `--include-partial-messages` (`text_delta`) streaming with unlimited long-job support (`timeout_sec=0`, `max_turns` up to `500`, instant Job Object cancellation), and colored Unified Diff review with base-hash conflict detection & atomic apply/discard.
 - **Windows System Tray & Single-Instance Wakeup**: Close the window to hide it in the tray, left-click or re-launch the shortcut to bring the existing window to the foreground, or right-click for live VM, network, bridge, quota, and desktop status or to exit the launcher.
 - **Live Network & Egress Inspector**: Real-time port probes, expected exit IP/country verification, gateway restart controls, and pluggable **Companion Service** cards (`*_command` arrays are edited manually in `config.local.json` and cannot be injected via the UI/HTTP API).
 - **Claude MCP Bridge Cockpit**: Live daemon heartbeat, guest auth state, active model badge (`opus`), rolling **5-hour / weekly** (and optional weekly Opus) quota gauges from passive local telemetry, on-demand cache refresh (`bridge_refresh_quota`), circuit breaker reset, and session overview.
@@ -50,8 +51,8 @@ RFC-0002 is implemented through PR-1 to PR-6. Bridge installs run a protected SY
 ## Architecture
 
 - **Frontend (`frontend/`)**: React 19 + TypeScript + Vite + Motion (iOS 27 Liquid Glass design system).
-- **Native Control (`native/`)**: Auditable C# 5 WinForms RDP host (`ImportRdp.cs`, `NativeRdpHost.cs`, `Build-NativeRdp.ps1`).
-- **Backend (`backend/`)**: Pure Python 3.12 stdlib core implementing [docs/API_CONTRACT.md](docs/API_CONTRACT.md) (optional `pywebview` + `pythonnet` for the Windows desktop shell; `--dev-http` defaults to `--mock` only unless `--allow-live-http` with an ephemeral Bearer token is explicitly passed).
+- **Native Control (`native/`)**: Auditable C# 5 WinForms RDP host (`ImportRdp.cs`, `NativeRdpHost.cs`, `Build-NativeRdp.ps1`) and zero-dependency `AF_HYPERV` host library + guest agent (`HvSocketBridge.cs`, `Build-HvSocket.ps1`, compiled locally via `.NET Framework 4.x csc.exe` with `--loopback-test` offline verification).
+- **Backend (`backend/`)**: Pure Python 3.12 stdlib core implementing [docs/API_CONTRACT.md](docs/API_CONTRACT.md), including the Shadow Worktree filtered sync & diff/apply engine (`workspace_engine.py`) and optional `pywebview` + `pythonnet` Windows desktop shell (`--dev-http` defaults to `--mock` only unless `--allow-live-http` with an ephemeral Bearer token is explicitly passed).
 - **MCP Bridge (`bridge/`)**: Pure Python 3.12 stdlib MCP server (`mcp_server.py`, `gate.py`, `config_loader.py`) + Windows PowerShell 5.1 VMBus daemon & guest runners (`bridge/admin/*.ps1`) with one-command deployment (`Install-Bridge.ps1`) — see [bridge/README.md](bridge/README.md).
 - **Agent Skill (`skills/claude-vm/`)**: Reusable [SKILL.md](skills/claude-vm/SKILL.md) instructions for AI coding agents calling the `claude-vm` MCP bridge (status, launch, monitor, wait and cancel).
 
@@ -110,9 +111,28 @@ Follow [bridge/README.md](bridge/README.md) to deploy the isolated VMBus MCP bri
 python -B -m unittest discover -s bridge -p "test_*.py" -v
 ```
 
+### 5. Deploy the `AF_HYPERV` Workspace Workbench Agent (Optional)
+
+To run local host projects directly from Studio's **Workspace (`工作台`)** tab over zero-TCP `AF_HYPERV` sockets (without SMB/WebDAV/RDP drive mapping):
+
+```powershell
+# 1) Compile native/ClaudeVMHvSock.dll and native/ClaudeVMGuestAgent.exe locally
+powershell -ExecutionPolicy Bypass -File .\native\Build-HvSocket.ps1
+
+# 2) Preview deployment, then run as Administrator to register the AF_HYPERV GUID
+#    and deploy the ~70 KB zero-dependency agent into the guest over PowerShell Direct
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\admin\Install-WorkspaceAgent.ps1 -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\admin\Install-WorkspaceAgent.ps1
+
+# 3) Run offline native loopback & workspace engine tests (no Hyper-V required)
+python -B -m unittest tests/test_hvsock_build_and_protocol.py tests/test_workspace_engine.py -v
+```
+
+See [docs/WORKSPACE_PROTOCOL.md](docs/WORKSPACE_PROTOCOL.md) for framing, security/anti-detection guarantees, and `-SkipGuestDeploy` / `-Uninstall` flags.
+
 ## RFCs
 
-[RFC-0001](rfcs/0001-host-direct-edit.md) and [RFC-0003](rfcs/0003-l3-wireguard-snat-tcp-alignment.md) are Draft / Not Implemented. The host filesystem boundary uses staged and validated VMBus jobs with RDP drive redirection disabled.
+[RFC-0001](rfcs/0001-host-direct-edit.md) and [RFC-0003](rfcs/0003-l3-wireguard-snat-tcp-alignment.md) remain design RFCs. The default MCP bridge uses staged VMBus jobs with RDP drive redirection (`fDisableCdm=1`) disabled; the opt-in **Workspace Workbench** (`backend/workspace_engine.py` + `native/HvSocketBridge.cs`) implements an isolated `AF_HYPERV` shadow-sync + diff-approval workflow without SMB/WebDAV or guest OS mounts.
 
 ### [RFC-0001: Direct Host File Editing from Inside the VM](rfcs/0001-host-direct-edit.md)
 
@@ -136,6 +156,7 @@ Read the full specification, threat model, and mandatory prototype guardrails in
 
 ## Documentation
 
+- [AF_HYPERV Workspace Protocol](docs/WORKSPACE_PROTOCOL.md)
 - [Experimental Hyper-V GPU-PV Guide](docs/GPU_PV.md)
 - [Quarantined Guest Artifact Export](docs/ARTIFACT_EXPORT.md)
 - [System Architecture](docs/ARCHITECTURE.md)

@@ -28,8 +28,11 @@ from backend.live_backend import LiveBackend
 from backend.mock_backend import MockBackend
 from backend.workspace_engine import (
     ENV_LOOPBACK,
+    EVENT_RING_MAX,
     MAX_FILE_BYTES,
+    LoopbackFramingClient,
     WorkspaceEngine,
+    _RunRecord,
     validate_host_dir,
     validate_workspace_rel_path,
 )
@@ -279,10 +282,28 @@ class LocalMockAgentServer:
             "type": "run_event",
             "run_id": run_id,
             "seq": 4,
+            "kind": "text_delta",
+            "title": "delta",
+            "text": "Refactored greeting ",
+            "meta": {},
+        })
+        _send_frame(conn, {
+            "type": "run_event",
+            "run_id": run_id,
+            "seq": 5,
+            "kind": "text_delta",
+            "title": "delta",
+            "text": "and added helper module.",
+            "meta": {},
+        })
+        _send_frame(conn, {
+            "type": "run_event",
+            "run_id": run_id,
+            "seq": 6,
             "kind": "text",
             "title": "Assistant",
             "text": "Refactored greeting and added helper module.",
-            "meta": {},
+            "meta": {"from_final": True},
         })
 
         files = self.guest_files.setdefault(slug, {})
@@ -633,9 +654,18 @@ class WorkspaceEngineUnitTests(unittest.TestCase):
             # Pre-populate a stale file on guest to verify sync_delete!
             server.guest_files["wire-demo"] = {"stale.txt": b"old stuff\n"}
 
-            started = engine.start_run(project["id"], "Improve greet and add helper", model="sonnet", effort="high")
+            started = engine.start_run(
+                project["id"],
+                "Improve greet and add helper",
+                model="sonnet",
+                effort="high",
+                max_turns=500,
+                timeout_sec=0,
+            )
             run, events = self._wait_terminal(engine, started["run"]["run_id"])
             self.assertEqual(run["status"], "completed", run)
+            self.assertEqual(server.last_run_start["max_turns"], 500)
+            self.assertEqual(server.last_run_start["timeout_sec"], 0)
             self.assertEqual(run["synced_count"], 2)  # app.py + obsolete.txt
             self.assertEqual(run["pending_diff_count"], 3)  # app.py modified, src/helper.py added (via file_get!), obsolete.txt deleted
             self.assertTrue(run["session_id"])
@@ -644,7 +674,12 @@ class WorkspaceEngineUnitTests(unittest.TestCase):
             self.assertIn("sync", kinds)
             self.assertIn("tool_use", kinds)
             self.assertIn("tool_result", kinds)
+            self.assertIn("text_delta", kinds)
             self.assertIn("text", kinds)
+            self.assertEqual(
+                "".join(e["text"] for e in events if e["kind"] == "text_delta"),
+                "Refactored greeting and added helper module.",
+            )
             self.assertEqual(kinds[-1], "done")
 
             # Verify file_get was used to hydrate content_omitted entry
@@ -855,6 +890,83 @@ class WorkspaceEngineUnitTests(unittest.TestCase):
             eng.start_run(explicit_bad["id"], "Check clean.py")
         self.assertEqual(blocked.exception.code, "WORKSPACE_GATE_BLOCKED")
 
+    def test_loopback_split_header_mid_frame_and_long_run_ring_compaction(self):
+        # 1. Split 4-byte header + delayed body across idle poll timeout must NEVER desync or truncate
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+        self.addCleanup(srv.close)
+
+        payload_obj = {"type": "run_done", "status": "ok", "body": "x" * 65536}
+        raw = json.dumps(payload_obj).encode("utf-8")
+        frame_bytes = struct.pack(">I", len(raw)) + raw
+        allow_send = Event()
+
+        def sender():
+            conn, _ = srv.accept()
+            try:
+                allow_send.wait(timeout=3.0)
+                # Send first 2 header bytes, sleep LONGER than client's 0.08s idle poll timeout, then send rest
+                conn.sendall(frame_bytes[:2])
+                time.sleep(0.22)
+                conn.sendall(frame_bytes[2:4])
+                time.sleep(0.15)
+                conn.sendall(frame_bytes[4:32768])
+                time.sleep(0.15)
+                conn.sendall(frame_bytes[32768:])
+                # Wait briefly before closing so client finishes reading cleanly
+                time.sleep(0.2)
+            finally:
+                conn.close()
+
+        t = Thread(target=sender, daemon=True)
+        t.start()
+        client = LoopbackFramingClient("127.0.0.1", port, connect_timeout=2.0)
+        self.addCleanup(client.close)
+        # Idle poll returns None without consuming any bytes
+        self.assertIsNone(client.read_frame(timeout=0.08))
+        # Now trigger split-header + split-body frame; 0.08s idle timeout must NOT cut off mid-frame!
+        allow_send.set()
+        received = None
+        deadline = time.monotonic() + 5.0
+        while received is None and time.monotonic() < deadline:
+            received = client.read_frame(timeout=0.08)
+        self.assertEqual(received, payload_obj)
+        t.join(timeout=2.0)
+
+        # 2. >10,000-token run compacts finalized text_delta tokens while preserving all tool/status/final events
+        rec = _RunRecord({"run_id": "run_long_test"})
+        rec.append_event("status", "Connecting", "Connected")
+        rec.append_event("sync", "Incremental Sync", "Synced 10 files")
+        for turn in range(25):
+            rec.append_event("tool_use", "Read", f"Reading file_{turn}.py", meta={"name": "Read"})
+            rec.append_event("tool_result", "Read", f"Contents {turn}", meta={"name": "Read"})
+            for tok in range(450):
+                rec.append_event("text_delta", "delta", f"t{tok} ")
+            rec.append_event("text", "Assistant", f"Completed turn {turn}", meta={"from_final": True})
+        # Add live in-progress streaming deltas after the last finalized turn
+        for tok in range(5):
+            rec.append_event("text_delta", "delta", f"live{tok} ")
+
+        # Total appended > 11,300 > EVENT_RING_MAX (10,000)
+        self.assertGreater(rec.next_seq - 1, EVENT_RING_MAX)
+        self.assertLessEqual(len(rec.events), EVENT_RING_MAX)
+
+        events = list(rec.events)
+        seqs = [ev["seq"] for ev in events]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(len(seqs), len(set(seqs)))
+        # All non-delta history (status, sync, 25 tool_use, 25 tool_result, 25 final text) preserved intact!
+        self.assertEqual(sum(1 for ev in events if ev["kind"] == "status"), 1)
+        self.assertEqual(sum(1 for ev in events if ev["kind"] == "sync"), 1)
+        self.assertEqual(sum(1 for ev in events if ev["kind"] == "tool_use"), 25)
+        self.assertEqual(sum(1 for ev in events if ev["kind"] == "tool_result"), 25)
+        self.assertEqual(sum(1 for ev in events if ev["kind"] == "text"), 25)
+        # Live in-progress deltas after the final turn remain intact!
+        live_deltas = [ev["text"] for ev in events if ev["kind"] == "text_delta"]
+        self.assertEqual(live_deltas[-5:], [f"live{tok} " for tok in range(5)])
+
 
 class WorkspaceApiAndHttpTests(unittest.TestCase):
     def setUp(self):
@@ -920,16 +1032,49 @@ class WorkspaceApiAndHttpTests(unittest.TestCase):
             "effort": "medium",
             "allow_bash": False,
             "resume_mode": "new",
+            "max_turns": 500,
+            "timeout_sec": 0,
         }))
         run_id = run_resp["run"]["run_id"]
         deadline = time.monotonic() + 5.0
+        collected_events: list[dict] = []
+        seq = 0
         while time.monotonic() < deadline:
-            polled = self.success(self.api.workspace_poll({"run_id": run_id}))
+            polled = self.success(self.api.workspace_poll({"run_id": run_id, "after_seq": seq}))
+            if polled["events"]:
+                collected_events.extend(polled["events"])
+                seq = collected_events[-1]["seq"]
             if polled["run"]["status"] == "completed":
                 break
             time.sleep(0.02)
         self.assertEqual(polled["run"]["status"], "completed")
         self.assertGreaterEqual(polled["run"]["pending_diff_count"], 1)
+        deltas = [ev for ev in collected_events if ev["kind"] == "text_delta"]
+        finals = [ev for ev in collected_events if ev["kind"] == "text"]
+        self.assertGreaterEqual(len(deltas), 2)
+        self.assertEqual(len(finals), 1)
+        self.assertTrue(finals[0].get("meta", {}).get("from_final"))
+        self.assertEqual("".join(ev["text"] for ev in deltas), finals[0]["text"])
+
+        # Validate v2.2.0 max_turns (1..500) and timeout_sec (0 or 30..86400) bounds
+        for bad_opts in (
+            {"max_turns": 0},
+            {"max_turns": 501},
+            {"max_turns": True},
+            {"timeout_sec": -1},
+            {"timeout_sec": 10},
+            {"timeout_sec": 29},
+            {"timeout_sec": 86401},
+            {"timeout_sec": False},
+        ):
+            with self.subTest(bad_opts=bad_opts):
+                self.error(self.api.workspace_run({"project_id": pid, "prompt": "Check", **bad_opts}), "INVALID_PAYLOAD")
+
+        # Verify v2.2.0 vm snapshot fields and 11-check IsolationAudit coexist cleanly
+        self.assertIn("gpu_partition", snap["vm"])
+        self.assertIn("memory_startup_mb", snap["vm"])
+        audit = self.success(self.api.studio_run_audit({"profile_id": "default", "catalog_revision": 0}))
+        self.assertEqual(len(audit["checks"]), 11)
 
         diff = self.success(self.api.workspace_diff({"project_id": pid}))
         self.assertEqual(len(diff["files"]), 1)
@@ -1126,6 +1271,8 @@ class RealGuestAgentIntegrationTests(unittest.TestCase):
             "p = pathlib.Path('main.py')\n"
             "p.write_text(\"print('after-real-agent')\\n\", encoding='utf-8')\n"
             "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': '11111111-1111-4111-8111-111111111111'}), flush=True)\n"
+            "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Updated '}}}), flush=True)\n"
+            "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'main.py'}}}), flush=True)\n"
             "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Updated main.py'}]}}), flush=True)\n"
             "print(json.dumps({'type': 'result', 'subtype': 'success', 'session_id': '11111111-1111-4111-8111-111111111111', 'result': 'Done'}), flush=True)\n",
             encoding="utf-8",
@@ -1179,15 +1326,22 @@ class RealGuestAgentIntegrationTests(unittest.TestCase):
             self.assertTrue(listing["agent_built"])
             self.assertTrue(listing["agent_reachable"])
             proj = engine.bind_project(str(host_proj), slug="real-agent")["project"]
-            run_id = engine.start_run(proj["id"], "Update main.py")["run"]["run_id"]
+            run_id = engine.start_run(proj["id"], "Update main.py", max_turns=500, timeout_sec=0)["run"]["run_id"]
             end = time.monotonic() + 10.0
+            real_events: list[dict] = []
+            seq = 0
             while time.monotonic() < end:
-                polled = engine.poll_run(run_id)
+                polled = engine.poll_run(run_id, after_seq=seq)
+                if polled["events"]:
+                    real_events.extend(polled["events"])
+                    seq = real_events[-1]["seq"]
                 if polled["run"]["status"] in ("completed", "failed", "cancelled"):
                     break
                 time.sleep(0.05)
             self.assertEqual(polled["run"]["status"], "completed", polled)
             self.assertEqual(polled["run"]["session_id"], "11111111-1111-4111-8111-111111111111")
+            delta_text = "".join(ev["text"] for ev in real_events if ev["kind"] == "text_delta")
+            self.assertEqual(delta_text, "Updated main.py")
             diff = engine.get_diff(proj["id"])
             self.assertEqual([f["path"] for f in diff["files"]], ["main.py"])
             applied = engine.apply_changes(proj["id"], ["main.py"])

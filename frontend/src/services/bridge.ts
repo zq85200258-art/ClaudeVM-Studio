@@ -737,6 +737,38 @@ function buildMockDiffFiles(): WorkspaceDiffFile[] {
   }));
 }
 
+/**
+ * v2.2.0 `--include-partial-messages` simulation: each assistant `text` step is
+ * streamed as small `text_delta` chunks (split on code points, so surrogate
+ * pairs never break) followed by the finalized block flagged `from_final`.
+ * Later steps are shifted so the stream never interleaves with other events.
+ */
+function expandTextDeltas(steps: MockScriptStep[]): MockScriptStep[] {
+  const out: MockScriptStep[] = [];
+  let shift = 0;
+  for (const step of steps) {
+    const at = step.at + shift;
+    if (step.kind !== 'text' || !step.text) {
+      out.push({ ...step, at });
+      continue;
+    }
+    const points = Array.from(step.text);
+    let cursor = 0;
+    let t = at;
+    let index = 0;
+    while (cursor < points.length) {
+      const size = 3 + ((index * 7) % 6);
+      out.push({ at: t, kind: 'text_delta', title: 'delta', text: points.slice(cursor, cursor + size).join(''), meta: {} });
+      cursor += size;
+      t += 38;
+      index += 1;
+    }
+    out.push({ ...step, at: t + 60, meta: { ...step.meta, from_final: true } });
+    shift += t + 60 - at;
+  }
+  return out;
+}
+
 class MockWorkspaceSim {
   private projects: WorkspaceProject[] = [];
   private demoProjectId = 'ws-claudevm-demo';
@@ -885,6 +917,15 @@ class MockWorkspaceSim {
           );
         }
         const model = payload.model === 'sonnet' ? 'sonnet' : 'opus';
+        const timeoutSec = payload.timeout_sec === undefined ? 0 : payload.timeout_sec;
+        if (typeof timeoutSec !== 'number' || !Number.isInteger(timeoutSec)
+          || (timeoutSec !== 0 && (timeoutSec < 30 || timeoutSec > 86_400))) {
+          return fail('INVALID_PAYLOAD', 'timeout_sec 须为 0（不限时）或 30–86400 秒');
+        }
+        const maxTurns = payload.max_turns === undefined ? 15 : payload.max_turns;
+        if (typeof maxTurns !== 'number' || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 500) {
+          return fail('INVALID_PAYLOAD', 'max_turns 须在 1–500 之间');
+        }
         const effort = typeof payload.effort === 'string' && EFFORTS.includes(payload.effort) ? payload.effort : 'auto';
         const resume = payload.resume_mode !== 'new' && Boolean(project.last_session_id);
         const sessionId = resume && project.last_session_id ? project.last_session_id : mockUuid();
@@ -907,6 +948,8 @@ class MockWorkspaceSim {
           resume,
           sessionId,
           allowBash: payload.allow_bash === true,
+          timeoutSec,
+          maxTurns,
         });
         const record: MockRunRecord = {
           run, startedMs: Date.now(), script, cursor: 0, events: [],
@@ -1066,7 +1109,15 @@ class MockWorkspaceSim {
     project: WorkspaceProject,
     scan: WorkspaceScanResult,
     prompt: string,
-    opts: { model: string; effort: string; resume: boolean; sessionId: string; allowBash: boolean }
+    opts: {
+      model: string;
+      effort: string;
+      resume: boolean;
+      sessionId: string;
+      allowBash: boolean;
+      timeoutSec: number;
+      maxTurns: number;
+    }
   ): MockScriptStep[] {
     const kb = Math.max(1, Math.round(scan.total_bytes / 1024));
     const changed = Math.min(scan.synced_candidates, 7);
@@ -1081,7 +1132,7 @@ class MockWorkspaceSim {
       },
       {
         at: 1750, kind: 'status', title: '启动 Claude Code',
-        text: `claude -p --model ${opts.model} --effort ${opts.effort} ${opts.resume ? `--resume ${opts.sessionId.slice(0, 8)}…` : '（新会话）'}`,
+        text: `claude -p --model ${opts.model} --effort ${opts.effort} --max-turns ${opts.maxTurns} --include-partial-messages ${opts.resume ? `--resume ${opts.sessionId.slice(0, 8)}…` : '（新会话）'} · ${opts.timeoutSec === 0 ? '不限时长任务' : `时长上限 ${Math.round(opts.timeoutSec / 60)} 分钟`}`,
         meta: { session_id: opts.sessionId },
       },
       { at: 2400, kind: 'text', title: 'Claude', text: `收到任务：「${brief}」\n我先阅读项目结构和相关工具函数，定位需要修改的位置。` },
@@ -1130,7 +1181,7 @@ class MockWorkspaceSim {
       { at: at + 2100, kind: 'sync', title: '回传产物', text: '已从客机拉回 4 个变更文件，生成 Diff 审核清单（宿主机文件尚未改动）。', meta: { phase: 'collected' } },
       { at: at + 2400, kind: 'done', title: '任务完成', text: '', meta: { status: 'completed', pending_diff_count: 4 } },
     );
-    return steps;
+    return expandTextDeltas(steps);
   }
 
   private push(record: MockRunRecord, kind: WorkspaceStreamEvent['kind'], title: string, text: string, meta?: Record<string, unknown>) {

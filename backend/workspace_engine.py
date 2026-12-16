@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shutil
 import socket
 import stat
@@ -58,12 +59,16 @@ MAX_SCAN_FILES = 10_000
 MAX_VIOLATIONS_PER_FILE = 8
 MAX_VIOLATIONS_TOTAL = 200
 MAX_PROMPT_BYTES = 256 * 1024
-EVENT_RING_MAX = 2000
+MAX_TURNS_LIMIT = 500
+MIN_TIMEOUT_SEC = 30
+MAX_TIMEOUT_SEC = 86400
+MID_FRAME_TIMEOUT_SEC = 60.0
+EVENT_RING_MAX = 10_000
 RUN_HISTORY_MAX = 32
 
 VALID_MODELS = frozenset({"opus", "sonnet"})
 VALID_RESUME_MODES = frozenset({"auto", "new"})
-VALID_EVENT_KINDS = frozenset({"status", "sync", "text", "tool_use", "tool_result", "stderr", "done"})
+VALID_EVENT_KINDS = frozenset({"status", "sync", "text", "text_delta", "tool_use", "tool_result", "stderr", "done"})
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$", re.ASCII)
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$", re.ASCII)
 INVALID_WIN_PART_RE = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
@@ -685,6 +690,10 @@ class LoopbackFramingClient:
                 "WORKSPACE_TRANSPORT_UNAVAILABLE",
                 f"Loopback workspace agent is unreachable on 127.0.0.1:{port} ({exc}).",
             ) from None
+        with suppress(OSError):
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        with suppress(OSError):
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._send_lock = Lock()
         self._closed = False
 
@@ -711,12 +720,19 @@ class LoopbackFramingClient:
         return bytes(buf)
 
     def read_frame(self, timeout: float = 5.0) -> dict[str, Any] | None:
-        self._sock.settimeout(timeout)
+        # Wait for readability before consuming any header bytes so an idle poll timeout
+        # never discards a partial 4-byte length prefix or cuts off a large in-flight frame.
+        try:
+            readable, _, _ = select.select([self._sock], [], [], max(0.0, float(timeout)))
+        except (OSError, ValueError) as exc:
+            raise BackendError("WORKSPACE_TRANSPORT_UNAVAILABLE", f"Connection lost: {exc}") from None
+        if not readable:
+            return None
+
+        self._sock.settimeout(MID_FRAME_TIMEOUT_SEC)
         try:
             header = self._recv_exact(4)
-        except TimeoutError:
-            return None
-        except (OSError, EOFError) as exc:
+        except (TimeoutError, OSError, EOFError) as exc:
             raise BackendError("WORKSPACE_TRANSPORT_UNAVAILABLE", f"Connection lost: {exc}") from None
         (frame_len,) = struct.unpack(">I", header)
         if frame_len == 0 or frame_len > MAX_FRAME_BYTES:
@@ -837,14 +853,55 @@ class HvSockFramingClient:
 
 
 class _RunRecord:
-    def __init__(self, state: dict[str, Any], *, profile_scope: str = "default"):
+    def __init__(
+        self,
+        state: dict[str, Any],
+        *,
+        profile_scope: str = "default",
+        max_events: int = EVENT_RING_MAX,
+    ):
         self.state: dict[str, Any] = state
         self.profile_scope: str = profile_scope
-        self.events: deque[dict[str, Any]] = deque(maxlen=EVENT_RING_MAX)
+        self.max_events: int = max(1, int(max_events))
+        self.events: deque[dict[str, Any]] = deque()
         self.next_seq: int = 1
         self.cancel_event = Event()
         self.transport: Any = None
         self.thread: Thread | None = None
+
+    def _compact(self) -> None:
+        if len(self.events) < self.max_events:
+            return
+        # 1. Drop superseded text_delta entries strictly preceding the latest finalized text block.
+        last_final_seq = 0
+        for ev in reversed(self.events):
+            if ev["kind"] == "text" and (ev.get("meta") or {}).get("from_final"):
+                last_final_seq = ev["seq"]
+                break
+        if last_final_seq > 0:
+            self.events = deque(
+                ev for ev in self.events
+                if not (ev["kind"] == "text_delta" and ev["seq"] < last_final_seq)
+            )
+            if len(self.events) < self.max_events:
+                return
+        # 2. If still full (e.g. a single huge turn > max_events tokens), evict oldest text_delta
+        #    before evicting status/sync/tool_use/tool_result/final text history.
+        to_drop = len(self.events) - self.max_events + 1
+        if to_drop > 0 and any(ev["kind"] == "text_delta" for ev in self.events):
+            kept: deque[dict[str, Any]] = deque()
+            dropped = 0
+            for ev in self.events:
+                if ev["kind"] == "text_delta" and dropped < to_drop:
+                    dropped += 1
+                    continue
+                kept.append(ev)
+            self.events = kept
+            if len(self.events) < self.max_events:
+                return
+        # 3. Hard ceiling fallback
+        while len(self.events) >= self.max_events:
+            self.events.popleft()
 
     def append_event(self, kind: str, title: str, text: str, meta: dict[str, Any] | None = None, ts: str | None = None) -> dict[str, Any]:
         safe_kind = kind if kind in VALID_EVENT_KINDS else "text"
@@ -858,6 +915,8 @@ class _RunRecord:
         if meta:
             event["meta"] = deepcopy(meta)
         self.next_seq += 1
+        if len(self.events) >= self.max_events:
+            self._compact()
         self.events.append(event)
         return event
 
@@ -1655,7 +1714,7 @@ class WorkspaceEngine:
         allow_bash: bool = False,
         resume_mode: str = "auto",
         max_turns: int = 15,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
     ) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt.strip():
             raise BackendError("INVALID_PAYLOAD", "Prompt must be a non-empty string.")
@@ -1669,10 +1728,13 @@ class WorkspaceEngine:
             raise BackendError("INVALID_PAYLOAD", f"resume_mode must be one of {sorted(VALID_RESUME_MODES)}.")
         if type(allow_bash) is not bool:
             raise BackendError("INVALID_PAYLOAD", "allow_bash must be a boolean.")
-        if type(max_turns) is not int or not (1 <= max_turns <= 100):
-            raise BackendError("INVALID_PAYLOAD", "max_turns must be an integer between 1 and 100.")
-        if type(timeout_sec) is not int or not (10 <= timeout_sec <= 3600):
-            raise BackendError("INVALID_PAYLOAD", "timeout_sec must be an integer between 10 and 3600.")
+        if type(max_turns) is not int or not (1 <= max_turns <= MAX_TURNS_LIMIT):
+            raise BackendError("INVALID_PAYLOAD", f"max_turns must be an integer between 1 and {MAX_TURNS_LIMIT}.")
+        if type(timeout_sec) is not int or (timeout_sec != 0 and not (MIN_TIMEOUT_SEC <= timeout_sec <= MAX_TIMEOUT_SEC)):
+            raise BackendError(
+                "INVALID_PAYLOAD",
+                f"timeout_sec must be 0 (unlimited) or an integer between {MIN_TIMEOUT_SEC} and {MAX_TIMEOUT_SEC}.",
+            )
 
         profile_scope = self._current_profile_scope()
         with self._lock:
@@ -2135,7 +2197,7 @@ class WorkspaceEngine:
                 "timeout_sec": timeout_sec,
             })
 
-            deadline = monotonic() + timeout_sec + 30.0
+            deadline = (monotonic() + timeout_sec + 30.0) if timeout_sec > 0 else None
             cancel_sent = False
             while True:
                 if record.cancel_event.is_set() and not cancel_sent:
@@ -2143,14 +2205,18 @@ class WorkspaceEngine:
                     with suppress(Exception):
                         transport.send_frame({"type": "run_cancel", "id": uuid4().hex, "run_id": run_id})
 
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    with suppress(Exception):
-                        transport.send_frame({"type": "run_cancel", "id": uuid4().hex, "run_id": run_id})
-                    self._finish_run(record, status="failed", error="Workspace run exceeded hard wall-clock timeout.")
-                    return
+                if deadline is not None:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        with suppress(Exception):
+                            transport.send_frame({"type": "run_cancel", "id": uuid4().hex, "run_id": run_id})
+                        self._finish_run(record, status="failed", error="Workspace run exceeded hard wall-clock timeout.")
+                        return
+                    read_timeout = min(0.5, remaining)
+                else:
+                    read_timeout = 0.5
 
-                frame = transport.read_frame(timeout=min(0.5, remaining))
+                frame = transport.read_frame(timeout=read_timeout)
                 if frame is None:
                     continue
 
@@ -2339,11 +2405,24 @@ class WorkspaceEngine:
                 self._finish_run(record, status="cancelled", summary_text="Mock run cancelled before completion.")
                 return
 
+            summary_chunks = (
+                f"Completed simulated analysis for '{short_prompt}'. ",
+                f"Staged {len(changed_items)} file change(s) ",
+                "for review before applying to host.",
+            )
+            for idx, chunk in enumerate(summary_chunks):
+                with self._lock:
+                    record.append_event("text_delta", "Assistant", chunk, meta={"index": idx})
+                if pause(0.35):
+                    self._finish_run(record, status="cancelled", summary_text="Mock run cancelled during streaming.")
+                    return
+
             with self._lock:
                 record.append_event(
                     "text",
                     "Assistant",
-                    f"Completed simulated analysis for '{short_prompt}'. Staged {len(changed_items)} file change(s) for review before applying to host.",
+                    "".join(summary_chunks),
+                    meta={"from_final": True},
                 )
 
             staged_files, staged_blobs = self._stage_changed_items(changed_items, base_manifest)

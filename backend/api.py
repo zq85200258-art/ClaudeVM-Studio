@@ -7,7 +7,15 @@ from math import isfinite
 
 from .common import BackendError, iso_utc
 from .config_store import EFFORT_LEVELS, MAX_REVISION, identifier, nonempty, profile_id
-from .workspace_engine import PROJECT_ID_RE, RUN_ID_RE, VALID_MODELS, VALID_RESUME_MODES
+from .workspace_engine import (
+    MAX_TIMEOUT_SEC,
+    MAX_TURNS_LIMIT,
+    MIN_TIMEOUT_SEC,
+    PROJECT_ID_RE,
+    RUN_ID_RE,
+    VALID_MODELS,
+    VALID_RESUME_MODES,
+)
 
 AUDIT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$", re.ASCII)
 
@@ -413,9 +421,13 @@ class BackendAPI:
         if "resume_mode" in payload and payload["resume_mode"] is not None:
             options["resume_mode"] = _field(payload, "resume_mode", _one_of(*VALID_RESUME_MODES))
         if "max_turns" in payload and payload["max_turns"] is not None:
-            options["max_turns"] = _field(payload, "max_turns", lambda v: type(v) is int and 1 <= v <= 100)
+            options["max_turns"] = _field(payload, "max_turns", lambda v: type(v) is int and 1 <= v <= MAX_TURNS_LIMIT)
         if "timeout_sec" in payload and payload["timeout_sec"] is not None:
-            options["timeout_sec"] = _field(payload, "timeout_sec", lambda v: type(v) is int and 10 <= v <= 3600)
+            options["timeout_sec"] = _field(
+                payload,
+                "timeout_sec",
+                lambda v: type(v) is int and (v == 0 or MIN_TIMEOUT_SEC <= v <= MAX_TIMEOUT_SEC),
+            )
         epoch = _optional_epoch(payload)
         if epoch is not None:
             options["expected_snapshot_epoch"] = epoch

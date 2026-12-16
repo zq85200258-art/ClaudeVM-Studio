@@ -540,7 +540,20 @@ export interface WorkspaceRunResult {
   run: WorkspaceRunState;
 }
 
-export type WorkspaceEventKind = 'status' | 'sync' | 'text' | 'tool_use' | 'tool_result' | 'stderr' | 'done';
+export type WorkspaceEventKind =
+  | 'status'
+  | 'sync'
+  | 'text'
+  | 'text_delta'
+  | 'tool_use'
+  | 'tool_result'
+  | 'stderr'
+  | 'done';
+
+/** v2.2.0 long-job limits: `timeout_sec = 0` means unlimited; otherwise 30..86400. */
+export const WORKSPACE_TIMEOUT_OPTIONS = [0, 600, 1800] as const;
+export const WORKSPACE_MAX_TURNS_OPTIONS = [15, 50, 200, 500] as const;
+export const WORKSPACE_MAX_TURNS_LIMIT = 500;
 
 export interface WorkspaceStreamEvent {
   seq: number;
