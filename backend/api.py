@@ -7,6 +7,16 @@ from math import isfinite
 
 from .common import BackendError, iso_utc
 from .config_store import EFFORT_LEVELS, MAX_REVISION, identifier, nonempty, profile_id
+from .tray import validate_appearance_patch
+from .workspace_engine import (
+    MAX_TIMEOUT_SEC,
+    MAX_TURNS_LIMIT,
+    MIN_TIMEOUT_SEC,
+    PROJECT_ID_RE,
+    RUN_ID_RE,
+    VALID_MODELS,
+    VALID_RESUME_MODES,
+)
 
 AUDIT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$", re.ASCII)
 
@@ -15,13 +25,28 @@ def _valid_audit_id(value):
     return isinstance(value, str) and AUDIT_ID_RE.fullmatch(value) is not None
 
 
+def _valid_project_id(value):
+    return isinstance(value, str) and PROJECT_ID_RE.fullmatch(value) is not None
+
+
+def _valid_run_id(value):
+    return isinstance(value, str) and RUN_ID_RE.fullmatch(value) is not None
+
+
+def _string_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 ACTIONS = frozenset({
-    "validate_config", "save_config", "vm_connect", "vm_disconnect", "vm_power",
+    "validate_config", "save_config", "ui_set_appearance", "vm_connect", "vm_disconnect", "vm_power",
     "vm_apply_compute_preset", "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
     "network_verify", "network_restart_gateway", "service_action", "bridge_reset_breaker",
     "studio_run_audit", "studio_cancel_audit",
     "profile_list", "profile_create", "profile_update", "profile_remove", "switch_profile",
     "bridge_reset_session", "bridge_restart_daemon", "bridge_update_plan_settings", "bridge_refresh_quota",
+    "workspace_list", "workspace_browse_dir", "workspace_bind", "workspace_update", "workspace_unbind",
+    "workspace_scan", "workspace_run", "workspace_poll", "workspace_cancel",
+    "workspace_diff", "workspace_apply", "workspace_discard",
 })
 
 
@@ -122,6 +147,11 @@ class BackendAPI:
     @endpoint
     def save_config(self, payload: dict | None = None):
         return self._backend.save_config(payload)
+
+    @endpoint
+    def ui_set_appearance(self, payload: dict | None = None):
+        patch = validate_appearance_patch(payload)
+        return self._backend.set_ui_appearance(patch)
 
     @endpoint
     def vm_connect(self, payload: dict | None = None):
@@ -326,3 +356,136 @@ class BackendAPI:
         if effort is None:
             return self._backend.bridge_update_plan_settings(plan, **options)
         return self._backend.bridge_update_plan_settings(plan, effort=effort, effort_revision=revision, **options)
+
+    @endpoint
+    def workspace_list(self, payload: dict | None = None):
+        return self._backend.workspace_list()
+
+    @endpoint
+    def workspace_browse_dir(self, payload: dict | None = None):
+        return self._backend.workspace_browse_dir()
+
+    @endpoint
+    def workspace_bind(self, payload: dict | None = None):
+        host_path = _field(payload, "host_path", nonempty)
+        options = {}
+        if "name" in payload and payload["name"] not in (None, ""):
+            options["name"] = _field(payload, "name", nonempty)
+        if "slug" in payload and payload["slug"] not in (None, ""):
+            options["slug"] = _field(payload, "slug", nonempty)
+        if "strict_ascii" in payload and payload["strict_ascii"] is not None:
+            options["strict_ascii"] = _field(payload, "strict_ascii", _bool)
+        if "ignore_patterns" in payload and payload["ignore_patterns"] is not None:
+            options["ignore_patterns"] = _field(payload, "ignore_patterns", _string_list)
+        epoch = _optional_epoch(payload)
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
+        return self._backend.workspace_bind(host_path, **options)
+
+    @endpoint
+    def workspace_update(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        options = {}
+        if "strict_ascii" in payload and payload["strict_ascii"] is not None:
+            options["strict_ascii"] = _field(payload, "strict_ascii", _bool)
+        if "ignore_patterns" in payload and payload["ignore_patterns"] is not None:
+            options["ignore_patterns"] = _field(payload, "ignore_patterns", _string_list)
+        if "name" in payload and payload["name"] is not None:
+            options["name"] = _field(payload, "name", nonempty)
+        epoch = _optional_epoch(payload)
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
+        return self._backend.workspace_update(project_id, **options)
+
+    @endpoint
+    def workspace_unbind(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.workspace_unbind(project_id)
+        return self._backend.workspace_unbind(project_id, expected_snapshot_epoch=epoch)
+
+    @endpoint
+    def workspace_scan(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.workspace_scan(project_id)
+        return self._backend.workspace_scan(project_id, expected_snapshot_epoch=epoch)
+
+    @endpoint
+    def workspace_run(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        prompt = _field(payload, "prompt", lambda v: isinstance(v, str) and bool(v.strip()))
+        options = {}
+        if "model" in payload and payload["model"] is not None:
+            options["model"] = _field(payload, "model", _one_of(*VALID_MODELS))
+        if "effort" in payload and payload["effort"] is not None:
+            options["effort"] = _field(payload, "effort", _one_of(*EFFORT_LEVELS))
+        if "allow_bash" in payload and payload["allow_bash"] is not None:
+            options["allow_bash"] = _field(payload, "allow_bash", _bool)
+        if "resume_mode" in payload and payload["resume_mode"] is not None:
+            options["resume_mode"] = _field(payload, "resume_mode", _one_of(*VALID_RESUME_MODES))
+        if "max_turns" in payload and payload["max_turns"] is not None:
+            options["max_turns"] = _field(payload, "max_turns", lambda v: type(v) is int and 1 <= v <= MAX_TURNS_LIMIT)
+        if "timeout_sec" in payload and payload["timeout_sec"] is not None:
+            options["timeout_sec"] = _field(
+                payload,
+                "timeout_sec",
+                lambda v: type(v) is int and (v == 0 or MIN_TIMEOUT_SEC <= v <= MAX_TIMEOUT_SEC),
+            )
+        epoch = _optional_epoch(payload)
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
+        return self._backend.workspace_run(project_id, prompt, **options)
+
+    @endpoint
+    def workspace_poll(self, payload: dict | None = None):
+        run_id = _field(payload, "run_id", _valid_run_id)
+        after_seq = 0
+        if "after_seq" in payload and payload["after_seq"] is not None:
+            after_seq = _field(payload, "after_seq", lambda v: type(v) is int and v >= 0)
+        return self._backend.workspace_poll(run_id, after_seq=after_seq)
+
+    @endpoint
+    def workspace_cancel(self, payload: dict | None = None):
+        run_id = _field(payload, "run_id", _valid_run_id)
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.workspace_cancel(run_id)
+        return self._backend.workspace_cancel(run_id, expected_snapshot_epoch=epoch)
+
+    @endpoint
+    def workspace_diff(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        run_id = None
+        if "run_id" in payload and payload["run_id"] not in (None, ""):
+            run_id = _field(payload, "run_id", _valid_run_id)
+        return self._backend.workspace_diff(project_id, run_id=run_id)
+
+    @endpoint
+    def workspace_apply(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        paths = _field(payload, "paths", _string_list)
+        options = {}
+        if "run_id" in payload and payload["run_id"] not in (None, ""):
+            options["run_id"] = _field(payload, "run_id", _valid_run_id)
+        if "force_conflicts" in payload and payload["force_conflicts"] is not None:
+            options["force_conflicts"] = _field(payload, "force_conflicts", _bool)
+        epoch = _optional_epoch(payload)
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
+        return self._backend.workspace_apply(project_id, paths, **options)
+
+    @endpoint
+    def workspace_discard(self, payload: dict | None = None):
+        project_id = _field(payload, "project_id", _valid_project_id)
+        options = {}
+        if "run_id" in payload and payload["run_id"] not in (None, ""):
+            options["run_id"] = _field(payload, "run_id", _valid_run_id)
+        if "paths" in payload and payload["paths"] is not None:
+            options["paths"] = _field(payload, "paths", _string_list)
+        epoch = _optional_epoch(payload)
+        if epoch is not None:
+            options["expected_snapshot_epoch"] = epoch
+        return self._backend.workspace_discard(project_id, **options)

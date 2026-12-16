@@ -21,6 +21,8 @@ from .config_store import (
 from .isolation_audit import AuditBinding, AuditOperation, changed, inspect_isolation, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, validate_compute, with_rdp
+from .tray import appearance_from_config, validate_appearance_patch
+from .workspace_engine import WorkspaceEngine
 
 
 class LiveBackend:
@@ -66,10 +68,35 @@ class LiveBackend:
         self._bridge_sample = None
         self._rdp = None
         self._rdp_seq = 0
+        self._ui_appearance = appearance_from_config(self._config.get("ui"))
+        self._workspace = WorkspaceEngine(
+            state_dir=self.store.write_base / "state",
+            mock=False,
+            desktop=self._desktop,
+            dock=self.dock,
+            vm_id_provider=self._workspace_vm_id,
+            config_provider=self.get_config,
+            profile_scope_provider=self._workspace_profile_scope,
+        )
         self._worker = Thread(target=self._work, name="studio-refresh", daemon=True)
         self._medium_worker = Thread(target=self._work_medium, name="studio-inspect", daemon=True)
         self._worker.start()
         self._medium_worker.start()
+
+    def _workspace_vm_id(self):
+        with self._state_lock:
+            return self._config["vm"].get("vm_id", "")
+
+    def _workspace_profile_scope(self):
+        with self._state_lock:
+            vm = self._config["vm"]
+            vm_id = (vm.get("vm_id") or "").strip().casefold()
+            vm_name = (vm.get("vm_name") or "").strip().casefold()
+            if self._active_profile is not None:
+                pid = str(self._active_profile["id"]).strip().casefold()
+                pin_vm_id = (self._active_profile.get("identity", {}).get("vm_id") or "").strip().casefold()
+                return f"p:{pid}:{pin_vm_id or vm_id or vm_name}"
+            return f"v1:{vm_id or vm_name or str(self._config.get('profile_name') or '').strip().casefold()}"
 
     def close(self):
         with self._state_lock:
@@ -82,6 +109,7 @@ class LiveBackend:
         deadline = monotonic() + 2
         self._worker.join(timeout=2.0)
         self._medium_worker.join(timeout=max(0, deadline - monotonic()))
+        self._workspace.close()
 
     def set_visible(self, visible):
         if self._visible != visible:
@@ -163,9 +191,11 @@ class LiveBackend:
                     "exit_verified": network.get("exit_verified"),
                 },
                 "bridge": {
+                    "enabled": bridge_view.get("enabled"),
                     "default_model": bridge_view.get("default_model"),
                     "guest_claude_logged_in": bridge_view.get("guest_claude_logged_in"),
                     "daemon_healthy": bridge_view.get("daemon_healthy"),
+                    "circuit_breaker": dict(bridge_view.get("circuit_breaker") or {}),
                     "quota": {
                         "sampled_at": quota.get("sampled_at"),
                         "five_hour": dict(quota.get("five_hour") or {}),
@@ -439,6 +469,16 @@ class LiveBackend:
         with self._state_lock:
             return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
 
+    def get_ui_appearance(self):
+        with self._state_lock:
+            return dict(self._ui_appearance)
+
+    def set_ui_appearance(self, payload):
+        patch = validate_appearance_patch(payload)
+        with self._state_lock:
+            self._ui_appearance = {**self._ui_appearance, **patch}
+            return dict(self._ui_appearance)
+
     def save_config(self, patch):
         with self._action_lock:
             patch = dict(patch)
@@ -504,6 +544,7 @@ class LiveBackend:
             generation, previous_seq = self._profile_gen, self._rdp_seq
             if self._audit_operation is not None:
                 self._audit_operation.cancel("PROFILE_CHANGED")
+        self._workspace.quiesce("Active profile changed.")
         try:
             if self._desktop:
                 self.dock.quiesce()
@@ -1297,3 +1338,128 @@ class LiveBackend:
             result = self._refresh_bridge(config, base)
             self._publish("bridge", result, section_generation, bridge_adapter=self._bridge_adapter)
             return result
+
+    def workspace_list(self):
+        return self._workspace.list_workspaces()
+
+    def workspace_browse_dir(self):
+        return self._workspace.browse_dir()
+
+    def workspace_bind(
+        self,
+        host_path,
+        *,
+        name=None,
+        slug=None,
+        strict_ascii=True,
+        ignore_patterns=None,
+        expected_snapshot_epoch: str | None = None,
+    ):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.bind_project(
+            host_path,
+            name=name,
+            slug=slug,
+            strict_ascii=strict_ascii,
+            ignore_patterns=ignore_patterns,
+        )
+
+    def workspace_update(
+        self,
+        project_id,
+        *,
+        strict_ascii=None,
+        ignore_patterns=None,
+        name=None,
+        expected_snapshot_epoch: str | None = None,
+    ):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.update_project(
+            project_id,
+            strict_ascii=strict_ascii,
+            ignore_patterns=ignore_patterns,
+            name=name,
+        )
+
+    def workspace_unbind(self, project_id, *, expected_snapshot_epoch: str | None = None):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.unbind_project(project_id)
+
+    def workspace_scan(self, project_id, *, expected_snapshot_epoch: str | None = None):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.scan_project(project_id)
+
+    def workspace_run(
+        self,
+        project_id,
+        prompt,
+        *,
+        model="opus",
+        effort="auto",
+        allow_bash=False,
+        resume_mode="auto",
+        max_turns=15,
+        timeout_sec=0,
+        expected_snapshot_epoch: str | None = None,
+    ):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.start_run(
+            project_id,
+            prompt,
+            model=model,
+            effort=effort,
+            allow_bash=allow_bash,
+            resume_mode=resume_mode,
+            max_turns=max_turns,
+            timeout_sec=timeout_sec,
+        )
+
+    def workspace_poll(self, run_id, *, after_seq=0):
+        return self._workspace.poll_run(run_id, after_seq=after_seq)
+
+    def workspace_cancel(self, run_id, *, expected_snapshot_epoch: str | None = None):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.cancel_run(run_id)
+
+    def workspace_diff(self, project_id, *, run_id=None):
+        return self._workspace.get_diff(project_id, run_id=run_id)
+
+    def workspace_apply(
+        self,
+        project_id,
+        paths,
+        *,
+        run_id=None,
+        force_conflicts=False,
+        expected_snapshot_epoch: str | None = None,
+    ):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.apply_changes(
+            project_id,
+            paths,
+            run_id=run_id,
+            force_conflicts=force_conflicts,
+        )
+
+    def workspace_discard(
+        self,
+        project_id,
+        *,
+        run_id=None,
+        paths=None,
+        expected_snapshot_epoch: str | None = None,
+    ):
+        with self._state_lock:
+            self._require_action_epoch_locked(expected_snapshot_epoch)
+        return self._workspace.discard_changes(
+            project_id,
+            run_id=run_id,
+            paths=paths,
+        )

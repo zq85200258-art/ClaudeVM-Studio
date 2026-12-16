@@ -1,17 +1,19 @@
 """Windows notification-area controls and snapshot formatting."""
 
+import importlib
 import inspect
+import json
 import os
+import sys
 from collections.abc import Callable
 from contextlib import suppress
-
-from .rdp_dock import post_fullscreen_reset
 from pathlib import Path
 from threading import Lock, Thread
 from time import time
 
 from .adapters.bridge import percent
-from .common import as_dict, count, parse_time
+from .common import ROOT, BackendError, as_dict, count, parse_time, reject_reparse_chain
+from .rdp_dock import post_fullscreen_reset
 from .single_instance import set_foreground_window
 
 
@@ -24,7 +26,104 @@ VM_STATES = {
     "Starting": "启动中",
     "Stopping": "停止中",
     "Saved": "已保存",
+    "Paused": "已暂停",
 }
+
+APPEARANCE_THEMES = frozenset({"light", "dark"})
+APPEARANCE_COLOR_STYLES = frozenset({"apple", "cool", "warm", "neutral"})
+APPEARANCE_INT_BOUNDS = {
+    "glass_opacity": (18, 94),
+    "blur_px": (0, 48),
+    "glow_intensity": (0, 100),
+    "rim_intensity": (0, 100),
+}
+DEFAULT_UI_APPEARANCE = {
+    "theme": "light",
+    "color_style": "apple",
+    "glass_opacity": 46,
+    "blur_px": 28,
+    "glow_intensity": 40,
+    "rim_intensity": 48,
+}
+_NATIVE_TRAY_CACHE: dict[str, object] = {}
+
+
+def appearance_from_config(ui_config: dict | None) -> dict:
+    """Normalize a config `ui` dict or appearance dict into a complete Liquid Glass tray appearance."""
+    result = dict(DEFAULT_UI_APPEARANCE)
+    if not isinstance(ui_config, dict):
+        return result
+    theme = ui_config.get("theme")
+    if theme in APPEARANCE_THEMES:
+        result["theme"] = theme
+    elif theme == "auto":
+        result["theme"] = "light"
+    color_style = ui_config.get("color_style")
+    if color_style in APPEARANCE_COLOR_STYLES:
+        result["color_style"] = color_style
+    for field, (low, high) in APPEARANCE_INT_BOUNDS.items():
+        val = ui_config.get(field)
+        if type(val) is int and low <= val <= high:
+            result[field] = val
+    return result
+
+
+def validate_appearance_patch(payload: dict) -> dict:
+    """Strictly validate a partial or full `ui_set_appearance` payload."""
+    if not isinstance(payload, dict):
+        raise BackendError("INVALID_PAYLOAD", "The appearance payload must be a JSON object.")
+    allowed_keys = set(DEFAULT_UI_APPEARANCE) | {"expected_snapshot_epoch"}
+    unknown = set(payload) - allowed_keys
+    if unknown:
+        raise BackendError("INVALID_PAYLOAD", "The appearance payload contains unsupported fields.")
+    if "expected_snapshot_epoch" in payload and payload["expected_snapshot_epoch"] is not None:
+        epoch = payload["expected_snapshot_epoch"]
+        if not isinstance(epoch, str) or not epoch.strip() or any(ord(c) < 32 for c in epoch):
+            raise BackendError("INVALID_PAYLOAD", "The expected_snapshot_epoch field has an invalid value.")
+
+    patch: dict = {}
+    if "theme" in payload:
+        theme = payload["theme"]
+        if not isinstance(theme, str) or theme not in APPEARANCE_THEMES:
+            raise BackendError("INVALID_PAYLOAD", "theme must be 'light' or 'dark'.")
+        patch["theme"] = theme
+    if "color_style" in payload:
+        color_style = payload["color_style"]
+        if not isinstance(color_style, str) or color_style not in APPEARANCE_COLOR_STYLES:
+            raise BackendError("INVALID_PAYLOAD", "color_style must be 'apple', 'cool', 'warm', or 'neutral'.")
+        patch["color_style"] = color_style
+    for field, (low, high) in APPEARANCE_INT_BOUNDS.items():
+        if field in payload:
+            val = payload[field]
+            if type(val) is not int or not (low <= val <= high):
+                raise BackendError("INVALID_PAYLOAD", f"{field} must be an integer between {low} and {high}.")
+            patch[field] = val
+    return patch
+
+
+def _load_native_tray_menu(native_dir: Path = ROOT / "native"):
+    """Load `ClaudeVMNative.LiquidGlassTrayMenu` from `native/ClaudeVMNative.dll` when available."""
+    if os.name != "nt":
+        return None
+    dll_path = Path(native_dir) / "ClaudeVMNative.dll"
+    key = str(dll_path)
+    cached = _NATIVE_TRAY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not dll_path.is_file():
+        return None
+    try:
+        reject_reparse_chain(dll_path.absolute())
+        clr = importlib.import_module("clr")
+        native_str = str(native_dir)
+        if native_str not in sys.path:
+            sys.path.append(native_str)
+        clr.AddReference(key)
+        from ClaudeVMNative import LiquidGlassTrayMenu
+        _NATIVE_TRAY_CACHE[key] = LiquidGlassTrayMenu
+        return LiquidGlassTrayMenu
+    except Exception:
+        return None
 
 
 def _label(value: object, default: str = "--") -> str:
@@ -107,6 +206,101 @@ def format_tray_status_lines(snapshot: dict) -> list[str]:
     return [vm_line, network_line, "桥接：" + " · ".join(bridge_status), f"桌面：{rdp_status}"]
 
 
+def _vm_tone(state: str) -> str:
+    if state == "Running":
+        return "ok"
+    if state in ("Starting", "Stopping", "Paused", "Saved"):
+        return "warn"
+    return "idle"
+
+
+def format_tray_menu_model(snapshot: dict, appearance: dict | None = None) -> dict:
+    """Build the structured JSON model consumed by `ClaudeVMNative.LiquidGlassTrayMenu`."""
+    vm = as_dict(snapshot.get("vm"))
+    network = as_dict(snapshot.get("network"))
+    bridge = as_dict(snapshot.get("bridge"))
+    quota = as_dict(bridge.get("quota"))
+    breaker = as_dict(bridge.get("circuit_breaker"))
+
+    raw_state = _label(vm.get("state"))
+    badge_text = VM_STATES.get(raw_state, "状态未知")
+    vm_tone = _vm_tone(raw_state)
+
+    vm_value = _vm_status(vm)
+    assigned = count(vm.get("memory_assigned_mb"))
+    maximum = count(vm.get("memory_max_mb"))
+    if assigned and maximum:
+        vm_value += f"（{assigned / 1024:.1f}/{maximum / 1024:.0f} GB）"
+
+    gateway_offline = network.get("gateway_state") == "offline"
+    exit_verified = network.get("exit_verified") is True
+    network_status = "离线" if gateway_offline else ("已校验" if exit_verified else "待核验")
+    network_value = f"{_label(network.get('actual_country'))} · {_label(network.get('actual_exit_ip'))}（{network_status}）"
+    network_tone = "danger" if gateway_offline else ("ok" if exit_verified else "warn")
+
+    bridge_disabled = bridge.get("enabled") is False
+    sampled_at = parse_time(quota.get("sampled_at"))
+    is_stale = sampled_at is not None and time() - sampled_at > 15 * 60
+    if bridge_disabled:
+        bridge_value = "已停用"
+        bridge_tone = "idle"
+    else:
+        bridge_parts = [_label(bridge.get("default_model")).upper(), _login_status(bridge)]
+        if not bridge.get("daemon_healthy"):
+            bridge_parts.append("守护离线")
+        for key, label in (("five_hour", "5h"), ("weekly", "周")):
+            limit = as_dict(quota.get(key))
+            if limit.get("enabled") is not False:
+                used = percent(limit.get("used_percent"))
+                usage = "--" if used is None else f"{used:g}%"
+                bridge_parts.append(f"{label} {usage}")
+        if is_stale:
+            bridge_parts.append("偏旧")
+        bridge_value = " · ".join(bridge_parts)
+
+        if breaker.get("tripped") is True or not bridge.get("daemon_healthy"):
+            bridge_tone = "danger"
+        elif bridge.get("guest_claude_logged_in") is not True or is_stale:
+            bridge_tone = "warn"
+        else:
+            bridge_tone = "ok"
+
+    rdp_state = vm.get("rdp_state")
+    if rdp_state == "connected":
+        rdp_value = "已连接"
+        resolution = _label(vm.get("rdp_resolution"), default="")
+        if resolution:
+            rdp_value += f"（{resolution}）"
+        rdp_tone = "ok"
+    elif rdp_state == "connecting":
+        rdp_value = "连接中"
+        rdp_tone = "info"
+    elif rdp_state == "error":
+        rdp_value = "连接异常"
+        rdp_tone = "danger"
+    else:
+        rdp_value = "未连接"
+        rdp_tone = "idle"
+
+    return {
+        "title": TITLE,
+        "badge": {"text": badge_text, "tone": vm_tone},
+        "appearance": appearance_from_config(appearance),
+        "status_rows": [
+            {"key": "虚拟机", "value": vm_value, "tone": vm_tone},
+            {"key": "出口", "value": network_value, "tone": network_tone},
+            {"key": "桥接", "value": bridge_value, "tone": bridge_tone},
+            {"key": "桌面", "value": rdp_value, "tone": rdp_tone},
+        ],
+        "actions": [
+            {"id": "restore", "label": "显示主窗口", "icon": "window", "primary": True, "danger": False, "separator_before": False},
+            {"id": "network_verify", "label": "立即巡检出口", "icon": "globe", "primary": False, "danger": False, "separator_before": False},
+            {"id": "bridge_refresh_quota", "label": "刷新额度状态", "icon": "sparkle", "primary": False, "danger": False, "separator_before": False},
+            {"id": "exit", "label": f"退出 {TITLE}", "icon": "power", "primary": False, "danger": True, "separator_before": True},
+        ],
+    }
+
+
 class StudioTray:
     def __init__(
         self,
@@ -123,6 +317,8 @@ class StudioTray:
         self._icon = None
         self._ico_handle = None
         self._menu = None
+        self._native_menu = None
+        self._cursor = None
         self._status_items = []
         self._timer = None
         self._restore_font = None
@@ -200,43 +396,73 @@ class StudioTray:
                 if self._ico_path is not None and self._ico_path.is_file():
                     self._ico_handle = Icon(str(self._ico_path))
 
-            self._menu = menu = ContextMenuStrip()
-            snapshot = self._read_summary()
-            for line in format_tray_status_lines(snapshot):
-                item = ToolStripMenuItem(line)
-                item.Enabled = False
-                menu.Items.Add(item)
-                self._status_items.append(item)
-            menu.Opening += self._refresh_status
-            menu.Items.Add(ToolStripSeparator())
+            cursor_cls = getattr(sys.modules.get("System.Windows.Forms"), "Cursor", None)
+            right_button = getattr(MouseButtons, "Right", None)
+            native_menu = None
+            if cursor_cls is not None and right_button is not None:
+                native_menu_cls = _load_native_tray_menu()
+                if native_menu_cls is not None:
+                    with suppress(Exception):
+                        native_menu = native_menu_cls()
 
-            restore = ToolStripMenuItem("显示主窗口")
-            menu.Items.Add(restore)
-            self._restore_font = Font(restore.Font, FontStyle.Bold)
-            restore.Font = self._restore_font
-            restore.Click += lambda _s, _a: self._restore_window()
+            if native_menu is not None:
+                self._native_menu = native_menu
+                self._cursor = cursor_cls
+                snapshot = self._read_summary()
+                native_menu.ActionSelected += self._dispatch_tray_action
 
-            for label, action in (("立即巡检出口", "network_verify"), ("刷新额度状态", "bridge_refresh_quota")):
-                item = ToolStripMenuItem(label)
-                menu.Items.Add(item)
-                item.Click += lambda _s, _a, name=action: self._run_background_action(name)
+                self._icon = icon = NotifyIcon()
+                icon.Icon = self._ico_handle or getattr(form, "Icon", None) or SystemIcons.Application
+                icon.ContextMenuStrip = None
+                icon.Text = format_tray_tooltip(snapshot)
+                icon.Visible = True
 
-            menu.Items.Add(ToolStripSeparator())
-            exit_item = ToolStripMenuItem(f"退出 {TITLE}")
-            menu.Items.Add(exit_item)
-            exit_item.Click += lambda _s, _a: self.request_exit()
+                def on_mouse_up(_sender, args):
+                    if args.Button == right_button:
+                        self._show_native_menu()
+                    elif args.Button == MouseButtons.Left:
+                        self._hide_native_menu(animate=False)
+                        self._restore_window()
 
-            self._icon = icon = NotifyIcon()
-            icon.Icon = self._ico_handle or getattr(form, "Icon", None) or SystemIcons.Application
-            icon.ContextMenuStrip = menu
-            icon.Text = format_tray_tooltip(snapshot)
-            icon.Visible = True
+                icon.MouseUp += on_mouse_up
+            else:
+                self._menu = menu = ContextMenuStrip()
+                snapshot = self._read_summary()
+                for line in format_tray_status_lines(snapshot):
+                    item = ToolStripMenuItem(line)
+                    item.Enabled = False
+                    menu.Items.Add(item)
+                    self._status_items.append(item)
+                menu.Opening += self._refresh_status
+                menu.Items.Add(ToolStripSeparator())
 
-            def on_mouse_click(_sender, args):
-                if args.Button == MouseButtons.Left:
-                    self._restore_window()
+                restore = ToolStripMenuItem("显示主窗口")
+                menu.Items.Add(restore)
+                self._restore_font = Font(restore.Font, FontStyle.Bold)
+                restore.Font = self._restore_font
+                restore.Click += lambda _s, _a: self._restore_window()
 
-            icon.MouseClick += on_mouse_click
+                for label, action in (("立即巡检出口", "network_verify"), ("刷新额度状态", "bridge_refresh_quota")):
+                    item = ToolStripMenuItem(label)
+                    menu.Items.Add(item)
+                    item.Click += lambda _s, _a, name=action: self._run_background_action(name)
+
+                menu.Items.Add(ToolStripSeparator())
+                exit_item = ToolStripMenuItem(f"退出 {TITLE}")
+                menu.Items.Add(exit_item)
+                exit_item.Click += lambda _s, _a: self.request_exit()
+
+                self._icon = icon = NotifyIcon()
+                icon.Icon = self._ico_handle or getattr(form, "Icon", None) or SystemIcons.Application
+                icon.ContextMenuStrip = menu
+                icon.Text = format_tray_tooltip(snapshot)
+                icon.Visible = True
+
+                def on_mouse_click(_sender, args):
+                    if args.Button == MouseButtons.Left:
+                        self._restore_window()
+
+                icon.MouseClick += on_mouse_click
 
             self._tooltip_ticks = 0
             self._timer = timer = Timer()
@@ -261,6 +487,40 @@ class StudioTray:
             if isinstance(summary, dict):
                 return summary
         return self._backend.snapshot()
+
+    def _read_appearance(self) -> dict:
+        getter = getattr(self._backend, "get_ui_appearance", None)
+        if callable(getter):
+            with suppress(Exception):
+                value = getter()
+                if isinstance(value, dict):
+                    return appearance_from_config(value)
+        return dict(DEFAULT_UI_APPEARANCE)
+
+    def _show_native_menu(self):
+        native_menu = self._native_menu
+        cursor = self._cursor
+        if native_menu is None or cursor is None or self._exiting:
+            return
+        with suppress(Exception):
+            model = format_tray_menu_model(self._read_summary(), self._read_appearance())
+            payload_json = json.dumps(model, ensure_ascii=False)
+            pos = cursor.Position
+            native_menu.ShowMenu(payload_json, int(pos.X), int(pos.Y))
+
+    def _hide_native_menu(self, *, animate: bool = False):
+        native_menu = self._native_menu
+        if native_menu is not None:
+            with suppress(Exception):
+                native_menu.HideMenu(bool(animate))
+
+    def _dispatch_tray_action(self, action_id):
+        if action_id == "restore":
+            self._restore_window()
+        elif action_id in ("network_verify", "bridge_refresh_quota"):
+            self._run_background_action(action_id)
+        elif action_id == "exit":
+            self.request_exit()
 
     def _refresh_status(self, _sender, _args):
         lines = format_tray_status_lines(self._read_summary())
@@ -418,6 +678,8 @@ class StudioTray:
             timer, self._timer = self._timer, None
             icon, self._icon = self._icon, None
             menu, self._menu = self._menu, None
+            native_menu, self._native_menu = self._native_menu, None
+            self._cursor = None
             restore_font, self._restore_font = self._restore_font, None
             ico_handle, self._ico_handle = self._ico_handle, None
             self._status_items.clear()
@@ -432,6 +694,11 @@ class StudioTray:
         if timer is not None:
             with suppress(Exception):
                 timer.Stop()
+        if native_menu is not None:
+            with suppress(Exception):
+                native_menu.HideMenu(False)
+            with suppress(Exception):
+                native_menu.Dispose()
         if icon is not None:
             with suppress(Exception):
                 icon.Visible = False

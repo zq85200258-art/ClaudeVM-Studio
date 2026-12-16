@@ -17,6 +17,7 @@ import type {
   PlanSettingsPayload,
   ToastTone,
   RevisionedSnapshot,
+  WorkspaceActivity,
 } from './types/api';
 import {
   applyAppearanceToDom,
@@ -28,6 +29,7 @@ import { BridgeView } from './views/BridgeView';
 import { DesktopView, hideNativeDesktop } from './views/DesktopView';
 import { NetworkView } from './views/NetworkView';
 import { SettingsView } from './views/SettingsView';
+import { WorkspaceView } from './views/WorkspaceView';
 
 const TOAST_DURATION_MS = 3400;
 
@@ -76,6 +78,8 @@ export function App() {
   const activeAuditIdRef = useRef<string | null>(null);
   const nativeDesktopMayBeVisibleRef = useRef(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
+  const [workspaceActivity, setWorkspaceActivity] = useState<WorkspaceActivity>({ running: false, pending: 0 });
+  const workspaceUnsupportedRef = useRef(false);
 
   const committedRef = useRef<SnapshotResponse<RevisionedSnapshot> | null>(null);
   const refreshQueueRef = useRef<{ active: Promise<void> | null; pending: Promise<void> | null }>({
@@ -98,6 +102,38 @@ export function App() {
     applyAppearanceToDom(appearance);
     saveAppearance(appearance);
   }, [appearance]);
+
+  // Live-sync appearance to the desktop backend so the native Liquid Glass tray
+  // menu matches the Studio theme: theme / color style immediately, continuous
+  // glass sliders lightly debounced to avoid IPC spam while dragging.
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const syncedChromeRef = useRef<{ theme: AppearanceSettings['theme']; colorStyle: AppearanceSettings['colorStyle'] } | null>(null);
+
+  useEffect(() => {
+    const previous = syncedChromeRef.current;
+    const immediate = !previous || previous.theme !== appearance.theme || previous.colorStyle !== appearance.colorStyle;
+    if (immediate) {
+      syncedChromeRef.current = { theme: appearance.theme, colorStyle: appearance.colorStyle };
+      void bridgeClient.syncUiAppearance(appearance);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void bridgeClient.syncUiAppearance(appearance);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [appearance]);
+
+  useEffect(() => {
+    const onReady = () => void bridgeClient.syncUiAppearance(appearanceRef.current);
+    window.addEventListener('pywebviewready', onReady);
+    return () => window.removeEventListener('pywebviewready', onReady);
+  }, []);
+
+  // The transport is only known after the first snapshot (HTTP dev / desktop); push once bound.
+  useEffect(() => {
+    if (transport !== 'mock') void bridgeClient.syncUiAppearance(appearanceRef.current);
+  }, [transport]);
 
   useEffect(() => {
     return attachGlassPointerHighlight();
@@ -361,6 +397,43 @@ export function App() {
     }, pollIntervalMs);
     return () => window.clearInterval(poll);
   }, [pollIntervalMs, refresh]);
+
+  const handleWorkspaceActivity = useCallback((next: WorkspaceActivity) => {
+    setWorkspaceActivity((prev) =>
+      prev.running === next.running && prev.pending === next.pending ? prev : next
+    );
+  }, []);
+
+  // Keep the sidebar 「工作台」 badge fresh while another tab is shown
+  // (WorkspaceView reports its own activity while mounted).
+  const hasSnapshot = snapshot !== null;
+  const snapshotEpochForWorkspace = snapshot?.snapshot_epoch;
+  useEffect(() => {
+    if (!hasSnapshot || activeTab === 'workspace') return;
+    let cancelled = false;
+    const sample = async () => {
+      if (workspaceUnsupportedRef.current || document.hidden || !nativeVisibleRef.current) return;
+      const res = await bridgeClient.workspaceList();
+      if (cancelled || !mountedRef.current) return;
+      if (!res.ok || !res.data) {
+        if (res.error?.code === 'NOT_FOUND' || res.error?.code === 'UNKNOWN_ACTION') {
+          workspaceUnsupportedRef.current = true;
+        }
+        return;
+      }
+      const { projects, active_run } = res.data;
+      handleWorkspaceActivity({
+        running: active_run !== null && (active_run.status === 'syncing' || active_run.status === 'running'),
+        pending: projects.reduce((sum, p) => sum + Math.max(0, p.pending_changes_count || 0), 0),
+      });
+    };
+    void sample();
+    const timer = window.setInterval(() => void sample(), Math.max(pollIntervalMs, 4000));
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeTab, hasSnapshot, snapshotEpochForWorkspace, pollIntervalMs, handleWorkspaceActivity]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -779,6 +852,7 @@ export function App() {
             onSwitch={(id) => {
               if (catalog) void handleCatalogAction('switch_profile', { profile_id: id }, catalog.catalog_revision);
             }}
+            workspaceActivity={workspaceActivity}
           />
         )}
 
@@ -857,6 +931,25 @@ export function App() {
                     onToggleFullscreen={(next) => void handleSetFullscreen(next)}
                     onConnect={() => void handleConnectDesktop()}
                     onDisconnect={() => void handleDisconnectDesktop()}
+                  />
+                )}
+
+                {activeTab === 'workspace' && (
+                  <WorkspaceView
+                    key={snapshot.snapshot_epoch}
+                    snapshotEpoch={snapshot.snapshot_epoch}
+                    expectedEpoch={snapshot.snapshot_epoch}
+                    now={now}
+                    locked={pendingAction === 'switch_profile'}
+                    defaultModel={snapshot.bridge.default_model}
+                    defaultEffort={snapshot.bridge.default_effort}
+                    onNotice={showNotice}
+                    onActivityChange={handleWorkspaceActivity}
+                    onProfileChanged={() => {
+                      void refresh();
+                      void refreshCatalog();
+                    }}
+                    onCopyText={handleCopyText}
                   />
                 )}
 
