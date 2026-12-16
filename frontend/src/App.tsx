@@ -953,13 +953,21 @@ export function App() {
                     transport={transport}
                     pendingAction={pendingAction}
                     onChangeAppearance={setAppearance}
-                    onApplyMemoryPreset={(preset_id) =>
+                    onApplyCompute={({ payload, dynamicId }, confirmed) => {
+                      const epoch = snapshot.snapshot_epoch;
+                      if (pendingAction || epoch !== committedRef.current?.data.snapshot_epoch) return;
+                      const restart = confirmed && snapshot.vm.state === 'Running';
                       void executeWorkspaceAction(
-                        'vm_apply_memory_preset',
-                        (epoch) => bridgeClient.applyMemoryPreset(preset_id, true, epoch),
-                        { onSuccess: () => showNotice(`已应用动态内存档位：${preset_id}`, 'ok') }
-                      )
-                    }
+                        dynamicId ? 'vm_apply_memory_preset' : 'vm_apply_compute_preset',
+                        () => dynamicId
+                          ? bridgeClient.applyMemoryPreset(dynamicId, restart, epoch)
+                          : bridgeClient.applyComputePreset({ ...payload, allow_restart: restart }, { expectedSnapshotEpoch: epoch }),
+                        { onSuccess: () => {
+                          setAudit(null);
+                          showNotice('已应用工作站算力配置', 'ok');
+                        } }
+                      );
+                    }}
                     onToggleClipboard={(enabled) =>
                       void executeWorkspaceAction(
                         'vm_toggle_clipboard',

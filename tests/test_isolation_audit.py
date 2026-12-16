@@ -65,6 +65,7 @@ class AuditTests(unittest.TestCase):
             "rdp_locks": "RDP_OPTIONAL_MISSING", "guest_locale": "LOCALE_OK",
             "guest_timezone": "TIMEZONE_OK", "guest_clock": "CLOCK_OK_UTC_RTC",
             "egress_boundary": "EGRESS_UNKNOWN", "identity_drift": "IDENTITY_MISMATCH",
+            "gpu_acceleration": "GPU_UNVERIFIED", "memory_footprint": "MEMORY_UNAVAILABLE",
         })
         guest.update(browsers=None, timezone_policy="missing", clock=False)
         host["switches"] = "unsafe"
@@ -74,6 +75,30 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(checks["guest_timezone"], "TIMEZONE_MISMATCH")
         self.assertEqual(checks["guest_clock"], "CLOCK_SKEW_UTC_RTC")
         self.assertEqual(checks["egress_boundary"], "EGRESS_UNSAFE_SWITCH")
+
+    def test_fractional_dynamic_memory_warning(self):
+        host = dict(dynamic_memory=True, memory_assigned_mb=4608)
+        def memory():
+            return dict(_verdicts(self.profile, True, host, {}, "GUEST_UNAVAILABLE"))["memory_footprint"]
+
+        self.assertEqual(memory(), "MEMORY_DYNAMIC_FRACTIONAL")
+        host.update(memory_assigned_mb=4096)
+        self.assertEqual(memory(), "MEMORY_DYNAMIC")
+        host.update(gpu_partition={"state": "attached", "adapter_count": 1})
+        self.assertEqual(memory(), "GPU_MEMORY_CONFLICT")
+        host.update(dynamic_memory=False, memory_startup_mb=8192, memory_assigned_mb=0)
+        self.assertEqual(memory(), "MEMORY_FIXED")
+
+    def test_gpu_audit_redaction(self):
+        host = {"gpu_partition": {"state": "attached", "adapter_count": 1, "path": "private-marker"}}
+        for evidence, code in (("ready", "GPU_DEVICE_READY"), ("error", "GPU_DRIVER_ERROR"),
+                               ("missing", "GPU_DEVICE_MISSING"), ("private-marker", "GPU_UNVERIFIED")):
+            guest = {"gpu_device": evidence, "driver": "private-marker"}
+            result = report(dict(_verdicts(self.profile, True, host, guest, "GUEST_UNAVAILABLE")))
+            self.assertEqual(result["checks"][-2]["code"], code)
+            self.assertNotIn("private-marker", json.dumps(result))
+        for reason in ("GUEST_OFF", "GUEST_CREDENTIAL_MISSING"):
+            self.assertEqual(dict(_verdicts(self.profile, True, host, {}, reason))["gpu_acceleration"], reason)
 
     def test_placeholders_does_not_treat_bridge_failure_as_enrollment(self):
         from backend.isolation_audit import _placeholders
@@ -94,7 +119,7 @@ class AuditTests(unittest.TestCase):
                 patch("backend.isolation_audit._native_policy", return_value=None):
             result = operation.run(lambda: inspect_isolation(self.binding, self.profile, operation, Mock()))
         inspect.assert_not_called()
-        self.assertEqual(result["checks"][-1]["code"], "IDENTITY_MISMATCH")
+        self.assertEqual(result["checks"][-3]["code"], "IDENTITY_MISMATCH")
 
     def test_trace_uses_only_configured_proxy_and_redacts_route_evidence(self):
         network = merge(self.profile["network"], {
@@ -248,8 +273,23 @@ function Invoke-GuestScenario([string]$Country, [string]$OutboundDefault, [strin
         if (!$Country) { throw 'GeoId must not be checked when expected_country is empty' }
         [pscustomobject]@{ GeoId = ([Globalization.RegionInfo]::new($Country)).GeoId }
     }
-    function Get-CimInstance($ClassName, $Filter) {}
-    function Get-ChildItem($LiteralPath, [switch]$Force) {}
+    function Get-CimInstance($ClassName, $Filter) {
+        if ($ClassName -eq 'Win32_PnPEntity' -and $Filter -eq "PNPClass='Display' OR PNPClass='ComputeAccelerator'") {
+            [pscustomobject]@{Name='Virtual Video'; PNPDeviceID='PCI\VEN_1414&DEV_008C\video'}
+            [pscustomobject]@{Name='Microsoft Hyper-V Video'; PNPDeviceID='VMBUS\{video}'}
+            [pscustomobject]@{Name='Microsoft Remote Display Adapter'; PNPDeviceID='SWD\REMOTEDISPLAYENUM\test'}
+            [pscustomobject]@{Name='Microsoft Basic Display Adapter'; PNPDeviceID='PCI\basic'}
+            $gpuCards
+        }
+        if ($ClassName -eq 'Win32_PnPSignedDriver' -and !$Filter) {
+            $gpuDrivers
+        }
+    }
+    function Get-ChildItem($LiteralPath, [switch]$Force, $Path, [switch]$File) {
+        if ($synced -and $File -and $Path -eq (Join-Path ([Environment]::SystemDirectory) 'HostDriverStore\FileRepository\*\*.inf')) {
+            [pscustomobject]@{Name=$packageName}
+        }
+    }
     function Get-NetIPInterface($PolicyStore) { ,([pscustomobject]@{ InterfaceIndex = 12; ConnectionState = 'Connected' }) }
     function Get-NetConnectionProfile { ,([pscustomobject]@{ InterfaceIndex = 12; NetworkCategory = 'Private' }) }
     function Get-NetFirewallProfile($PolicyStore) {
@@ -279,7 +319,49 @@ function Invoke-GuestScenario([string]$Country, [string]$OutboundDefault, [strin
     return (& $guestScript $settings)
 }
 
+$pv = [pscustomobject]@{Name='NVIDIA'; PNPDeviceID='VMBUS\{gpu}'; ConfigManagerErrorCode=0}
+$pci = [pscustomobject]@{Name='GPU'; PNPDeviceID='PCI\test'; ConfigManagerErrorCode=0}
+$gpuDrivers = @([pscustomobject]@{DeviceID=$pv.PNPDeviceID; DriverVersion='1'; DriverProviderName='NVIDIA'; InfName='test.inf'})
+function Get-GpuResult {
+    (Invoke-GuestScenario -Country '' -OutboundDefault 'Block').gpu_device
+}
+$gpuCards = @($pv)
+$gpuResults = [ordered]@{pv=Get-GpuResult}
+$gpuCards += $pci
+$gpuResults.partial = Get-GpuResult
+$gpuDrivers += [pscustomobject]@{DeviceID=$pci.PNPDeviceID; DriverVersion='2'; DriverProviderName='Vendor'; InfName='test.inf'}
+$gpuResults.both = Get-GpuResult
+$pci.ConfigManagerErrorCode = 43
+$gpuResults.error = Get-GpuResult
+$pci.ConfigManagerErrorCode = $null
+$gpuResults.unknown_code = Get-GpuResult
+$gpuCards = @($pv)
+$gpuDrivers[0].InfName = 'basicdisplay.inf'
+$gpuResults.basic = Get-GpuResult
+$gpuDrivers[0].InfName = 'test.inf'
+$gpuDrivers[0].DriverVersion = ' '
+$gpuResults.blank = Get-GpuResult
+$vrd = [pscustomobject]@{Name='Microsoft Virtual Render Driver'; PNPDeviceID='PCI\VEN_1414&DEV_008E\render'; ConfigManagerErrorCode=0}
+$gpuCards = @($vrd)
+$gpuDrivers = @([pscustomobject]@{DeviceID=$vrd.PNPDeviceID; DriverVersion='10'; DriverProviderName='Microsoft'; InfName='vrd.inf'})
+$synced = $false
+$gpuResults.vrd_empty = Get-GpuResult
+$synced = $true
+$packageName = 'basicrender.inf'
+$gpuResults.basic_package = Get-GpuResult
+$packageName = 'nv_dispi.inf'
+$gpuDrivers[0].InfName = 'vca.inf'
+$gpuResults.wrong_inf = Get-GpuResult
+$gpuDrivers[0].InfName = 'vrd.inf'
+$gpuResults.vrd_synced = Get-GpuResult
+$vca = [pscustomobject]@{Name='Microsoft Virtual Compute Accelerator Driver'; PNPDeviceID='PCI\VEN_1414&DEV_008A\compute'; ConfigManagerErrorCode=0}
+$gpuCards += $vca
+$gpuResults.vca_unbound = Get-GpuResult
+$gpuDrivers += [pscustomobject]@{DeviceID=$vca.PNPDeviceID; DriverVersion='10'; DriverProviderName='Microsoft'; InfName='vca.inf'}
+$gpuResults.vca_bound = Get-GpuResult
+$gpuCards = @()
 [ordered]@{
+    gpu = $gpuResults
     empty_country_zero_browsers = Invoke-GuestScenario -Country '' -OutboundDefault 'Block' -AllowRemotes @('172.16.0.1')
     not_configured_outbound     = Invoke-GuestScenario -Country 'US' -OutboundDefault 'NotConfigured' -AllowRemotes @()
     allow_remote_any            = Invoke-GuestScenario -Country 'US' -OutboundDefault 'Block' -AllowRemotes @('Any')
@@ -296,6 +378,13 @@ function Invoke-GuestScenario([string]$Country, [string]$OutboundDefault, [strin
         host = {"id_matches": True, "mac_matches": True, "switches": "isolated", "integration_sync": True}
 
         zero_browsers = scenarios["empty_country_zero_browsers"]
+        self.assertEqual(zero_browsers["gpu_device"], "missing")
+        self.assertEqual(scenarios["gpu"], {
+            "pv": "ready", "partial": None, "both": "ready", "error": "error",
+            "unknown_code": "error", "basic": None, "blank": None,
+            "basic_package": None, "wrong_inf": None,
+            "vrd_empty": None, "vrd_synced": "ready", "vca_unbound": None, "vca_bound": "ready",
+        })
         self.assertIs(zero_browsers["locale"], True)
         self.assertIs(zero_browsers["browsers"], True)
         self.assertEqual(zero_browsers["boundary"], "isolated")

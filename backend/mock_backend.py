@@ -10,7 +10,7 @@ from .common import BackendError, iso_utc
 from .config_store import VM_IDENTITY
 from .isolation_audit import AuditBinding, report
 from .rdp_dock import RdpDock, disconnected_layout
-from .state import SnapshotState, connect_result, snapshot_for, with_rdp
+from .state import SnapshotState, connect_result, snapshot_for, validate_compute, with_rdp
 
 
 class MockBackend:
@@ -24,6 +24,7 @@ class MockBackend:
         self._rdp = disconnected_layout()
         self._rdp["resolution"] = "1440x900"
         self._started = time() - 120
+        self._cpu_count = 4
         self._memory = None
         self._service_states = {}
         self._breaker = {"tripped": True, "reason": "", "until": None}
@@ -59,7 +60,9 @@ class MockBackend:
             state="Running" if running else "Off",
             uptime_sec=max(0, int(now - self._started)) if running else 0,
             uptime_started_at=iso_utc(self._started) if running else None,
-            cpu_count=4, dynamic_memory=memory is not None,
+            cpu_count=self._cpu_count, dynamic_memory=bool(memory and "id" in memory),
+            gpu_partition={"state": "detached", "adapter_count": 0},
+            memory_startup_mb=memory["startup_mb"] if memory else 0,
             memory_assigned_mb=memory["startup_mb"] if running and memory else 0,
             memory_demand_mb=2048 if running else 0,
             memory_min_mb=memory["min_mb"] if memory else 0,
@@ -158,6 +161,7 @@ class MockBackend:
         self._rdp = disconnected_layout()
         self._layout_epoch = None
         self._layout_seq = 0
+        self._cpu_count = 4
         self._memory = None
         self._started = self._heartbeat = None
         self._checked = ""
@@ -222,6 +226,25 @@ class MockBackend:
                 self._started = time()
             return self.snapshot()["vm"]
 
+    def _restart_for_preset(self, allow_restart):
+        if self._started is not None:
+            if allow_restart is not True:
+                raise BackendError("CONFIRM_RESTART_REQUIRED", "Applying this preset requires restarting the VM.")
+            self._disconnect_rdp()
+            self._started = time()
+
+    def vm_apply_compute_preset(self, cpu_count=None, fixed_memory_mb=None, allow_restart=False, *,
+                                expected_snapshot_epoch=None):
+        with self._lock:
+            self._require_action_epoch(expected_snapshot_epoch)
+            validate_compute(self._config["vm"], cpu_count, fixed_memory_mb)
+            self._restart_for_preset(allow_restart)
+            if cpu_count is not None:
+                self._cpu_count = cpu_count
+            if fixed_memory_mb is not None:
+                self._memory = dict.fromkeys(("min_mb", "startup_mb", "max_mb"), fixed_memory_mb)
+            return self.snapshot()["vm"]
+
     def vm_apply_memory_preset(self, preset_id, allow_restart, *, expected_snapshot_epoch: str | None = None):
         with self._lock:
             self._require_action_epoch(expected_snapshot_epoch)
@@ -229,11 +252,7 @@ class MockBackend:
             preset = next((p for p in config["vm"]["memory_presets_mb"] if p["id"] == preset_id), None)
             if preset is None:
                 raise BackendError("NOT_FOUND", "The memory preset was not found.")
-            if self._started is not None:
-                if not allow_restart:
-                    raise BackendError("CONFIRM_RESTART_REQUIRED", "Applying this preset requires restarting the VM.")
-                self._disconnect_rdp()
-                self._started = time()
+            self._restart_for_preset(allow_restart)
             self._memory = preset
             return self.snapshot()["vm"]
 

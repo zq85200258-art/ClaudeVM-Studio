@@ -1,14 +1,15 @@
 import { useRef, useState } from 'react';
 import { Cpu, Layers2, Lock, Palette, ShieldCheck } from 'lucide-react';
-import { motion } from 'motion/react';
 import { AppearanceControls } from '../components/AppearanceControls';
 import { ConfirmPopover } from '../components/GlassPopover';
 import { GlassSegmented } from '../components/GlassSegmented';
 import { bridgeClient } from '../services/bridge';
-import type { AppearanceSettings, CatalogAction, CockpitSnapshot, MemoryPreset, ProfileCatalog,
+import type { AppearanceSettings, CatalogAction, CockpitSnapshot, ProfileCatalog,
   IsolationAudit, IsolationCheck, ProfileDefinition, ThemeMode, TransportKind } from '../types/api';
 import { hasPlaintextConfigFields } from '../utils/configAi';
-import { SPRING_SURFACE } from '../utils/springs';
+import {
+  computeChanges, DEFAULT_CPUS, DEFAULT_FIXED_MB, dynamicLock, gpuPartition, liveMemoryLabel, matchesMemory,
+} from '../utils/compute';
 
 interface SettingsViewProps {
   snapshot: CockpitSnapshot;
@@ -24,7 +25,7 @@ interface SettingsViewProps {
   onRunAudit: (profileId: string, revision: number) => Promise<void>;
   onCancelAudit: () => Promise<void>;
   onChangeAppearance: (next: AppearanceSettings) => void;
-  onApplyMemoryPreset: (presetId: string) => void;
+  onApplyCompute: (changes: ReturnType<typeof computeChanges>, confirmed: boolean) => void;
   onToggleClipboard: (enabled: boolean) => void;
 }
 
@@ -187,14 +188,16 @@ const CHECK_LABELS: Record<IsolationCheck, string> = {
   egress_boundary: '网络出站边界',
   proxied_egress: '代理出口',
   identity_drift: '身份绑定一致性',
+  gpu_acceleration: 'GPU 加速',
+  memory_footprint: '内存配置',
 };
 
 const AUDIT_STATUS = { pass: '通过', warn: '需核实', fail: '发现偏差', skip: '跳过' };
 
 function AuditSettings({
-  catalog, auditPending, auditProfileId, auditResult, auditMessage, onRunAudit, onCancelAudit,
+  anchor, catalog, auditPending, auditProfileId, auditResult, auditMessage, onRunAudit, onCancelAudit,
 }: Pick<SettingsViewProps, 'catalog' | 'auditPending' | 'auditProfileId' | 'auditResult'
-  | 'auditMessage' | 'onRunAudit' | 'onCancelAudit'>) {
+  | 'auditMessage' | 'onRunAudit' | 'onCancelAudit'> & { anchor: React.Ref<HTMLElement> }) {
   const [selection, setSelection] = useState('');
   const [cancelling, setCancelling] = useState(false);
   if (!catalog) return null;
@@ -203,7 +206,7 @@ function AuditSettings({
   const hasAuditStatus = Boolean(auditPending || auditMessage || (auditResult && audited));
 
   return (
-    <section className="glass-surface glass-card profile-settings">
+    <section ref={anchor} className="glass-surface glass-card profile-settings">
       <div className="card-head">
         <div className="card-title"><ShieldCheck size={17} color="var(--accent)" /> 隔离审计</div>
       </div>
@@ -265,6 +268,88 @@ function AuditSettings({
   );
 }
 
+function ComputeCard({
+  snapshot: { vm, config_summary: presets }, pendingAction, onApplyCompute, catalog, auditPending, onRunAudit,
+}: Pick<SettingsViewProps, 'snapshot' | 'pendingAction' | 'onApplyCompute' | 'catalog' | 'auditPending' | 'onRunAudit'>) {
+  const applyRef = useRef<HTMLButtonElement>(null);
+  const cpus = presets.cpu_presets ?? DEFAULT_CPUS;
+  const fixed = presets.fixed_memory_presets_mb ?? DEFAULT_FIXED_MB;
+  const dynamic = presets.memory_presets_mb;
+  const gpu = gpuPartition(vm);
+  const gpuLabel = { attached: '已连接', detached: '未配置', unavailable: '不可用', conflict: '异常', unknown: '未知' }[gpu.state];
+  const lock = dynamicLock(vm);
+  const [cpu, setCpu] = useState(vm.cpu_count);
+  const [mode, setMode] = useState(vm.dynamic_memory ? 'dynamic' : 'fixed');
+  const [fixedMb, setFixedMb] = useState(fixed.find((n) => matchesMemory(vm, n)) ?? (vm.dynamic_memory ? fixed[0] : undefined));
+  const [dynamicId, setDynamicId] = useState(dynamic.find((p) => matchesMemory(vm, p))?.id ?? (!vm.dynamic_memory ? dynamic[0]?.id : undefined));
+  const [confirm, setConfirm] = useState(false);
+  const isFixed = mode === 'fixed';
+  const memory = isFixed ? fixedMb : dynamic.find((p) => p.id === dynamicId);
+  const changes = computeChanges(vm, cpu, memory);
+  const split = changes.dynamicId !== undefined && cpu !== vm.cpu_count;
+  const running = vm.state === 'Running';
+  const busy = pendingAction !== null || auditPending;
+  const disabled = busy || (!running && vm.state !== 'Off') || split || !changes.diff.length
+    || (!isFixed && Boolean(lock) && changes.dynamicId !== undefined)
+    || (memory === undefined && isFixed === vm.dynamic_memory);
+  const applying = pendingAction === 'vm_apply_compute_preset' || pendingAction === 'vm_apply_memory_preset';
+
+  return (
+    <section className="glass-surface glass-card compute-card">
+      <div className="card-head">
+        <div className="card-title"><Cpu size={17} color="var(--accent)" /> 工作站算力</div>
+        <span className={`badge ${gpu.state === 'attached' ? 'ok' : lock ? 'warn' : ''}`}>GPU-PV · {gpuLabel}</span>
+      </div>
+      <div className="card-sub tabular">
+        当前 {vm.cpu_count} vCPU · {liveMemoryLabel(vm)}<br />
+        {vm.state === 'Off' ? '已关机，未分配内存' : `已分配 ${(vm.memory_assigned_mb / 1024).toFixed(1)} GB · 需求 ${(vm.memory_demand_mb / 1024).toFixed(1)} GB`}
+        {' · '}宿主机可用 {(vm.host_ram_free_mb / 1024).toFixed(1)} GB
+      </div>
+      <fieldset disabled={busy || confirm} className="compute-controls">
+        <GlassSegmented ariaLabel="处理器" layoutId="compute-cpu" value={String(cpu)}
+          options={cpus.map((n) => ({ value: String(n), label: `${n} vCPU` }))}
+          onChange={(value) => setCpu(Number(value))} />
+        <div className="compute-modes">
+          <GlassSegmented ariaLabel="内存模式" layoutId="compute-mode" value={mode}
+            options={lock ? [{ value: 'fixed', label: '固定内存' }] : [
+              { value: 'fixed', label: '固定内存' }, { value: 'dynamic', label: '动态内存' },
+            ]}
+            onChange={setMode} />
+          {lock && <span className="badge warn"><Lock size={12} /> {lock.message}</span>}
+        </div>
+        {isFixed ? (
+          <GlassSegmented ariaLabel="固定内存容量" layoutId="compute-fixed" value={String(fixedMb)}
+            options={fixed.map((n) => ({ value: String(n), label: `${n / 1024} GB` }))}
+            onChange={(value) => setFixedMb(Number(value))} />
+        ) : !lock && (
+          <GlassSegmented ariaLabel="动态内存档位" layoutId="compute-dynamic" value={dynamicId ?? ''}
+            options={dynamic.map((p) => ({ value: p.id, label: p.label }))}
+            onChange={setDynamicId} />
+        )}
+      </fieldset>
+      <div className="card-sub" role="status">
+        {!running && vm.state !== 'Off' ? '请在运行中或关机时应用配置。'
+          : split ? '动态内存与处理器需分别应用，请先还原其中一项。'
+          : changes.diff.join('、') || '当前配置已生效'}
+      </div>
+      <div className="compute-actions">
+        <button type="button" className="btn" disabled={busy || !catalog}
+          onClick={() => catalog && void onRunAudit(catalog.active_profile_id, catalog.catalog_revision)}>
+          <ShieldCheck size={14} /> {auditPending ? '审计中' : '运行 11 项审计'}
+        </button>
+        <button type="button" ref={applyRef} className="btn btn-primary" disabled={disabled}
+          onClick={() => running ? setConfirm(true) : onApplyCompute(changes, false)}>
+          {applying ? '应用中' : '应用配置'}
+        </button>
+      </div>
+      <ConfirmPopover open={confirm && running} anchorRef={applyRef} onClose={() => setConfirm(false)}
+        onConfirm={() => onApplyCompute(changes, true)} title="重启并应用配置？"
+        description={`${changes.diff.join('、')}。远程桌面将断开，请先保存客机中的工作。`}
+        confirmLabel="确认重启" cancelLabel="取消" align="end" width={320} tone="danger" disabled={disabled} />
+    </section>
+  );
+}
+
 export function SettingsView({
   snapshot,
   appearance,
@@ -279,18 +364,18 @@ export function SettingsView({
   onRunAudit,
   onCancelAudit,
   onChangeAppearance,
-  onApplyMemoryPreset,
+  onApplyCompute,
   onToggleClipboard,
 }: SettingsViewProps) {
   const { vm, config_summary } = snapshot;
-  const [confirmPreset, setConfirmPreset] = useState<{ preset: MemoryPreset; anchorEl: HTMLButtonElement } | null>(null);
-  const memPct = Math.min(100, Math.round((vm.memory_demand_mb / Math.max(1, vm.memory_max_mb)) * 100));
-  const isApplyingMem = pendingAction === 'vm_apply_memory_preset';
+  const auditAnchor = useRef<HTMLElement>(null);
+  const hardwareKey = JSON.stringify([vm.cpu_count, liveMemoryLabel(vm), vm.state, gpuPartition(vm), config_summary]);
 
   return (
     <div className="view-scroll">
       <ProfileSettings catalog={catalog} pendingAction={pendingAction} onCatalogAction={onCatalogAction} />
       <AuditSettings
+        anchor={auditAnchor}
         catalog={catalog}
         auditPending={auditPending}
         auditProfileId={auditProfileId}
@@ -300,84 +385,18 @@ export function SettingsView({
         onCancelAudit={onCancelAudit}
       />
       <div className="card-grid">
-        <section className="glass-surface glass-card">
-          <div className="card-head">
-            <div className="card-title">
-              <Cpu size={17} color="var(--accent)" />
-              <span>Hyper-V 动态内存档位</span>
-            </div>
-            <span className={`badge ${vm.dynamic_memory ? 'ok' : 'warn'}`}>
-              {vm.dynamic_memory ? '动态内存已开' : '静态锁定'}
-            </span>
-          </div>
-
-          <div>
-            <div className="kv-row" style={{ marginBottom: 6 }}>
-              <span className="kv-key">实际需求 / 当前分配 / 上限</span>
-              <span className="kv-val tabular">
-                {(vm.memory_demand_mb / 1024).toFixed(1)} / {(vm.memory_assigned_mb / 1024).toFixed(1)} /{' '}
-                {(vm.memory_max_mb / 1024).toFixed(0)} GB
-              </span>
-            </div>
-            <div className="gauge-track">
-              <motion.div
-                className="gauge-fill ok"
-                initial={false}
-                animate={{ width: `${memPct}%` }}
-                transition={SPRING_SURFACE}
-              />
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {config_summary.memory_presets_mb.map((preset) => {
-              const active = vm.memory_min_mb === preset.min_mb && vm.memory_max_mb === preset.max_mb;
-              const isSelectedForConfirm = confirmPreset?.preset.id === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`btn ${active ? 'btn-primary' : ''} ${active && !isApplyingMem ? 'btn-current' : ''} ${isSelectedForConfirm ? 'btn-active-icon' : ''}`}
-                  disabled={isApplyingMem || active}
-                  aria-current={active ? 'true' : undefined}
-                  aria-expanded={active ? undefined : isSelectedForConfirm}
-                  aria-haspopup={active ? undefined : 'dialog'}
-                  onClick={(e) => {
-                    if (isSelectedForConfirm) {
-                      setConfirmPreset(null);
-                    } else {
-                      setConfirmPreset({ preset, anchorEl: e.currentTarget });
-                    }
-                  }}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="card-sub">
-            宿主机当前可用内存 <strong className="tabular">{(vm.host_ram_free_mb / 1024).toFixed(1)} GB</strong> /{' '}
-            <span className="tabular">{(vm.host_ram_total_mb / 1024).toFixed(1)} GB</span>。
-          </div>
-
-          <ConfirmPopover
-            open={confirmPreset !== null}
-            anchorEl={confirmPreset?.anchorEl ?? null}
-            onClose={() => setConfirmPreset(null)}
-            onConfirm={() => {
-              if (confirmPreset) onApplyMemoryPreset(confirmPreset.preset.id);
-            }}
-            title={`切换为「${confirmPreset?.preset.label ?? ''}」？`}
-            description="应用新的动态内存档位需要重启虚拟机（约 30 秒），远程桌面会暂时断开。"
-            confirmLabel="确认重启应用"
-            cancelLabel="取消"
-            tone="danger"
-            align="start"
-            width={294}
-            disabled={isApplyingMem}
-          />
-        </section>
+        <ComputeCard
+          key={hardwareKey}
+          snapshot={snapshot}
+          pendingAction={pendingAction}
+          onApplyCompute={onApplyCompute}
+          auditPending={auditPending}
+          catalog={catalog}
+          onRunAudit={(id, revision) => {
+            auditAnchor.current?.scrollIntoView({ block: 'start' });
+            return onRunAudit(id, revision);
+          }}
+        />
 
         <section className="glass-surface glass-card">
           <div className="card-head">
@@ -400,7 +419,7 @@ export function SettingsView({
                 aria-checked={vm.policies.clipboard_enabled}
                 className={`ios-switch ${vm.policies.clipboard_enabled ? 'on' : ''}`}
                 onClick={() => onToggleClipboard(!vm.policies.clipboard_enabled)}
-                disabled={pendingAction === 'vm_toggle_clipboard'}
+                disabled={pendingAction !== null}
               />
             </div>
 

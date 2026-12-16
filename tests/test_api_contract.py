@@ -59,6 +59,49 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(self.api.profile_remove({"profile_id": "second", "catalog_revision": 1})["error"]["code"], "CONFIG_INVALID")
         self.assertTrue(self.api.profile_remove({"profile_id": "default", "catalog_revision": 1})["ok"])
 
+    def test_preset_edit_preserves_topology(self):
+        self.success(self.api.profile_create({"migrate": True, "catalog_revision": 0}))
+        epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        self.success(self.api.vm_connect({"expected_snapshot_epoch": epoch}))
+        self.success(self.api.save_config({"expected_snapshot_epoch": epoch, "vm": {
+            "cpu_presets": [6], "fixed_memory_presets_mb": [6144],
+        }}))
+        after = self.success(self.api.get_snapshot())
+        self.assertEqual(after["snapshot_epoch"], epoch)
+        self.assertEqual(after["vm"]["rdp_state"], "connected")
+        self.assertEqual(after["config_summary"]["cpu_presets"], [6])
+        self.assertEqual(after["config_summary"]["fixed_memory_presets_mb"], [6144])
+        self.assertEqual(self.success(self.api.profile_list())["catalog_revision"], 1)
+        self.error(self.api.vm_apply_compute_preset({"cpu_count": 8, "expected_snapshot_epoch": epoch}),
+                   "INVALID_PAYLOAD")
+
+    def test_compute_requires_current_epoch(self):
+        old = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        self.success(self.api.profile_create({"migrate": True, "catalog_revision": 0}))
+        apply = self.api.vm_apply_compute_preset
+        self.error(apply({"cpu_count": 8}), "PROFILE_CHANGED")
+        self.error(apply({"cpu_count": 8, "expected_snapshot_epoch": old}), "PROFILE_CHANGED")
+        epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
+        self.assertEqual(self.success(apply({"cpu_count": 8, "expected_snapshot_epoch": epoch}))["cpu_count"], 8)
+
+    def test_compute_rejects_unknown_preset(self):
+        for payload in ({}, {"cpu_count": True}, {"fixed_memory_mb": False}, {"cpu_count": 5},
+                        {"fixed_memory_mb": 1024}, {"cpu_count": 8, "allow_restart": 1},
+                        {"cpu_count": 8, "fixed_memory_mb": None}, {"cpu_count": 8.0}):
+            self.error(self.api.vm_apply_compute_preset(payload), "INVALID_PAYLOAD")
+
+    def test_compute_delta_changes_vm_only(self):
+        self.success(self.api.vm_power({"action": "stop"}))
+        cursor = self.cursor(self.success(self.api.get_snapshot()))
+        vm = self.success(self.api.vm_apply_compute_preset({"cpu_count": 8, "fixed_memory_mb": 12288}))
+        self.assertEqual(vm["gpu_partition"], {"state": "detached", "adapter_count": 0})
+        self.assertEqual(vm["memory_assigned_mb"], 0)
+        self.assertFalse(vm["dynamic_memory"])
+        for key in ("memory_startup_mb", "memory_min_mb", "memory_max_mb"):
+            self.assertEqual(vm[key], 12288)
+        self.assertEqual(self.success(self.api.get_snapshot_delta(cursor))["changed"], {"vm": vm})
+        self.assertEqual(self.success(self.api.vm_power({"action": "start"}))["memory_assigned_mb"], 12288)
+
     def test_public_api_and_payload_signatures(self):
         public = {name for name in dir(self.api) if not name.startswith("_")}
         self.assertEqual(public, ACTIONS | {"get_snapshot", "get_snapshot_delta", "get_config"})
@@ -99,7 +142,7 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(config["schema_version"], "1.1")
         self.assertEqual(set(snapshot["vm"]), {
             "name", "state", "uptime_sec", "uptime_started_at", "cpu_count", "dynamic_memory", "memory_assigned_mb",
-            "memory_demand_mb", "memory_min_mb", "memory_max_mb", "host_ram_free_mb", "host_ram_total_mb",
+            "memory_startup_mb", "gpu_partition", "memory_demand_mb", "memory_min_mb", "memory_max_mb", "host_ram_free_mb", "host_ram_total_mb",
             "rdp_state", "rdp_resolution", "rdp_status_text", "policies",
         })
         self.assertEqual(set(snapshot["network"]), {
@@ -112,7 +155,7 @@ class MockApiTests(unittest.TestCase):
             "queues", "quota", "circuit_breaker", "sessions", "default_effort", "effort_source", "effort_revision",
         })
         self.assertEqual(set(snapshot["config_summary"]), {
-            "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
+            "cpu_presets", "fixed_memory_presets_mb", "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
         })
 
     @staticmethod
@@ -365,6 +408,7 @@ class MockApiTests(unittest.TestCase):
             (self.api.vm_connect, {}),
             (self.api.vm_disconnect, {}),
             (self.api.vm_power, {"action": "start"}),
+            (self.api.vm_apply_compute_preset, {"cpu_count": 8, "allow_restart": True}),
             (self.api.vm_apply_memory_preset, {"preset_id": "balanced", "allow_restart": True}),
             (self.api.vm_toggle_clipboard, {"enabled": True}),
             (self.api.network_restart_gateway, {}),

@@ -115,7 +115,7 @@ class HttpTests(unittest.TestCase):
         status, _, response = self.request("POST", url, payload)
         self.assertEqual(status, 200)
         self.assertTrue(response["ok"])
-        self.assertEqual(len(response["data"]["checks"]), 9)
+        self.assertEqual(len(response["data"]["checks"]), 11)
         self.assertEqual(self.request("POST", url, {**payload, "catalog_revision": -1})[2]["error"]["code"],
                          "INVALID_PAYLOAD")
         self.assertEqual(self.request("POST", url, payload, headers={"Origin": "https://example.invalid"})[0], 403)
@@ -160,6 +160,12 @@ class HttpTests(unittest.TestCase):
         code, _, confirm = self.request("POST", "actions/vm_apply_memory_preset", {"preset_id": "heavy"})
         self.assertEqual(code, 200)
         self.assertEqual(confirm["error"]["code"], "CONFIRM_RESTART_REQUIRED")
+
+    def test_compute_http_action(self):
+        code, _, response = self.request("POST", "actions/vm_apply_compute_preset",
+                                         {"cpu_count": 8, "allow_restart": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(response["data"]["cpu_count"], 8)
 
     def test_plan_update_via_allowlisted_action(self):
         code, headers, result = self.request("POST", "actions/bridge_update_plan_settings", {

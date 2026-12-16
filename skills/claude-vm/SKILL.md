@@ -1,13 +1,11 @@
 ---
 name: claude-vm
-description: Delegate coding, architecture review, and refactoring tasks to Claude Code running inside an isolated guest VM via the `claude-vm` MCP server (`claude_vm_status`, `claude_ask`, `claude_code`). Enforces the Zero-CN pure-ASCII airlock, the Anthropic Usage Policy & Consumer ToS pre-flight compliance gate (updated 2026-12-08, including cryptanalysis/key-breaking, license/DRM cracking, cyber abuse, deceptive campaigns, distillation, and OAuth rules), standing Opus-only model policy (`model="opus"` default; never downgrade to `sonnet` unless a model stronger than Opus exists), and Claude Pro session/quota/circuit-breaker discipline (`resume_session_id="auto"`).
+description: Use for authorized Claude Code delegation to an isolated Hyper-V guest via MCP. Check policy, ASCII staging, Opus quota and session health, checkpoint long jobs, recover partial work and quarantine exported artifacts.
 ---
 
-# `claude-vm` — Isolated Claude Code Delegation Skill
+# Claude VM delegation
 
-Use the `claude-vm` MCP tools (`claude_vm_status`, `claude_ask`, `claude_code`) when you want Claude Code (`opus` by default) inside your isolated guest VM to review code, design architecture, or implement edits.
-
-All outbound prompts, `project_slug` values, file paths, and file contents must pass through a deterministic fail-closed Airlock & Usage Policy pre-flight scanner (`<bridge-root>/gate.py`) before crossing the host-to-guest boundary.
+Use `claude-vm` for an authorized review or edit. Apply sections 1 and 2 before staging anything. The host runs `<bridge-root>/gate.py` on outbound prompts, project slugs, paths and contents. Keep all local configuration on the host.
 
 ## 1. Anthropic Usage Policy & ToS Pre-Flight Gate (Updated 2026-12-08)
 
@@ -42,7 +40,7 @@ Before calling `claude_ask` or `claude_code` on a **policy-compliant** task, rew
    - Zero CJK characters, zero fullwidth punctuation (`，`, `。`, `！`, `（`), zero NUL/control bytes.
    - Zero encoded CJK bypasses (`\u4e2d`, `\U00004e2d`, `&#20013;`, `&#x4e2d;`, `%E4%B8%AD`, punycode `xn--...`).
    - Zero Pinyin identifiers or regional platform/brand/locale markers (`BV1...` IDs, `.cn` domains, `RMB`/`CNY`, `+86`, `+08:00`, `UTC+8`/`GMT+8`, `Asia/Shanghai`, `zh-CN`/`zh-TW`/`zh-HK`, `GBK`/`GB18030`, standalone regional mail domains).
-   - Zero host paths, usernames, machine names, VM names, or proxy/VPN software/IP/UUID identifiers (e.g. your real gateway IPs, internal bridge subnets like `172.16.0.1/.2`, VPS provider names, or host directory paths).
+   - Zero host paths, usernames, machine names, VM names, or proxy/VPN software/IP/UUID identifiers (e.g. your real gateway IPs, internal bridge subnets, VPS provider names, or host directory paths).
    - **Secret & credential hygiene**: Never send private keys (`-----BEGIN ... PRIVATE KEY-----`), API/OAuth tokens (`sk-ant-`, `CLAUDE_CODE_OAUTH_TOKEN=...`, `ANTHROPIC_API_KEY=...`, `sk-...`, `AIza...`, `AKIA...`, `ghp_...`, `github_pat_...`, `glpat-...`, `xox...`, `hf_...`, `sk_live_...`, `rk_live_...`), `Bearer` tokens, JWTs (`eyJ...`), 5x5 Windows/software product keys, or credential URLs (`://user:pass@`). Host staging blocks OS directories (`C:\Windows`, `C:\ProgramData`), dotfiles/dotdirs (`.secrets`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.claude`, `.gemini`), VCS dirs (`.git`, `.svn`, `.hg`), sensitive basenames (`id_rsa`, `id_ed25519`, `.env*`, `.netrc`, `.npmrc`, `.pypirc`, `credentials.json`), multi-suffix blocked extensions (e.g. `foo.pem.bak`), trailing space/dot path components, and symlinks/reparse points.
 3. **Keep a local host-side mapping table**:
    - Record temporary pseudonym mappings in host working notes only (never send the mapping table to the VM). Restore real terms locally after receiving `response_text` / `outputs_dir` files.
@@ -59,7 +57,7 @@ Before calling `claude_ask` or `claude_code` on a **policy-compliant** task, rew
 3. **Avoid high-volume automated agentic loops**:
    - Single-flight lock (`state/client.lock` + active `queued`/`running` VM queue guard): never parallelize calls.
    - MCP server enforces **configurable randomized spacing (0–35 seconds by default)** between jobs and rolling Pro call budgets (`state/call_history.json`: max **12 calls / 60 min** and **30 calls / 5 h**).
-   - Keep `max_turns` reasonable (do not run unattended recursive edit/test loops on a consumer Pro account). Minimum `timeout_sec` is `30` (`+45s` grace).
+   - Keep `max_turns` reasonable (do not run unattended recursive edit/test loops on a consumer Pro account). For long jobs, distinguish the turn limit from the client wait window in section 4.
    - **Consumer ToS boundary note**: For heavy automated CI/batch pipelines, Anthropic expects metered Console API keys rather than consumer Pro subscriptions.
 4. **Hard circuit breakers — NEVER auto-retry**:
    - `rate_limited`: trips `state/circuit_breaker.json` for **1800s (30 min)**; stop immediately.
@@ -67,10 +65,76 @@ Before calling `claude_ask` or `claude_code` on a **policy-compliant** task, rew
    - `policy_blocked` *(e.g., `cryptanalysis` / Usage Policy block)*: trips **manual-clear hard breaker** (`blocked_until: null`). Stop immediately — do NOT reword or resend the prompt; report to the user.
    - `account_restricted` *(e.g., `claude.ai/restricted` / account suspended)*: trips **manual-clear hard breaker** (`blocked_until: null`). Stop immediately — do NOT retry, do NOT open alt accounts; ask the user to inspect/appeal at `claude.ai/restricted`.
 
-## 4. Tool Reference
+### Official quota percentages (v2.1)
 
-- **`claude_vm_status()`**: Reports configured gateway ports (e.g., `127.0.0.1:1080`, `172.16.0.1:8080`), daemon health/staleness (`90s` threshold), `daemon_status`, queue counts, cooldown elapsed time, rolling `call_budget` (`1h`/`5h`), `circuit_breaker` state, and saved sessions.
-- **`claude_ask(prompt, project_slug="default", files=[], inline_files=[], model="opus", effort=<optional>, resume_session_id=None, max_turns=10, timeout_sec=420)`**: Read-only mode inside the VM (`Read`, `Grep`, `Glob`). Prefer `inline_files: [{path, content}]` for translated snippets.
-- **`claude_code(prompt, project_slug="default", files=[], inline_files=[], target_root=None, allow_bash=False, model="opus", effort=<optional>, resume_session_id=None, max_turns=15, timeout_sec=600)`**: Edit mode inside the VM (`Read`, `Edit`, `Write`, `Grep`, `Glob`, plus `Bash` only when `allow_bash=True`). Changed/new files return under `outputs_dir`.
+Before heavy work, call `claude_vm_status()` and inspect both `official_quota.five_hour.used_percent` and `official_quota.seven_day.used_percent`. These are percentages already used. Check freshness and treat missing readings as unknown. Call counts measure pacing separately.
 
-Both tools accept `effort` as `auto`, `low`, `medium`, `high`, `xhigh` or `max`. Omit it to inherit the Bridge's `policy.default_effort`. Pass `"auto"` to use the guest CLI's default even when the Bridge config sets a fixed level. Choose higher levels when task complexity warrants them and the guest model supports them.
+- At **75% or more** in the five-hour window, stop new work and alert the user with both readings. Wait for a reset or explicit direction. Continue tracking a detached job by ID.
+- The bridge blocks `xhigh` and `max` at `quota_high_watermark_percent` (default **80%**). Only set `allow_high_quota=True` with explicit user approval for that call. All policy checks, pacing limits and breakers still apply.
+
+## 4. Long jobs (1–2+ hours) and checkpoints
+
+1. **Plan the checkpoints.** Use `effort="high"` for routine Opus 5.5 work. Reserve `xhigh` and `max` for compact, difficult reasoning or debugging. **Never use `claude_ask` with `xhigh` or `max` to generate a large multi-section document in one stdout response.** For any deliverable over roughly 1,500 words **or** spanning multiple phases, use `claude_code` and instruct Claude to `Write` each section or chapter to disk as it finishes. Alternatively, split the work into phased `effort="high"` turns, saving each result locally before the next turn.
+2. **Launch once.** `timeout_sec=0` is the default and removes the wall-clock limit. Active jobs in this mode are never `taskkill`-ed for elapsed time. `max_turns` remains bounded at 1–500, defaulting to 25 for `claude_ask` and 80 for `claude_code`. Example after pre-flight and quota checks:
+
+   ```python
+   run = claude_code(
+       prompt="Write one chapter at a time to chapters/. Save each with Write before starting the next. Return a short index.",
+       project_slug="design-guide", effort="high", async_job=True,
+       timeout_sec=0, max_turns=80,
+   )
+   ```
+
+3. **Keep the job ID.** With `async_job=True` or when one MCP `wait_sec` window (default 600 seconds) expires while work continues, expect `{"state": "running", "detached": True, "job_id": ...}`. Detaching leaves the guest process running and the single-flight slot occupied. Never resubmit to extend a wait.
+4. **Follow the same job.** Check `claude_job_status(job_id)` for progress. Use `claude_job_wait(job_id, wait_sec=600)` for another bounded wait and repeat as needed. To stop, call `claude_job_cancel(job_id)` and follow the same ID through finalization to collect all available partial work. Keep completed files and inspect the final response.
+5. **Zero blind retries.** The runner captures incremental output with `--include-partial-messages`. Two consecutive `ECONNRESET` API drops end the run with `state="network_interrupted"` to cut off retry storms. On `network_interrupted`, `timeout` or `cancelled`, **first inspect `partial_response_text`, `outputs_dir` and a fresh `official_quota.five_hour.used_percent`**. Review `changed_files` and `resumable_session_id`. Preserve usable sections, identify the last checkpoint and report what remains. Never automatically retry a `max` or `xhigh` call. If continuing is authorized and quota permits, resume only missing work at `high` with the returned session UUID as `resume_session_id` when available. `"auto"` can point to an older successful run.
+
+## 5. Guest rendering and single-file export (v2.2)
+
+On supported hardware, use the GPU-PV (GPU partitioning) workstation profile with **8+ vCPUs and 16 GB fixed RAM**. Check guest drivers with `tools/Test-GuestGpu.ps1` before relying on DX12, CUDA, NVENC, OpenGL/Vulkan or Blender 3D rendering. Keep host filesystems unmounted and drive redirection off.
+
+For `.png`, `.jpg`, `.jpeg`, `.webp`, `.exr`, `.tif`, `.mp4`, `.mov`, `.webm`, `.wav`, `.flac`, `.blend`, `.glb`, `.obj`, and `.zip`, use `tools/Export-VmArtifact.ps1` **one file at a time**. Have Claude save the artifact in the designated guest drop directory. On the host, specify one leaf name, the configured VM and credential, and a quarantine directory. Preview first, then repeat with `-Apply` after review.
+
+```powershell
+$export = @{
+    VmId = $vmId
+    CredentialFile = $credentialFile
+    FileName = 'preview.png'
+    GuestDropRoot = $guestDropRoot
+    HostQuarantineDir = $quarantine
+}
+.\tools\Export-VmArtifact.ps1 @export
+.\tools\Export-VmArtifact.ps1 @export -Apply
+```
+
+The transfer pins open file handles to keep the validated objects fixed. Inspect each quarantined file before opening or promoting it. Export dependencies separately. Keep credentials, local paths and the mapping table out of Claude prompts.
+
+## 6. MCP tool reference
+
+Use named arguments. Check the connected server advertises all six tools before starting a long job.
+
+```text
+claude_vm_status()
+claude_ask(prompt, project_slug="default", files=[], inline_files=[],
+           model="opus", effort=<optional>, resume_session_id=None,
+           max_turns=25, timeout_sec=0, wait_sec=600, async_job=False,
+           allow_high_quota=False)
+claude_code(prompt, project_slug="default", files=[], inline_files=[],
+            target_root=None, allow_bash=False, model="opus", effort=<optional>,
+            resume_session_id=None, max_turns=80, timeout_sec=0, wait_sec=600,
+            async_job=False, allow_high_quota=False)
+claude_job_status(job_id)
+claude_job_wait(job_id, project_slug=None, wait_sec=600)
+claude_job_cancel(job_id, wait_sec=30)
+```
+
+| Tool | Use |
+| --- | --- |
+| `claude_vm_status` | Inspect configured gateway ports, `daemon_status`, authentication, heartbeat (stale after 90s), queue, cooldown, `call_budget`, `official_quota`, `active_job_progress`, `circuit_breaker` and sessions. |
+| `claude_ask` | Read-only review with `Read`, `Grep` and `Glob`. Prefer `inline_files=[{"path": "sample.py", "content": "..."}]` for translated snippets. |
+| `claude_code` | Adds `Edit` and `Write`. Enable `Bash` only via `allow_bash=True`. Review returned changes under `outputs_dir`. |
+| `claude_job_status` | Read progress or terminal state without starting a new run. |
+| `claude_job_wait` | Wait one more window for the existing job and collect its result when ready. |
+| `claude_job_cancel` | Request a clean stop and recover available text, files and session metadata. |
+
+For both launch tools, omit `effort` to inherit `policy.default_effort`. Explicit `"auto"` selects the guest CLI default. Other levels are `low`, `medium`, `high`, `xhigh` and `max`. Follow sections 3–4 for effort and quota decisions.

@@ -45,9 +45,25 @@ export interface VmPolicies {
   audio_capture_blocked: boolean;
 }
 
+export type GpuPartitionState = 'unknown' | 'unavailable' | 'detached' | 'attached' | 'conflict';
+
+export interface GpuPartitionSnapshot {
+  state: GpuPartitionState;
+  adapter_count: number | null;
+}
+
+export interface ComputePresetRequest {
+  cpu_count?: number;
+  fixed_memory_mb?: number;
+  allow_restart?: boolean;
+  expected_snapshot_epoch?: string;
+}
+
 export interface VmSnapshot {
+  memory_startup_mb: number;
+  gpu_partition: GpuPartitionSnapshot;
   name: string;
-  state: 'Running' | 'Off' | 'Starting' | 'Stopping' | 'Saved' | 'Unknown';
+  state: 'Running' | 'Off' | 'Starting' | 'Stopping' | 'Saved' | 'Paused' | 'Unknown';
   uptime_sec: number;
   uptime_started_at: string | null;
   cpu_count: number;
@@ -213,6 +229,8 @@ export interface EditableConfig {
       fixed_resolution: '' | '1920x1080' | '1600x900';
       dpi_scale_percent: number;
     };
+    cpu_presets: number[];
+    fixed_memory_presets_mb: number[];
     memory_presets_mb: MemoryPreset[];
   };
   network: {
@@ -289,6 +307,7 @@ export interface ProfileCatalog {
 export const ISOLATION_CHECKS = [
   'rdp_locks', 'profile_uniqueness', 'placeholders', 'guest_locale', 'guest_timezone',
   'guest_clock', 'egress_boundary', 'proxied_egress', 'identity_drift',
+  'gpu_acceleration', 'memory_footprint',
 ] as const;
 
 export type IsolationCheck = typeof ISOLATION_CHECKS[number];
@@ -333,6 +352,8 @@ export interface ConfigSummary {
   theme: 'auto' | 'light' | 'dark';
   language: string;
   poll_interval_ms: number;
+  cpu_presets: number[];
+  fixed_memory_presets_mb: number[];
   memory_presets_mb: MemoryPreset[];
 }
 

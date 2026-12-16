@@ -1,5 +1,6 @@
 """Live state, with slow probes isolated from snapshot and layout calls."""
 
+from contextlib import nullcontext, suppress
 from copy import deepcopy
 from random import uniform
 from threading import Event, Lock, RLock, Thread
@@ -19,7 +20,7 @@ from .config_store import (
 )
 from .isolation_audit import AuditBinding, AuditOperation, changed, inspect_isolation, report
 from .rdp_dock import RdpDock, disconnected_layout
-from .state import SnapshotState, connect_result, snapshot_for, with_rdp
+from .state import SnapshotState, connect_result, snapshot_for, validate_compute, with_rdp
 
 
 class LiveBackend:
@@ -649,7 +650,11 @@ class LiveBackend:
                 self._deep_pending = not demo and bool(config["network"]["trace_url"])
             elif schedule_changed and config["network"]["trace_url"]:
                 self._schedule_trace()
-            self._state.commit(**fresh)
+            if vm_target_changed or binding_changed:
+                self._state = SnapshotState(fresh)
+                self._snapshot = self._state.values
+            else:
+                self._state.commit(**fresh)
         self._wake.set()
         self._medium_wake.set()
         return {key: value for key, value in config.items() if key != "sampling"}
@@ -716,21 +721,139 @@ class LiveBackend:
             self._publish("vm", adapter.inspect(), section_generation, restarted=action == "restart")
             return self.snapshot()["vm"]
 
+    def vm_apply_compute_preset(self, cpu_count=None, fixed_memory_mb=None, allow_restart=False, *,
+                                expected_snapshot_epoch=None):
+        with self._action_lock, self._blocks["vm"]:
+            with self._state_lock:
+                self._require_action_epoch_locked(expected_snapshot_epoch)
+            config, _, _, _ = self._current(require_local=True)
+            validate_compute(config["vm"], cpu_count, fixed_memory_mb)
+            memory = None
+            if fixed_memory_mb is not None:
+                memory = {"dynamic_memory": False, "memory_startup_mb": fixed_memory_mb,
+                          "memory_min_mb": fixed_memory_mb, "memory_max_mb": fixed_memory_mb}
+            return self._apply_compute(config, cpu_count, memory, allow_restart)
+
     def vm_apply_memory_preset(self, preset_id, allow_restart, *, expected_snapshot_epoch: str | None = None):
         with self._action_lock, self._blocks["vm"]:
             with self._state_lock:
                 self._require_action_epoch_locked(expected_snapshot_epoch)
             config, _, _, _ = self._current(require_local=True)
-            vm = config["vm"]
-            preset = next((p for p in vm["memory_presets_mb"] if p["id"] == preset_id), None)
+            preset = next((p for p in config["vm"]["memory_presets_mb"] if p["id"] == preset_id), None)
             if preset is None:
                 raise BackendError("NOT_FOUND", "The memory preset was not found.")
-            adapter = HyperVAdapter(vm)
-            section_generation = self._begin_vm_action()
-            adapter.apply_preset(preset, allow_restart)
-            self._publish_rdp(self.dock.disconnect())
-            self._publish("vm", adapter.inspect(), section_generation, restarted=True)
-            return self.snapshot()["vm"]
+            memory = {"dynamic_memory": True, "memory_startup_mb": preset["startup_mb"],
+                      "memory_min_mb": preset["min_mb"], "memory_max_mb": preset["max_mb"]}
+            return self._apply_compute(config, None, memory, allow_restart)
+
+    @staticmethod
+    def _check_dynamic_gpu(vm):
+        state = (vm.get("gpu_partition") or {}).get("state")
+        if state in ("attached", "conflict"):
+            raise BackendError("GPU_REQUIRES_FIXED_MEMORY", "GPU partitions require fixed memory.")
+        if state not in ("detached", "unavailable"):
+            raise BackendError("GPU_STATE_UNKNOWN", "The GPU partition could not be verified.")
+
+    def _apply_compute(self, config, cpu_count, memory, allow_restart):
+        adapter = HyperVAdapter(config["vm"])
+        before = adapter.inspect()
+        if before["state"] not in ("Running", "Off"):
+            raise BackendError("VM_STATE_UNSUPPORTED", "Apply presets only to a running or stopped VM.")
+        running = before["state"] == "Running"
+        if memory and memory["dynamic_memory"]:
+            self._check_dynamic_gpu(before)
+        if running and allow_restart is not True:
+            raise BackendError("CONFIRM_RESTART_REQUIRED", "Applying this preset requires restarting the VM.")
+        fields = ("cpu_count", "dynamic_memory", "memory_startup_mb", "memory_min_mb", "memory_max_mb")
+        original = {key: before[key] for key in fields}
+        if not (original["cpu_count"] > 0 and
+                0 < original["memory_min_mb"] <= original["memory_startup_mb"] <= original["memory_max_mb"]):
+            raise BackendError("COMPUTE_VERIFY_FAILED", "The original VM settings could not be verified.")
+        target = {**original, **(memory or {}), "cpu_count": cpu_count or original["cpu_count"]}
+        available = before["host_ram_free_mb"] + (before["memory_assigned_mb"] if running else 0)
+        if target["cpu_count"] > adapter.host_logical_cpus() or target["memory_startup_mb"] > available:
+            raise BackendError("HOST_RESOURCES_INSUFFICIENT", "Insufficient host processors or free memory.")
+
+        guard = (self._bridge_adapter.hold_restart_guard()
+                 if running and config["bridge"]["enabled"] else nullcontext())
+        with guard as recheck:
+            if running:
+                if recheck:
+                    recheck()
+                try:
+                    if self.dock.quiesce() is False:
+                        raise RuntimeError
+                except Exception:
+                    raise BackendError("NATIVE_RDP_FAILED", "The desktop did not acknowledge detachment.") from None
+                self._publish_rdp(disconnected_layout())
+                if recheck:
+                    recheck()
+            generation = self._begin_vm_action()
+            try:
+                if running:
+                    adapter.power("stop")
+                self._write_compute(adapter, original, target, change_cpu=cpu_count is not None,
+                                    change_memory=memory is not None, running=running)
+            finally:
+                self._publish("vm", adapter.inspect(), generation, restarted=running)
+        return self.snapshot()["vm"]
+
+    @staticmethod
+    def _verify_compute(vm, expected):
+        if vm["state"] != "Off" or any(vm.get(key) != value for key, value in expected.items()):
+            raise BackendError("COMPUTE_VERIFY_FAILED", "Hyper-V settings differ from the expected values.")
+        if expected.get("dynamic_memory") is True:
+            LiveBackend._check_dynamic_gpu(vm)
+
+    @staticmethod
+    def _start_compute(adapter):
+        adapter.power("start")
+        if adapter.inspect()["state"] != "Running":
+            raise BackendError("COMPUTE_VERIFY_FAILED", "The VM did not return to Running.")
+
+    def _restore_compute(self, adapter, original, attempted_cpu, attempted_memory):
+        # A timed-out setter may already have committed. Restore each changed
+        # field independently and use readback as the final authority.
+        current = adapter.inspect()
+        if current["state"] == "Off":
+            if attempted_memory and any(current[k] != original[k] for k in original if k != "cpu_count"):
+                with suppress(BackendError):
+                    if original["dynamic_memory"]:
+                        self._check_dynamic_gpu(current)
+                    adapter.set_memory(original)
+            if attempted_cpu and current["cpu_count"] != original["cpu_count"]:
+                with suppress(BackendError):
+                    adapter.set_cpu(original["cpu_count"])
+        self._verify_compute(adapter.inspect(), original)
+
+    def _write_compute(self, adapter, original, target, *, change_cpu, change_memory, running):
+        attempted_cpu = attempted_memory = False
+        try:
+            offline = adapter.inspect()
+            self._verify_compute(offline, original)
+            if change_memory and target["dynamic_memory"] and not original["dynamic_memory"]:
+                self._check_dynamic_gpu(offline)
+            if change_cpu:
+                attempted_cpu = True
+                adapter.set_cpu(target["cpu_count"])
+            if change_memory:
+                attempted_memory = True
+                adapter.set_memory(target)
+            self._verify_compute(adapter.inspect(), target)
+            if running:
+                self._start_compute(adapter)
+        except Exception as exc:
+            try:
+                if running and adapter.inspect()["state"] != "Off":
+                    adapter.power("stop")
+                self._restore_compute(adapter, original, attempted_cpu, attempted_memory)
+                if running:
+                    self._start_compute(adapter)
+            except Exception:
+                raise BackendError("COMPUTE_ROLLBACK_REQUIRED", "Verify VM settings and power state manually.") from None
+            if isinstance(exc, BackendError):
+                raise
+            raise BackendError("COMPUTE_VERIFY_FAILED", "The compute change could not be verified.") from exc
 
     def vm_toggle_clipboard(self, enabled, *, expected_snapshot_epoch: str | None = None):
         with self._action_lock:

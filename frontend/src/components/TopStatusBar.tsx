@@ -1,3 +1,4 @@
+import { gpuPartition, startupMb } from '../utils/compute';
 import { useEffect, useRef } from 'react';
 import { elapsedSeconds } from '../services/bridge';
 import { Moon, Palette, Power, RefreshCw, ShieldCheck, Sun, X } from 'lucide-react';
@@ -46,6 +47,9 @@ export function TopStatusBar({
   const theme = appearance.theme;
 
   const vmRunning = snapshot.vm.state === 'Running';
+  const gpu = gpuPartition(snapshot.vm).state;
+  const accelerator = { attached: 'GPU-PV', detached: 'CPU', unavailable: 'CPU', conflict: 'GPU 异常', unknown: 'GPU —' }[gpu];
+  const hardware = `${snapshot.vm.cpu_count}C · ${startupMb(snapshot.vm) / 1024}G`;
   const netOk = snapshot.network.gateway_state === 'online' && snapshot.network.exit_verified;
   const bridgeOk =
     snapshot.bridge.daemon_healthy &&
@@ -72,6 +76,7 @@ export function TopStatusBar({
 
   const isRefreshing = pendingAction === 'network_verify';
   const isPowering = pendingAction === 'vm_power';
+  const applying = pendingAction === 'vm_apply_compute_preset' || pendingAction === 'vm_apply_memory_preset';
   const isSwitchingProfile = pendingAction === 'switch_profile';
 
   return (
@@ -80,14 +85,16 @@ export function TopStatusBar({
         <div className="topbar-pills">
           <button
             type="button"
-            className="glass-pill tabular"
+            className="glass-pill tabular workstation-pill"
             onClick={() => onNavigate('settings')}
-            title="查看虚拟机内存与隔离设置"
+            title={`${snapshot.vm.name} · ${hardware} · ${accelerator} · 查看工作站算力`}
           >
             <span className={`dot ${vmRunning ? 'ok' : 'warn'}`} />
-            <span>{snapshot.vm.name}</span>
+            <span className="workstation-name">{snapshot.vm.name}</span>
             <span style={{ color: 'var(--text-tertiary)' }}>·</span>
             <span>{translateVmState(snapshot.vm.state)}</span>
+            <span className="workstation-spec">· {hardware}</span>
+            <span className={gpu === 'conflict' ? 'workstation-warning' : undefined}>· {accelerator}</span>
           </button>
 
           <button
@@ -121,7 +128,8 @@ export function TopStatusBar({
             type="button"
             className="btn"
             onClick={onRefresh}
-            disabled={isRefreshing || isSwitchingProfile}
+            disabled={isRefreshing || isSwitchingProfile || applying}
+            aria-label="巡检网络"
             title="立即复测网络端口与落地出口 IP"
           >
             <RefreshCw size={14} className={isRefreshing ? 'spin' : undefined} />
@@ -139,9 +147,10 @@ export function TopStatusBar({
                 onPowerToggle();
               }
             }}
+            aria-label={vmRunning ? '安全关机' : '启动虚拟机'}
             aria-expanded={vmRunning ? shutdownOpen : undefined}
             aria-haspopup={vmRunning ? 'dialog' : undefined}
-            disabled={isPowering || isSwitchingProfile}
+            disabled={isPowering || isSwitchingProfile || applying}
           >
             <Power size={14} className={isPowering ? 'spin' : undefined} />
             <span>{isPowering ? '处理中' : vmRunning ? '安全关机' : '启动虚拟机'}</span>
@@ -186,7 +195,7 @@ export function TopStatusBar({
         tone="danger"
         align="end"
         width={284}
-        disabled={isPowering || isSwitchingProfile}
+        disabled={isPowering || isSwitchingProfile || applying}
       />
 
       <GlassPopover

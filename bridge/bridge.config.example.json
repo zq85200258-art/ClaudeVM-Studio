@@ -57,6 +57,8 @@
     "cooldown_max_sec": 35,
     "budget_1h_max": 12,
     "budget_5h_max": 30,
+    "quota_high_watermark_percent": 80,
+    "max_api_error_retries": 2,
     "default_effort": "auto",
     "disable_nonessential_traffic": false
   },

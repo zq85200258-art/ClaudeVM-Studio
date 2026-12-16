@@ -1,6 +1,34 @@
 # ClaudeVM Studio
 
+[简体中文](README.zh-CN.md)
+
 > A lightweight, iOS 27 Liquid Glass desktop cockpit for running Claude Code & Claude Desktop inside an isolated Windows Hyper-V VM — with native embedded RDP, egress verification, passive MCP bridge quota telemetry, and zero-leak profile controls.
+
+## Long jobs and recovery
+
+Use a bridge that advertises all six [MCP tools](skills/claude-vm/SKILL.md#6-mcp-tool-reference). Check `claude_vm_status()` for quota and daemon health before starting.
+
+1. Launch `claude_ask` or `claude_code` once. `timeout_sec=0` defaults to unlimited runtime. The turn cap still applies (25 for review, 80 for edits, up to 500). For multi-hour work, ask `claude_code` to write each section to disk as it finishes.
+2. Set `async_job=True` to detach immediately. Otherwise, after `wait_sec=600` seconds a running job returns `state="running"`, `detached=True` and a `job_id`. The guest continues. Use `claude_job_status(job_id)` for progress, `claude_job_wait(job_id, wait_sec=600)` for another window or `claude_job_cancel(job_id)` for a clean stop with partial recovery.
+3. The runner saves incremental text via `--include-partial-messages`. Two consecutive `ECONNRESET` API disconnects end the job as `network_interrupted` to prevent retry storms. After interruption, timeout or cancellation, inspect `partial_response_text`, `outputs_dir`, `changed_files`, `resumable_session_id` and five-hour quota before resuming. Never retry blindly.
+
+### TCP keep-alive for silent thinking phases
+
+In elevated Windows PowerShell 5.1, use the active Studio profile in `config.local.json` (`vm.vm_id` or `vm.vm_name`, plus `vm.credential_ref` for the local credential XML).
+
+```powershell
+.\tools\Enable-LongStreamKeepAlive.ps1
+# Optional host settings, gateway YAML and explicit task restart
+.\tools\Enable-LongStreamKeepAlive.ps1 -IncludeHost -MihomoConfigPath $yamlPath -GatewayScheduledTaskName $taskName -RestartGateway
+```
+
+[Enable-LongStreamKeepAlive.ps1](tools/Enable-LongStreamKeepAlive.ps1) uses VMBus for the guest. On sockets using [Windows TCP keep-alive defaults](https://learn.microsoft.com/en-us/windows/win32/winsock/sio-keepalive-vals), probes start after 45 idle seconds and retry after 10 seconds without an ACK. The application must enable keep-alive. This helps the local HTTP CONNECT leg during 10–30 minutes of silence. The optional mihomo update sets `keep-alive-interval: 30` and `keep-alive-idle: 60` in a single UTF-8 block mapping. Restart the gateway only during a maintenance window.
+
+## v2.2.0 · Workstation Upgrade
+
+- In Settings, choose 4, 8 or 12 vCPUs and 8, 12 or 16 GB of fixed memory. Review changes before restarting a running VM. Powered-off VMs stay off. Apply dynamic memory presets separately.
+- For experimental GPU-PV, use fixed memory, sync the partition with `tools/Sync-VmGpuPartition.ps1` and check the device inside the guest with `tools/Test-GuestGpu.ps1`. The 11-point audit includes GPU and memory readiness.
+- Use `tools/Export-VmArtifact.ps1` to export guest artifacts into quarantine for review.
 
 ## Features
 
@@ -25,7 +53,7 @@ RFC-0002 is implemented through PR-1 to PR-6. Bridge installs run a protected SY
 - **Native Control (`native/`)**: Auditable C# 5 WinForms RDP host (`ImportRdp.cs`, `NativeRdpHost.cs`, `Build-NativeRdp.ps1`).
 - **Backend (`backend/`)**: Pure Python 3.12 stdlib core implementing [docs/API_CONTRACT.md](docs/API_CONTRACT.md) (optional `pywebview` + `pythonnet` for the Windows desktop shell; `--dev-http` defaults to `--mock` only unless `--allow-live-http` with an ephemeral Bearer token is explicitly passed).
 - **MCP Bridge (`bridge/`)**: Pure Python 3.12 stdlib MCP server (`mcp_server.py`, `gate.py`, `config_loader.py`) + Windows PowerShell 5.1 VMBus daemon & guest runners (`bridge/admin/*.ps1`) with one-command deployment (`Install-Bridge.ps1`) — see [bridge/README.md](bridge/README.md).
-- **Agent Skill (`skills/claude-vm/`)**: Reusable [SKILL.md](skills/claude-vm/SKILL.md) instructions for AI coding agents calling the `claude-vm` MCP bridge (`claude_vm_status`, `claude_ask`, `claude_code`).
+- **Agent Skill (`skills/claude-vm/`)**: Reusable [SKILL.md](skills/claude-vm/SKILL.md) instructions for AI coding agents calling the `claude-vm` MCP bridge (status, launch, monitor, wait and cancel).
 
 ## Quick Start
 
@@ -75,7 +103,7 @@ Follow [bridge/README.md](bridge/README.md) to deploy the isolated VMBus MCP bri
 1. Export the guest credential once (`Get-Credential | Export-Clixml C:\ProgramData\ClaudeVM-Bridge\guest-cred.xml` — reused by both Studio RDP and the bridge).
 2. Copy `bridge/bridge.config.example.json` to `bridge/bridge.config.local.json` and set your Hyper-V VM name and guest username (`gateway.enabled` defaults to `false` so no separate gateway service is required).
 3. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\admin\Install-Bridge.ps1` as Administrator — installs the SYSTEM VMBus task, configures Claude Code's native `statusLine`, and prints a ready-to-paste `mcpServers` config.
-4. Copy `skills/claude-vm/` into your agent's skills directory (for example, `~/.gemini/config/skills/claude-vm/` or `.agents/skills/claude-vm/`).
+4. Copy only `skills/claude-vm/SKILL.md` into your agent's skills directory (for example, `~/.gemini/config/skills/claude-vm/` or `.agents/skills/claude-vm/`).
 
 ```powershell
 # Run the bridge airlock & MCP test suite offline
@@ -108,6 +136,8 @@ Read the full specification, threat model, and mandatory prototype guardrails in
 
 ## Documentation
 
+- [Experimental Hyper-V GPU-PV Guide](docs/GPU_PV.md)
+- [Quarantined Guest Artifact Export](docs/ARTIFACT_EXPORT.md)
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Backend Guide](backend/README.md)
 - [iOS 27 Liquid Glass Design System](docs/DESIGN_SYSTEM_IOS27.md)

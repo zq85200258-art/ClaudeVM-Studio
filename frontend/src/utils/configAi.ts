@@ -373,6 +373,8 @@ export function translateVmState(state: string): string {
       return '启动中';
     case 'Stopping':
       return '关机中';
+    case 'Paused':
+      return '已暂停';
     case 'Saved':
       return '已休眠';
     default:

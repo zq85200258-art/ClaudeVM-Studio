@@ -75,6 +75,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cooldown_max_sec": 35,
         "budget_1h_max": 12,
         "budget_5h_max": 30,
+        "quota_high_watermark_percent": 80,
+        "max_api_error_retries": 2,
     },
 }
 
@@ -263,6 +265,8 @@ def validate_config(config, *, installed=False, other_locked_dirs=()):
     if policy["default_effort"] not in EFFORT_LEVELS or policy["default_model"] not in ("opus", "sonnet") or not (
         0 <= policy["cooldown_min_sec"] <= policy["cooldown_max_sec"] <= 86400
         and 1 <= policy["budget_1h_max"] <= 10000 and 1 <= policy["budget_5h_max"] <= 10000
+        and 0 <= policy["quota_high_watermark_percent"] <= 100
+        and 0 <= policy["max_api_error_retries"] <= 10
     ):
         raise ValueError("Invalid Bridge policy bounds")
     for interval in config["guest_sampling"].values():
