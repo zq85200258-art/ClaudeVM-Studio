@@ -91,10 +91,12 @@ class MockApiTests(unittest.TestCase):
             self.error(self.api.vm_apply_compute_preset(payload), "INVALID_PAYLOAD")
 
     def test_compute_delta_changes_vm_only(self):
-        self.success(self.api.vm_power({"action": "stop"}))
+        self.success(self.api.vm_power({"action": "stop", "force": True}))
         cursor = self.cursor(self.success(self.api.get_snapshot()))
         vm = self.success(self.api.vm_apply_compute_preset({"cpu_count": 8, "fixed_memory_mb": 12288}))
-        self.assertEqual(vm["gpu_partition"], {"state": "detached", "adapter_count": 0})
+        gpu = vm["gpu_partition"]
+        self.assertEqual((gpu["state"], gpu["adapter_count"], gpu["quota_mode"]), ("detached", 0, "none"))
+        self.assertIsNone(gpu["probe"])
         self.assertEqual(vm["memory_assigned_mb"], 0)
         self.assertFalse(vm["dynamic_memory"])
         for key in ("memory_startup_mb", "memory_min_mb", "memory_max_mb"):
@@ -152,10 +154,20 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(set(snapshot["bridge"]), {
             "enabled", "daemon_healthy", "daemon_stale", "heartbeat_age_sec", "heartbeat_at", "guest_claude_installed",
             "guest_claude_logged_in", "default_model", "guest_exit_ip", "last_error", "active_job_id", "active_job_stage",
-            "queues", "quota", "circuit_breaker", "sessions", "default_effort", "effort_source", "effort_revision",
+            "live_job", "queues", "quota", "circuit_breaker", "sessions", "default_effort", "effort_source", "effort_revision",
+        })
+        job = snapshot["bridge"]["live_job"]
+        self.assertTrue(job["active"])
+        self.assertEqual(snapshot["bridge"]["active_job_id"], job["job_id"])
+        self.assertEqual(set(job), {
+            "active", "job_id", "stage", "mode", "project_slug", "model", "resolved_model", "effort", "started_at",
+            "updated_at", "finished_at", "elapsed_ms", "session_id", "phase", "turns_seen",
+            "stream_frames_seen", "last_stream_at", "thinking_blocks_seen", "active_tool", "active_tool_target",
+            "tool_stream_bytes", "partial_chars", "api_retry_count", "cancel_requested", "live_preview_kind",
+            "live_preview_text", "workspace_files", "recent_events", "terminal_state", "error",
         })
         self.assertEqual(set(snapshot["config_summary"]), {
-            "cpu_presets", "fixed_memory_presets_mb", "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
+            "cpu_presets", "fixed_memory_presets_mb", "gpu_vram_presets_pct", "config_path", "theme", "language", "poll_interval_ms", "memory_presets_mb",
         })
 
     @staticmethod
@@ -230,8 +242,43 @@ class MockApiTests(unittest.TestCase):
         self.assertEqual(self.success(self.api.get_snapshot())["profile_name"], patch_data["profile_name"])
         self.assertFalse(self.path.exists())
 
-    def test_power_connect_disconnect_and_layout(self):
+    def test_power_strict_force_epoch_and_busy_preserve_mock_state(self):
+        self.success(self.api.vm_connect())
+        self.success(self.api.vm_probe_gpu())
+        before = self.success(self.api.get_snapshot())
+        for action in ("stop", "restart"):
+            for value in (0, 1, None, "true", [], {}):
+                self.error(self.api.vm_power({"action": action, "force": value}), "INVALID_PAYLOAD")
+            self.error(self.api.vm_power({"action": action, "force": True,
+                                          "expected_snapshot_epoch": "stale"}), "PROFILE_CHANGED")
+            for extra in ({}, {"force": False}):
+                self.error(self.api.vm_power({"action": action, **extra}), "ACTION_BUSY")
+        self.error(self.api.vm_power({"action": "start", "force": True}), "INVALID_PAYLOAD")
+        after = self.success(self.api.get_snapshot())
+        for field in ("rdp_state", "uptime_started_at", "gpu_partition", "state"):
+            self.assertEqual(before["vm"][field], after["vm"][field])
+        self.success(self.api.vm_power({"action": "start"}))
+        restart = self.success(self.api.vm_power({"action": "restart", "force": True,
+                                                  "expected_snapshot_epoch": before["snapshot_epoch"]}))
+        self.assertEqual(restart["state"], "Running")
         self.assertEqual(self.success(self.api.vm_power({"action": "stop"}))["state"], "Off")
+
+    def test_power_preserves_legacy_backend_signature(self):
+        calls = []
+
+        def legacy(action, *, expected_snapshot_epoch=None):
+            calls.append((action, expected_snapshot_epoch))
+            return {}
+
+        with patch.object(self.api._backend, "vm_power", legacy):
+            self.success(self.api.vm_power({"action": "stop"}))
+            self.success(self.api.vm_power({"action": "restart", "force": False, "expected_snapshot_epoch": "first"}))
+        self.assertEqual(calls, [("stop", None), ("restart", "first")])
+
+    def test_power_connect_disconnect_and_layout(self):
+        stopped = self.success(self.api.vm_power({"action": "stop", "force": True}))
+        self.assertEqual(stopped["state"], "Off")
+        self.assertEqual(stopped["memory_assigned_mb"], 0)
         self.assertEqual(self.success(self.api.vm_connect())["status"], "connected")
         self.assertEqual(self.success(self.api.get_snapshot())["vm"]["state"], "Running")
         layout = {
@@ -252,7 +299,7 @@ class MockApiTests(unittest.TestCase):
         self.error(self.api.vm_apply_memory_preset({"preset_id": "heavy"}), "CONFIRM_RESTART_REQUIRED")
         vm = self.success(self.api.vm_apply_memory_preset({"preset_id": "heavy", "allow_restart": True}))
         self.assertEqual(vm["memory_assigned_mb"], 8192)
-        self.api.vm_power({"action": "stop"})
+        self.api.vm_power({"action": "stop", "force": True})
         self.assertEqual(self.success(self.api.vm_apply_memory_preset({"preset_id": "light"}))["memory_assigned_mb"], 0)
         self.assertEqual(self.success(self.api.vm_power({"action": "start"}))["memory_max_mb"], 8192)
 
@@ -312,6 +359,32 @@ class MockApiTests(unittest.TestCase):
             self.assertEqual(updated["quota"]["plan_label"], initial["quota"]["plan_label"])
         result = self.api.bridge_update_plan_settings({"default_effort": ""})
         self.assertEqual(result["error"]["code"], "INVALID_PAYLOAD")
+
+    def test_bridge_cancel_job_validates_payload_and_updates_mock(self):
+        self.assertIn("bridge_cancel_job", ACTIONS)
+        cancel = self.api.bridge_cancel_job
+        before = self.success(self.api.get_snapshot())
+        job = before["bridge"]["live_job"]
+        for bad in ("", "../job", 3, True, [], "job-123", job["job_id"].upper(), job["job_id"] + "\n",
+                    "job-２０２６１２１６-020000-a1b2c3d4"):
+            with self.subTest(bad=bad):
+                self.error(cancel({"job_id": bad}), "INVALID_PAYLOAD")
+        self.error(cancel({"force": True}), "INVALID_PAYLOAD")
+        self.error(cancel({"job_id": "job-20261216-020000-ffffffff"}), "NO_ACTIVE_JOB")
+        self.assertFalse(self.success(self.api.get_snapshot())["bridge"]["live_job"]["cancel_requested"])
+        for payload in ({"job_id": job["job_id"]}, {}, {"job_id": None}):
+            result = self.success(cancel(payload))
+            self.assertEqual(set(result), set(before["bridge"]))
+            self.assertTrue(result["live_job"]["cancel_requested"])
+        self.assertFalse(job["cancel_requested"])
+        backend = self.api._backend
+        with patch("backend.mock_backend.time", return_value=backend._heartbeat + 91):
+            self.error(cancel({}), "NO_ACTIVE_JOB")
+        backend._live_job["active"] = False
+        self.error(cancel({}), "NO_ACTIVE_JOB")
+        backend._config["bridge"]["enabled"] = False
+        self.error(cancel({}), "CONFIG_INVALID")
+        self.assertIsNone(self.success(self.api.get_snapshot())["bridge"]["live_job"])
 
     def test_bridge_refresh_quota_returns_independent_mock_bridge_block(self):
         self.assertIn("bridge_refresh_quota", ACTIONS)
@@ -417,6 +490,7 @@ class MockApiTests(unittest.TestCase):
             (self.api.bridge_reset_session, {"slug": "*"}),
             (self.api.bridge_restart_daemon, {}),
             (self.api.bridge_refresh_quota, {}),
+            (self.api.bridge_cancel_job, {}),
             (self.api.bridge_update_plan_settings, {"default_effort": "medium"}),
         )
         for method, base_payload in calls:
@@ -432,3 +506,31 @@ class MockApiTests(unittest.TestCase):
                 current_epoch = self.success(self.api.get_snapshot())["snapshot_epoch"]
         self.error(self.api.studio_cancel_audit({"audit_id": "../bad"}), "INVALID_PAYLOAD")
         self.assertEqual(self.success(self.api.studio_cancel_audit({"audit_id": "0123456789abcdef"})), {"cancelled": False})
+
+    def test_ui_set_appearance_contract_and_snapshot_isolation(self):
+        self.assertIn("ui_set_appearance", ACTIONS)
+        before_config = self.success(self.api.get_config())
+        before_snap = self.success(self.api.get_snapshot())
+        updated = self.success(self.api.ui_set_appearance({
+            "theme": "dark",
+            "color_style": "warm",
+            "glass_opacity": 60,
+            "blur_px": 24,
+            "glow_intensity": 50,
+            "rim_intensity": 55,
+        }))
+        self.assertEqual(updated, {
+            "theme": "dark",
+            "color_style": "warm",
+            "glass_opacity": 60,
+            "blur_px": 24,
+            "glow_intensity": 50,
+            "rim_intensity": 55,
+        })
+        after_snap = self.success(self.api.get_snapshot())
+        self.assertEqual(set(after_snap["revisions"]), set(before_snap["revisions"]))
+        self.assertEqual(self.success(self.api.get_config()), before_config)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(after_snap["bridge"]["live_job"], before_snap["bridge"]["live_job"])
+        self.error(self.api.ui_set_appearance({"glass_opacity": 10}), "INVALID_PAYLOAD")
+        self.assertEqual(self.success(self.api.ui_set_appearance({})), updated)

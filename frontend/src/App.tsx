@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { NativePopoverContext } from './components/GlassPopover';
 import { GlassSidebar } from './components/GlassSidebar';
 import { GlassToast, type ToastNotice } from './components/GlassToast';
 import { TopStatusBar } from './components/TopStatusBar';
-import { bridgeClient, SNAPSHOT_SECTIONS, snapshotCursor, type SnapshotResponse } from './services/bridge';
+import { bridgeClient, formatJobTime, SNAPSHOT_SECTIONS, snapshotCursor, type SnapshotResponse } from './services/bridge';
 import type {
   ApiEnvelope,
   AppearanceSettings,
@@ -30,6 +30,27 @@ import { NetworkView } from './views/NetworkView';
 import { SettingsView } from './views/SettingsView';
 
 const TOAST_DURATION_MS = 3400;
+
+// Keep one clock across tab changes, even when the tracker is unmounted.
+function useBridgeClock(job: BridgeSnapshot['live_job'], now: number): string {
+  const previous = useRef<{ jobId: string; sec: number }>({ jobId: '', sec: 0 });
+  const jobId = job?.job_id ?? '';
+  const active = Boolean(job?.active);
+  let elapsed = job?.elapsed_ms ?? 0;
+  if (active) {
+    const started = job?.started_at ? Date.parse(job.started_at) : NaN;
+    const updated = job?.updated_at ? Date.parse(job.updated_at) : NaN;
+    if (elapsed === 0 && Number.isFinite(started)) elapsed = now - started;
+    else if (Number.isFinite(updated)) elapsed += Math.max(0, Math.min(60_000, now - updated));
+  }
+  const computedSec = Math.max(0, Math.floor(elapsed / 1000));
+  const sec = active && previous.current.jobId === jobId
+    ? Math.max(previous.current.sec, computedSec) : computedSec;
+  useLayoutEffect(() => {
+    previous.current = active ? { jobId, sec } : { jobId: '', sec: 0 };
+  }, [active, jobId, sec]);
+  return formatJobTime(sec);
+}
 
 interface AuditRequest {
   profileId: string;
@@ -98,6 +119,38 @@ export function App() {
     applyAppearanceToDom(appearance);
     saveAppearance(appearance);
   }, [appearance]);
+
+  // Live-sync appearance to the desktop backend so the native Liquid Glass tray
+  // menu matches the Studio theme: theme / color style immediately, continuous
+  // glass sliders lightly debounced to avoid IPC spam while dragging.
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const syncedChromeRef = useRef<{ theme: AppearanceSettings['theme']; colorStyle: AppearanceSettings['colorStyle'] } | null>(null);
+
+  useEffect(() => {
+    const previous = syncedChromeRef.current;
+    const immediate = !previous || previous.theme !== appearance.theme || previous.colorStyle !== appearance.colorStyle;
+    if (immediate) {
+      syncedChromeRef.current = { theme: appearance.theme, colorStyle: appearance.colorStyle };
+      void bridgeClient.syncUiAppearance(appearance);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void bridgeClient.syncUiAppearance(appearance);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [appearance]);
+
+  useEffect(() => {
+    const onReady = () => void bridgeClient.syncUiAppearance(appearanceRef.current);
+    window.addEventListener('pywebviewready', onReady);
+    return () => window.removeEventListener('pywebviewready', onReady);
+  }, []);
+
+  // The transport is only known after the first snapshot (HTTP dev / desktop); push once bound.
+  useEffect(() => {
+    if (transport !== 'mock') void bridgeClient.syncUiAppearance(appearanceRef.current);
+  }, [transport]);
 
   useEffect(() => {
     return attachGlassPointerHighlight();
@@ -348,10 +401,17 @@ export function App() {
     };
   }, [refresh]);
 
-  const pollIntervalMs = Math.min(
+  const bridgeElapsed = useBridgeClock(snapshot?.bridge.live_job, now);
+  const hasActiveBridgeJob = Boolean(
+    snapshot?.bridge.live_job?.active ||
+      snapshot?.bridge.active_job_id ||
+      (snapshot?.bridge.queues.running ?? 0) > 0
+  );
+  const idlePollIntervalMs = Math.min(
     30000,
     Math.max(1500, snapshot?.config_summary?.poll_interval_ms ?? 5000)
   );
+  const pollIntervalMs = hasActiveBridgeJob ? 1500 : idlePollIntervalMs;
 
   useEffect(() => {
     const poll = window.setInterval(() => {
@@ -445,6 +505,11 @@ export function App() {
         const res = await invoke(epoch);
         if (epoch !== committedRef.current?.data.snapshot_epoch) return;
         if (!res.ok) {
+          if (actionKey === 'vm_power' && res.error?.code === 'ACTION_BUSY') {
+            showNotice('操作正忙。若有任务，请到「Claude 桥接」选择「停止并保稿」，完成后再关机或重启。', 'warn');
+            await refresh();
+            return;
+          }
           showNotice(res.error?.message || `操作失败：${actionKey}`, 'danger');
           if (res.error?.code === 'PROFILE_CHANGED') await refresh();
           return;
@@ -490,6 +555,21 @@ export function App() {
       }
     );
   }, [executeWorkspaceAction, showNotice]);
+
+  const handleCancelBridgeJob = useCallback(
+    async (jobId?: string | null) => {
+      await executeWorkspaceAction<BridgeSnapshot>(
+        'bridge_cancel_job',
+        (epoch) => bridgeClient.cancelBridgeJob(jobId, epoch),
+        {
+          onSuccess: () => {
+            showNotice('已发送平滑停止指令，正在安全回收已落盘文件与草稿…', 'info');
+          },
+        }
+      );
+    },
+    [executeWorkspaceAction, showNotice]
+  );
 
   const handleRefreshQuota = useCallback(async () => {
     await executeWorkspaceAction<BridgeSnapshot>(
@@ -695,6 +775,9 @@ export function App() {
 
   const handleSelectTab = useCallback(
     (tab: NavTab) => {
+      if (tab === 'bridge' && activeTabRef.current === 'bridge') {
+        document.querySelector('.live-tracker-card')?.scrollIntoView({ block: 'start' });
+      }
       activeTabRef.current = tab;
       setActiveTab(tab);
       if (tab !== 'desktop') {
@@ -786,6 +869,7 @@ export function App() {
           {!isDesktopFullscreen && (
             <TopStatusBar
               snapshot={snapshot}
+              bridgeElapsed={bridgeElapsed}
               now={now}
               appearance={appearance}
               appearanceOpen={appearanceOpen}
@@ -905,6 +989,8 @@ export function App() {
                   <BridgeView
                     key={snapshot.snapshot_epoch}
                     snapshot={snapshot}
+                    bridgeElapsed={bridgeElapsed}
+                    onCancelJob={(jobId) => void handleCancelBridgeJob(jobId)}
                     now={now}
                     pendingAction={pendingAction}
                     onResetBreaker={() =>
@@ -990,7 +1076,7 @@ export function App() {
       <GlassToast
         notice={notice}
         avoidRdpStage={liveRdpAttached}
-        topPx={isDesktopFullscreen ? 4 : undefined}
+        topPx={isDesktopFullscreen ? 4 : activeTab === 'bridge' && (hasActiveBridgeJob || snapshot.bridge.live_job) ? 18 : undefined}
         compact={isDesktopFullscreen}
         sidebarOffsetPx={sidebarOffsetPx}
         onDismiss={dismissNotice}

@@ -76,9 +76,13 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(empty["data"], {"full": False, **cursor, "changed": {}})
 
-        self.assertTrue(self.request("POST", "actions/vm_power", {"action": "stop"})[2]["ok"])
+        busy = self.request("POST", "actions/vm_power", {"action": "stop"})[2]
+        self.assertEqual(busy["error"]["code"], "ACTION_BUSY")
+        self.assertEqual(self.request("POST", "snapshot", cursor)[2]["data"]["changed"], {})
+        self.assertTrue(self.request("POST", "actions/vm_power", {"action": "stop", "force": True})[2]["ok"])
         _, _, update = self.request("POST", "snapshot", cursor)
-        self.assertEqual(set(update["data"]["changed"]), {"vm"})
+        self.assertEqual(set(update["data"]["changed"]), {"vm", "bridge"})
+        self.assertFalse(update["data"]["changed"]["bridge"]["live_job"]["active"])
         self.assertEqual(update["data"]["changed"]["vm"]["uptime_sec"], 0)
         self.assertIsNone(update["data"]["changed"]["vm"]["uptime_started_at"])
 
@@ -292,7 +296,7 @@ class HttpTests(unittest.TestCase):
                 client.connect()
             except PermissionError:
                 self.skipTest("The sandbox blocks loopback socket connections")
-            client.request("POST", "/api/v1/actions/vm_power", body=b'{"action":"stop"}', headers={
+            client.request("POST", "/api/v1/actions/vm_power", body=b'{"action":"stop","force":true}', headers={
                 "Content-Type": "application/json",
             })
             response = client.getresponse()

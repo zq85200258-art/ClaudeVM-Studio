@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -656,6 +657,24 @@ class AdapterTests(unittest.TestCase):
         self.temp = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         self.config = read_json(ROOT / "config.example.json")
 
+    def test_gpu_probe_runs_fast_script_with_process_policy_bypass(self):
+        adapter = HyperVAdapter({**self.config["vm"], "vm_name": "Demo", "credential_ref": "demo.xml"})
+        vm = {"state": "Running", "gpu_partition": {"state": "attached"}}
+        result = SimpleNamespace(returncode=0, stdout='{"checks":{"pnp":{"status":"pass"}}}')
+        with (
+            patch("backend.adapters.windows.os.name", "nt"),
+            patch("backend.adapters.windows.subprocess.CREATE_NO_WINDOW", 0, create=True),
+            patch("backend.adapters.windows.subprocess.run", return_value=result) as run,
+        ):
+            self.assertEqual(adapter.probe_gpu(vm, self.temp)["checks"]["pnp"], "pass")
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[-4:-1], ["-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+        script = base64.b64decode(argv[-1]).decode("utf-16-le")
+        self.assertRegex(script, r"& \$env:STUDIO_GPU_PROBE .* -SkipBlender\b")
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+        self.assertEqual(run.call_args.kwargs["env"]["STUDIO_GPU_PROBE"], str(ROOT / "tools" / "Test-GuestGpu.ps1"))
+
     def test_companion_subprocess_uses_only_configured_argv(self):
         service = {**self.config["companion_services"][0], "enabled": True, "start_command": ["helper", "start"]}
         adapter = ServiceAdapter(service, self.temp)
@@ -719,7 +738,7 @@ class AdapterTests(unittest.TestCase):
         for state, count in (("unknown", None), ("unavailable", None), ("detached", 0),
                              ("attached", 1), ("conflict", 2)):
             sample = {"state": state, "adapter_count": count}
-            self.assertEqual(gpu_partition(sample), sample)
+            self.assertEqual({key: gpu_partition(sample)[key] for key in sample}, sample)
         for value in (-1, True, "1", None, 2):
             self.assertEqual(gpu_partition({"state": "attached", "adapter_count": value})["state"], "conflict")
 
@@ -729,7 +748,8 @@ class AdapterTests(unittest.TestCase):
         with patch("backend.adapters.hyperv.powershell",
                    side_effect=[json.dumps(data), BackendError("COMMAND_FAILED", "fixture")]):
             vm = HyperVAdapter(self.config["vm"]).inspect()
-        self.assertEqual(vm["gpu_partition"], {"state": "unknown", "adapter_count": None})
+        self.assertEqual(vm["gpu_partition"]["state"], "unknown")
+        self.assertIsNone(vm["gpu_partition"]["adapter_count"])
         self.assertEqual(vm["cpu_count"], 8)
         self.assertEqual(vm["memory_assigned_mb"], 0)
         self.assertEqual(vm["memory_min_mb"], 8192)
@@ -821,6 +841,7 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(BackendError):
                 powershell("Write-Output 'fixture'", {"PSModulePath": r"C:\fixture\user-modules"})
         run.assert_called_once()
+        self.assertNotIn("-ExecutionPolicy", run.call_args.args[0])
         self.assertEqual(run.call_args.args[0][0], str(expected))
         self.assertIs(run.call_args.kwargs["shell"], False)
         self.assertEqual(run.call_args.kwargs["env"], {

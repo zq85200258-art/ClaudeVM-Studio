@@ -1,10 +1,16 @@
-import { DEFAULT_CPUS, DEFAULT_FIXED_MB, dynamicLock } from '../utils/compute';
+import { DEFAULT_CPUS, DEFAULT_FIXED_MB, DEFAULT_GPU_PCT, dynamicLock } from '../utils/compute';
 import { hasPlaintextConfigFields } from '../utils/configAi';
 import { ISOLATION_CHECKS } from '../types/api';
 import type {
   ApiEnvelope,
+  AppearanceSettings,
+  BridgeLiveJob,
+  BridgeSnapshot,
   CockpitSnapshot,
   ComputePresetRequest,
+  GpuProbe,
+  VmPowerAction,
+  VmPowerRequest,
   VmSnapshot,
   WorkspaceActionOptions,
   EditableConfig,
@@ -19,6 +25,7 @@ import type {
   SnapshotDelta,
   SnapshotSection,
   TransportKind,
+  UiAppearancePayload,
 } from '../types/api';
 
 declare global {
@@ -125,6 +132,7 @@ function createInitialMockConfig(): EditableConfig {
       },
       cpu_presets: [...DEFAULT_CPUS],
       fixed_memory_presets_mb: [...DEFAULT_FIXED_MB],
+      gpu_vram_presets_pct: [...DEFAULT_GPU_PCT],
       memory_presets_mb: [
         { id: 'light', label: '轻量 (4–8 GB)', min_mb: 4096, startup_mb: 4096, max_mb: 8192 },
         { id: 'balanced', label: '均衡 (4–12 GB)', min_mb: 4096, startup_mb: 4096, max_mb: 12288 },
@@ -140,7 +148,7 @@ function createInitialMockConfig(): EditableConfig {
       trace_url: '',
       probe_ports: [
         { id: 'socks', label: '本地网关 SOCKS', host: '127.0.0.1', port: 1080 },
-        { id: 'vm_relay', label: '虚拟机隔离转发', host: '172.16.0.1', port: 8080 },
+        { id: 'vm_relay', label: '虚拟机隔离转发', host: '192.0.2.2', port: 8080 },
         { id: 'rdp_relay', label: '本地 RDP 转发', host: '127.0.0.1', port: 13389 },
       ],
     },
@@ -189,20 +197,65 @@ function createInitialMockConfig(): EditableConfig {
   };
 }
 
+export function formatJobTime(sec: number): string {
+  const safe = Number.isFinite(sec) ? Math.max(0, Math.floor(sec)) : 0;
+  return String(Math.floor(safe / 60)).padStart(2, '0') + ':' + String(safe % 60).padStart(2, '0');
+}
+
+export function pendingBridgeJob(bridge: BridgeSnapshot): BridgeLiveJob {
+  return {
+    active: true,
+    job_id: bridge.active_job_id || '',
+    stage: bridge.active_job_stage || 'running',
+    phase: bridge.active_job_stage === 'preparing' ? 'starting' : 'thinking',
+    mode: '',
+    project_slug: '',
+    model: bridge.default_model,
+    effort: bridge.default_effort,
+    started_at: null,
+    updated_at: null,
+    finished_at: null,
+    elapsed_ms: 0,
+    session_id: null,
+    turns_seen: 0,
+    stream_frames_seen: 0,
+    last_stream_at: null,
+    thinking_blocks_seen: 0,
+    active_tool: '',
+    active_tool_target: '',
+    tool_stream_bytes: 0,
+    partial_chars: 0,
+    api_retry_count: 0,
+    cancel_requested: false,
+    live_preview_kind: 'thinking',
+    live_preview_text: '',
+    workspace_files: [],
+    recent_events: [],
+    terminal_state: '',
+    error: '',
+  };
+}
+
 function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
+  const started = Date.now() - 142_000;
+  const at = (ms: number) => new Date(started + ms).toISOString();
   const presets = cfg.vm.memory_presets_mb;
   const memory = presets.find((preset) => preset.id === 'balanced') ?? presets[0];
   return {
     mode: 'mock',
     profile_name: cfg.profile_name,
     vm: {
-      name: cfg.vm.vm_name,
+      name: '工作站',
       state: 'Running',
       uptime_sec: 5420,
       uptime_started_at: futureIso(-5420 / 3600),
       cpu_count: 4,
       dynamic_memory: Boolean(memory),
-      gpu_partition: { state: 'detached', adapter_count: 0 },
+      gpu_partition: {
+        state: 'detached', adapter_count: 0, gpu_name: null, host_vram_mb: null, quota_mode: 'none',
+        vram_quota_pct: null, vram_quota_mb: null, shared_pool_note: null, probe: null,
+        driver_sync: { synced: false, needs_resync: false, last_stage: null, guest_driver_version: null, host_driver_version: null },
+      },
       memory_startup_mb: memory?.startup_mb ?? 0,
       memory_assigned_mb: memory?.startup_mb ?? 0,
       memory_demand_mb: 2048,
@@ -248,6 +301,51 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       guest_exit_ip: cfg.network.expected_exit_ip,
       last_error: '',
       queues: { queued: 0, running: 0, completed: 11 },
+      live_job: {
+        active: false,
+        job_id: 'job-20260415-093012-a1b2c3d4',
+        stage: 'finished',
+        mode: 'code',
+        project_slug: 'architecture-review',
+        model: cfg.bridge.default_model,
+        resolved_model: cfg.bridge.default_model === 'opus' ? 'claude-opus-5-6' : null,
+        effort: cfg.bridge.default_effort,
+        started_at: at(0),
+        updated_at: at(142_000),
+        finished_at: at(142_000),
+        elapsed_ms: 142_000,
+        session_id: '00000000-0000-4000-8000-000000000001',
+        phase: 'completed',
+        turns_seen: 3,
+        stream_frames_seen: 648,
+        last_stream_at: at(140_000),
+        thinking_blocks_seen: 3,
+        active_tool: '',
+        active_tool_target: '',
+        tool_stream_bytes: 0,
+        partial_chars: 1280,
+        api_retry_count: 0,
+        cancel_requested: false,
+        live_preview_kind: 'text',
+        live_preview_text: [
+          '架构评审摘要',
+          '视图层负责展示快照和收集操作，桥接层统一校验工作区与任务 ID。',
+          '切换工作区时应丢弃旧请求的响应，避免覆盖新会话。',
+          '建议为断流重试、部分写入和停止后回传补充集成测试。',
+        ].join('\n'),
+        workspace_files: [
+          { path: 'docs/architecture-notes.md', size_bytes: 6528, updated_at: at(84_000) },
+          { path: 'docs/boundary-checklist.md', size_bytes: 2816, updated_at: at(126_000) },
+        ],
+        recent_events: [
+          { at_ms: 0, kind: 'start', summary: '开始检查模块依赖' },
+          { at_ms: 84_000, kind: 'write', summary: '写入架构评审记录' },
+          { at_ms: 126_000, kind: 'write', summary: '保存接口边界检查清单' },
+          { at_ms: 142_000, kind: 'completed', summary: '已校验并回传 2 个文件' },
+        ],
+        terminal_state: 'completed',
+        error: '',
+      },
       quota: {
         plan_label: cfg.bridge.plan.label,
         source: 'official_sync',
@@ -303,6 +401,7 @@ function createInitialMock(cfg: EditableConfig): CockpitSnapshot {
       language: cfg.ui.language,
       poll_interval_ms: cfg.ui.poll_interval_ms,
       cpu_presets: cfg.vm.cpu_presets ?? [...DEFAULT_CPUS],
+      gpu_vram_presets_pct: cfg.vm.gpu_vram_presets_pct ?? [...DEFAULT_GPU_PCT],
       fixed_memory_presets_mb: cfg.vm.fixed_memory_presets_mb ?? [...DEFAULT_FIXED_MB],
       memory_presets_mb: cfg.vm.memory_presets_mb,
     },
@@ -435,6 +534,9 @@ function mockProfileError(profile: ProfileDefinition): string | undefined {
   const validPresets = (values: number[], valid: (n: number) => boolean) =>
     values.length > 0 && new Set(values).size === values.length
     && values.every((n) => Number.isSafeInteger(n) && n > 0 && valid(n));
+  if (!validPresets(vm.gpu_vram_presets_pct ?? DEFAULT_GPU_PCT, (n) => n <= 100)) {
+    return '显存配额须为 1 到 100 之间不重复的整数';
+  }
   if (!validPresets(vm.cpu_presets ?? DEFAULT_CPUS, (n) => n <= 128)
     || !validPresets(vm.fixed_memory_presets_mb ?? DEFAULT_FIXED_MB, (n) => n % 1024 === 0)) {
     return '算力档位须为不重复的正整数，处理器最多 128 核，固定内存须为整 GB';
@@ -453,7 +555,8 @@ function mockProfileError(profile: ProfileDefinition): string | undefined {
   if (vm.rdp.redirect_drives || vm.rdp.redirect_timezone || vm.rdp.redirect_audio_capture || vm.rdp.allowed_drive_letter) {
     return '远程桌面重定向设置无效';
   }
-  if (!EFFORTS.includes(bridge.default_effort) || !['opus', 'sonnet'].includes(bridge.default_model)) {
+  if (!EFFORTS.includes(bridge.default_effort) || typeof bridge.default_model !== 'string'
+    || !/^(?:(?:opus|sonnet)|(?:claude-)?(?:opus|sonnet)-[4-9](?:-[0-9]{1,2})?(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?)(?:\[1m\])?$/.test(bridge.default_model)) {
     return '桥接模型或思考强度无效';
   }
 }
@@ -728,16 +831,23 @@ class StudioBridgeClient {
   }
 
   async vmPower(
-    action: 'start' | 'stop' | 'restart',
-    expectedSnapshotEpoch?: string
+    action: VmPowerAction,
+    expectedSnapshotEpoch?: string,
+    force: boolean = false
   ): Promise<ApiEnvelope<CockpitSnapshot['vm']>> {
-    return this.callAction<CockpitSnapshot['vm']>(
-      'vm_power',
-      withExpectedEpoch({ action }, expectedSnapshotEpoch)
-    );
+    const request: VmPowerRequest = force === false ? { action } : { action, force };
+    return this.callAction<CockpitSnapshot['vm']>('vm_power', withExpectedEpoch({ ...request }, expectedSnapshotEpoch));
   }
 
-  async applyComputePreset(
+  async vmProbeGpu(expectedSnapshotEpoch?: string): Promise<ApiEnvelope<GpuProbe>> {
+    return this.callAction<GpuProbe>('vm_probe_gpu', withExpectedEpoch({}, expectedSnapshotEpoch));
+  }
+
+  async applyComputePreset(payload: ComputePresetRequest, options: WorkspaceActionOptions = {}) {
+    return this.vmApplyComputePreset(payload, options);
+  }
+
+  async vmApplyComputePreset(
     payload: ComputePresetRequest,
     options: WorkspaceActionOptions = {}
   ): Promise<ApiEnvelope<VmSnapshot>> {
@@ -827,6 +937,50 @@ class StudioBridgeClient {
     );
   }
 
+  private invokeAction<T>(name: string, payload?: Record<string, unknown>): Promise<ApiEnvelope<T>> {
+    return this.callAction<T>(name, payload);
+  }
+
+  async cancelBridgeJob(
+    jobId?: string | null,
+    expectedSnapshotEpoch?: string
+  ): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+    const base: Record<string, unknown> =
+      typeof jobId === 'string' && jobId.trim() ? { job_id: jobId.trim() } : {};
+    return this.invokeAction<CockpitSnapshot['bridge']>(
+      'bridge_cancel_job',
+      withExpectedEpoch(base, expectedSnapshotEpoch)
+    );
+  }
+
+  /* ---- Live UI appearance sync (native Liquid Glass tray menu) ---- */
+
+  /**
+   * Push the active appearance to the desktop backend so the native tray menu
+   * matches the Studio theme. No-op in pure-browser mock mode; never throws.
+   */
+  async syncUiAppearance(settings: AppearanceSettings): Promise<void> {
+    this.getTransportGeneration();
+    if (this.transport !== 'pywebview' && this.transport !== 'http') return;
+    const clampInt = (value: number, min: number, max: number, fallback: number) =>
+      Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
+    const payload: UiAppearancePayload = {
+      theme: settings.theme === 'dark' ? 'dark' : 'light',
+      color_style: (['apple', 'cool', 'warm', 'neutral'] as const).includes(settings.colorStyle)
+        ? settings.colorStyle
+        : 'apple',
+      glass_opacity: clampInt(settings.glassOpacity, 18, 94, 46),
+      blur_px: clampInt(settings.blurPx, 0, 48, 28),
+      glow_intensity: clampInt(settings.glowIntensity, 0, 100, 40),
+      rim_intensity: clampInt(settings.rimIntensity, 0, 100, 48),
+    };
+    try {
+      await this.callAction<UiAppearancePayload>('ui_set_appearance', { ...payload });
+    } catch {
+      // Appearance sync is best-effort chrome state; never surface errors while dragging sliders.
+    }
+  }
+
   async callAction<T = unknown>(name: string, payload?: Record<string, unknown>): Promise<ApiEnvelope<T>> {
     try {
       if (!this.transport) await this.getSnapshot();
@@ -840,11 +994,11 @@ class StudioBridgeClient {
       const response = this.handleMockAction<T>(name, payload ?? {});
       this.commitMock();
       return response;
-    } catch (err) {
+    } catch {
       return {
         ok: false,
         data: null,
-        error: { code: 'TRANSPORT_ERROR', message: err instanceof Error ? err.message : '连接失败' },
+        error: { code: 'TRANSPORT_ERROR', message: '连接失败，请检查工作区状态后重试。' },
         timestamp: nowIso(),
       };
     }
@@ -977,7 +1131,7 @@ class StudioBridgeClient {
         ...patch.vm,
         rdp: { ...this.mockConfig.vm.rdp, ...(patch.vm.rdp ?? {}) },
       };
-      this.mockState.vm.name = this.mockConfig.vm.vm_name;
+      this.mockState.config_summary.gpu_vram_presets_pct = this.mockConfig.vm.gpu_vram_presets_pct ?? [...DEFAULT_GPU_PCT];
       this.mockState.config_summary.cpu_presets = this.mockConfig.vm.cpu_presets ?? [...DEFAULT_CPUS];
       this.mockState.config_summary.fixed_memory_presets_mb = this.mockConfig.vm.fixed_memory_presets_mb ?? [...DEFAULT_FIXED_MB];
       this.mockState.config_summary.memory_presets_mb = this.mockConfig.vm.memory_presets_mb;
@@ -1093,6 +1247,7 @@ class StudioBridgeClient {
       colo: '', exit_verified: false, latency_ms: 0, last_checked_at: '',
       ports: this.mockConfig.network.probe_ports.map((port) => ({ ...port, open: false })) });
     this.mockState.bridge.sessions = [];
+    this.mockState.bridge.live_job = null;
     this.mockCursor = {
       snapshot_epoch: globalThis.crypto?.randomUUID?.() ?? String(Date.now()),
       snapshot_rev: 0,
@@ -1115,7 +1270,7 @@ class StudioBridgeClient {
 
   private mockBinding(profile: ProfileDefinition): string {
     const { vm, network, bridge, identity, account_label } = structuredClone(profile);
-    const { memory_presets_mb: _, cpu_presets: _cpu, fixed_memory_presets_mb: _fixed, rdp: { host, port }, ...target } = vm;
+    const { memory_presets_mb: _, cpu_presets: _cpu, fixed_memory_presets_mb: _fixed, gpu_vram_presets_pct: _gpu, rdp: { host, port }, ...target } = vm;
     const { plan: __, default_model: ___, default_effort: ____, ...binding } = bridge;
     const { gateway_name: _____, probe_ports, ...route } = network;
     return JSON.stringify({ vm: { ...target, rdp: { host, port } },
@@ -1135,8 +1290,9 @@ class StudioBridgeClient {
       ok: false, data: null, error: { code, message }, timestamp: nowIso(),
     });
 
-    if (name === 'vm_apply_compute_preset') {
-      const allowed = ['cpu_count', 'fixed_memory_mb', 'allow_restart', 'expected_snapshot_epoch'];
+    if (name === 'vm_apply_compute_preset' || name === 'vm_probe_gpu') {
+      const allowed = name === 'vm_probe_gpu' ? ['expected_snapshot_epoch']
+        : ['cpu_count', 'fixed_memory_mb', 'gpu_vram_percent', 'allow_restart', 'expected_snapshot_epoch'];
       const epoch = payload.expected_snapshot_epoch;
       if (Object.keys(payload).some((key) => !allowed.includes(key))
         || (epoch !== undefined && (typeof epoch !== 'string' || !epoch.trim()))) {
@@ -1151,12 +1307,14 @@ class StudioBridgeClient {
       'vm_connect',
       'vm_disconnect',
       'vm_power',
+      'vm_probe_gpu',
       'vm_apply_compute_preset',
       'vm_apply_memory_preset',
       'vm_toggle_clipboard',
       'network_verify',
       'network_restart_gateway',
       'service_action',
+      'bridge_cancel_job',
       'bridge_restart_daemon',
       'bridge_reset_session',
       'bridge_reset_breaker',
@@ -1399,9 +1557,37 @@ class StudioBridgeClient {
         this.mockState.vm.rdp_status_text = '待连接';
         return ok({ status: 'disconnected' });
 
+      case 'vm_probe_gpu': {
+        const { vm } = this.mockState;
+        const summary = vm.state !== 'Running' ? 'VM_OFF' : vm.gpu_partition.state === 'attached' ? 'READY' : 'UNATTACHED';
+        const check = summary === 'READY' ? 'pass' : 'skip';
+        vm.gpu_partition.probe = {
+          probed_at: nowIso(), summary_code: summary,
+          checks: { pnp: check, dx12: check, cuda: check, nvenc: check, vulkan: check, opengl: check },
+        };
+        return ok(vm.gpu_partition.probe);
+      }
       case 'vm_power': {
         const action = payload.action;
         if (action !== 'start' && action !== 'stop' && action !== 'restart') return fail('INVALID_PAYLOAD', '电源操作无效');
+        if (('force' in payload && typeof payload.force !== 'boolean') || (payload.force && action === 'start')) {
+          return fail('INVALID_PAYLOAD', '电源操作参数无效');
+        }
+        const { bridge } = this.mockState;
+        if (bridge.enabled && action !== 'start') {
+          if (!payload.force && (bridge.live_job?.active || bridge.active_job_id || bridge.queues.queued || bridge.queues.running)) {
+            return fail('ACTION_BUSY', '桥接任务正在进行，请先到「Claude 桥接」选择「停止并保稿」，完成后再试。');
+          }
+          if (payload.force) {
+            bridge.queues.queued = bridge.queues.running = 0;
+            bridge.active_job_id = bridge.active_job_stage = null;
+            if (bridge.live_job?.active) {
+              Object.assign(bridge.live_job, { active: false, stage: 'finished', phase: 'cancelled',
+                terminal_state: 'cancelled', cancel_requested: true, finished_at: nowIso() });
+            }
+          }
+        }
+        if (action !== 'start' || this.mockState.vm.state !== 'Running') this.mockState.vm.gpu_partition.probe = null;
         if (action === 'stop') {
           this.mockState.vm.state = 'Off';
           this.mockState.vm.rdp_state = 'disconnected';
@@ -1425,16 +1611,18 @@ class StudioBridgeClient {
       case 'vm_apply_compute_preset':
       case 'vm_apply_memory_preset': {
         const { vm, config_summary: presets } = this.mockState;
-        const { cpu_count: cpu, fixed_memory_mb: fixed, allow_restart = false } = payload;
+        const { cpu_count: cpu, fixed_memory_mb: fixed, gpu_vram_percent: pct, allow_restart = false } = payload;
         const legacy = name === 'vm_apply_memory_preset';
         const preset = legacy ? presets.memory_presets_mb.find((p) => p.id === payload.preset_id) : undefined;
         if (typeof allow_restart !== 'boolean'
           || (legacy ? typeof payload.preset_id !== 'string' || !payload.preset_id || cpu !== undefined || fixed !== undefined
-            : cpu === undefined && fixed === undefined)
+            : cpu === undefined && fixed === undefined && pct === undefined)
+          || (pct !== undefined && (legacy || typeof pct !== 'number' || !Number.isInteger(pct) || !presets.gpu_vram_presets_pct.includes(pct)))
           || (cpu !== undefined && (typeof cpu !== 'number' || !Number.isInteger(cpu) || !presets.cpu_presets.includes(cpu)))
           || (fixed !== undefined && (typeof fixed !== 'number' || !Number.isInteger(fixed) || !presets.fixed_memory_presets_mb.includes(fixed)))) {
           return fail('INVALID_PAYLOAD', '请选择有效的算力档位');
         }
+        if (pct !== undefined && vm.gpu_partition.state !== 'attached') return fail('GPU_NOT_ATTACHED', '请先开启显卡直通');
         if (legacy && !preset) {
           return fail('NOT_FOUND', '未找到指定档位');
         }
@@ -1446,6 +1634,13 @@ class StudioBridgeClient {
         const running = vm.state === 'Running';
         if (running && !allow_restart) return fail('CONFIRM_RESTART_REQUIRED', '请确认重启虚拟机');
         const startup = preset?.startup_mb ?? fixed ?? vm.memory_startup_mb;
+        if (pct !== undefined) {
+          const gpu = vm.gpu_partition;
+          gpu.quota_mode = 'capped';
+          gpu.vram_quota_pct = pct;
+          gpu.vram_quota_mb = gpu.host_vram_mb ? Math.round(gpu.host_vram_mb * pct / 100) : null;
+        }
+        if (running) vm.gpu_partition.probe = null;
         if (cpu !== undefined) vm.cpu_count = cpu;
         if (preset || fixed !== undefined) {
           vm.dynamic_memory = Boolean(preset);
@@ -1501,6 +1696,28 @@ class StudioBridgeClient {
         return ok(svc ?? null);
       }
 
+      case 'bridge_cancel_job': {
+        const id = payload.job_id;
+        if (id !== undefined && id !== null &&
+          (typeof id !== 'string' || !/^job-\d{8}-\d{6}-[0-9a-f]{8}$/.test(id))) {
+          return fail('INVALID_PAYLOAD', '任务 ID 格式无效');
+        }
+        const bridge = this.mockState.bridge;
+        const live = bridge.live_job;
+        const activeId = (live?.active ? live.job_id : null) || bridge.active_job_id || null;
+        if (!activeId || (typeof id === 'string' && id !== activeId)) {
+          return fail('NO_ACTIVE_JOB', '当前没有正在执行的桥接任务。');
+        }
+        const job = live?.active ? live : pendingBridgeJob(bridge);
+        job.cancel_requested = true;
+        job.updated_at = nowIso();
+        job.recent_events = [...job.recent_events.slice(-11), {
+          at_ms: job.elapsed_ms, kind: 'cancel', summary: '收到平滑停止请求，正在安全回收产物',
+        }];
+        bridge.live_job = job;
+        return ok(bridge);
+      }
+
       case 'bridge_reset_breaker':
         this.mockState.bridge.circuit_breaker = { tripped: false, reason: '', until: null };
         return ok(this.mockState.bridge);
@@ -1550,3 +1767,10 @@ class StudioBridgeClient {
 }
 
 export const bridgeClient = new StudioBridgeClient();
+
+export function cancelBridgeJob(
+  jobId?: string | null,
+  expectedSnapshotEpoch?: string
+): Promise<ApiEnvelope<CockpitSnapshot['bridge']>> {
+  return bridgeClient.cancelBridgeJob(jobId, expectedSnapshotEpoch);
+}

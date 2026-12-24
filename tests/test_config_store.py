@@ -14,10 +14,16 @@ from backend.common import (
     MAX_JSON_BYTES, ROOT, BackendError, atomic_json, is_unsafe_path_str, read_json,
     read_telemetry, reject_reparse_chain,
 )
-from backend.config_store import SAMPLING_DEFAULTS, ConfigStore, _disk_lock, command, identifier, merge, profile_id, trace_url, validate_profile
+from backend.config_store import SAMPLING_DEFAULTS, ConfigStore, _disk_lock, command, identifier, merge, profile_id, trace_url, valid_default_model, validate_profile
 
 
 class ConfigStoreTests(unittest.TestCase):
+    def test_default_model_aliases_and_exact_matching(self):
+        for model in ("opus-5-6", "sonnet-4-6[1m]", "claude-opus-5-6[1m]"):
+            self.assertTrue(valid_default_model(model), model)
+        for model in ("claude-opus", "haiku", "OPUS", "opus\n"):
+            self.assertFalse(valid_default_model(model), model)
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parent)))
         self.example = self.root / "config.example.json"
@@ -38,14 +44,15 @@ class ConfigStoreTests(unittest.TestCase):
         config = ConfigStore(path).current()[0]
         self.assertEqual(config["schema_version"], "1.1")
         self.assertEqual(config["vm"]["cpu_presets"], [4, 8, 12])
-        self.assertEqual(config["vm"]["fixed_memory_presets_mb"], [8192, 12288, 16384])
+        self.assertEqual(config["vm"]["fixed_memory_presets_mb"], [8192, 12288, 16384, 24576])
+        self.assertEqual(config["vm"]["gpu_vram_presets_pct"], [25, 50, 75, 100])
         self.assertEqual(path.read_bytes(), raw)
 
     def test_catalog_projection_adds_compute_defaults(self):
         from backend.config_store import _promote
 
         config = json.loads(self.before)
-        for key in ("cpu_presets", "fixed_memory_presets_mb"):
+        for key in ("cpu_presets", "fixed_memory_presets_mb", "gpu_vram_presets_pct"):
             del config["vm"][key]
         path = self.root / "catalog.json"
         raw = json.dumps(_promote(config)).encode()

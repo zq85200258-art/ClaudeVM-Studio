@@ -14,7 +14,7 @@ from ..common import BackendError, scheduler_task_parts
 WINDOWS_ENV = ("SystemRoot", "SystemDrive", "WINDIR", "ProgramData", "COMPUTERNAME", "TEMP", "TMP")
 CALL_ENV = frozenset({
     "STUDIO_TASK", "STUDIO_TASK_PATH", "STUDIO_VM_NAME", "STUDIO_VM_ID", "STUDIO_COMPUTER",
-    "STUDIO_CPU_COUNT", "STUDIO_MIN_MB", "STUDIO_STARTUP_MB", "STUDIO_MAX_MB",
+    "STUDIO_GPU_QUOTA", "STUDIO_GPU_PROBE", "STUDIO_CPU_COUNT", "STUDIO_MIN_MB", "STUDIO_STARTUP_MB", "STUDIO_MAX_MB",
     "STUDIO_CREDENTIAL_FILE", "STUDIO_AUDIT_INPUT", "STUDIO_NATIVE_DLL",
 })
 
@@ -26,7 +26,7 @@ POWERSHELL_SETUP = (
 )
 
 
-def _powershell_command(script, values):
+def _powershell_command(script, values, *, bypass_execution_policy=False):
     if os.name != "nt":
         raise BackendError("PLATFORM_UNSUPPORTED", "This action requires Windows.")
     encoded = base64.b64encode((POWERSHELL_SETUP + script).encode("utf-16-le")).decode("ascii")
@@ -36,11 +36,14 @@ def _powershell_command(script, values):
         raise BackendError("CONFIG_INVALID", "Invalid PowerShell parameter.")
     env = {key: os.environ[key] for key in WINDOWS_ENV if key in os.environ}
     env.update(values, SystemRoot=str(executable.parents[3]), PSModulePath=str(executable.parent / "Modules"))
-    return [str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], env
+    command = [str(executable), "-NoLogo", "-NoProfile", "-NonInteractive"]
+    if bypass_execution_policy:
+        command.extend(["-ExecutionPolicy", "Bypass"])
+    return [*command, "-EncodedCommand", encoded], env
 
 
-def powershell(script, values=None, *, timeout=10):
-    command, env = _powershell_command(script, values)
+def powershell(script, values=None, *, timeout=10, bypass_execution_policy=False):
+    command, env = _powershell_command(script, values, bypass_execution_policy=bypass_execution_policy)
     try:
         result = subprocess.run(
             command,

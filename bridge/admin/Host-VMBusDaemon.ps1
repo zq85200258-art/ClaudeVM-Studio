@@ -160,6 +160,7 @@ foreach ($name in @('Queued', 'Running', 'State')) { Assert-PlainTree $layout[$n
 $startupVerifiedPaths = $null
 
 $StateDir = $layout.State
+$PowerGuardPath = Join-Path $StateDir 'power_guard.json'
 $LogsDir = $layout.Logs
 $QueuedDir = $layout.Queued
 $RunningDir = $layout.Running
@@ -176,6 +177,16 @@ Assert-PlainTree $CancelDir
 $StagedDirRoot = $layout.Staged
 $CompletedDir = $layout.Completed
 $StatusPath = $layout.Status
+$CompletionPath = $layout.Completion
+Assert-NoReparsePath $CompletionPath
+if ([IO.File]::Exists($CompletionPath)) {
+    Assert-TrustedPath $CompletionPath -IngressParent $StateDir
+}
+$LiveJobPath = Join-Path $StateDir 'live_job.json'
+Assert-NoReparsePath $LiveJobPath
+if ([IO.File]::Exists($LiveJobPath)) {
+    Assert-TrustedPath $LiveJobPath -IngressParent $StateDir
+}
 $StatusTempDir = $layout.Temp
 $QuotaRefreshReqPath = Join-Path $StateDir 'quota_refresh_request.json'
 $LogPath = Join-Path $LogsDir 'daemon.log'
@@ -206,7 +217,11 @@ $CacheMutex = if ($GuestEnrollment.cache_mutex) { $GuestEnrollment.cache_mutex }
 $DefaultEffort = $config.policy.default_effort
 $EffortLevels = @('auto', 'low', 'medium', 'high', 'xhigh', 'max')
 $GuestHelperBytes = [Convert]::ToBase64String([BridgeFileBoundary]::Read($GuestHelperSrc, 1048576).Bytes)
+$script:ValidModelRegex = '\A(?:(?:opus|sonnet)|(?:claude-)?(?:opus|sonnet)-[4-9](?:-[0-9]{1,2})?(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?)(?:\[1m\])?\z'
 $DefaultModel = $config.policy.default_model
+if ($DefaultModel -isnot [string] -or $DefaultModel -cnotmatch $script:ValidModelRegex) {
+    throw 'Invalid policy.default_model.'
+}
 $taskKey = Split-ExactTask $config.host.daemon_task_name
 $PollIntervalMs = 1500
 $HeartbeatIntervalSec = 15
@@ -273,7 +288,7 @@ function Write-AtomicJson {
             $stream.Write($bytes, 0, $bytes.Length)
             $stream.Flush($true)
         } finally { $stream.Dispose() }
-        if ([IO.Path]::GetFileName($Path) -cin @('status.json', 'result.json') -or $Path.EndsWith('.progress.json')) {
+        if ([IO.Path]::GetFileName($Path) -cin @('status.json', 'live_job.json', 'result.json', 'completion_seq.json') -or $Path.EndsWith('.progress.json')) {
             Set-BridgeLockedAcl $tmp -ReadAccount $usersSid
         }
 
@@ -282,6 +297,9 @@ function Write-AtomicJson {
                 Assert-NoReparsePath $Path
                 Assert-NoReparsePath $tmp
                 if ([IO.File]::Exists($Path)) {
+                    if ([IO.Path]::GetFileName($Path) -ceq 'completion_seq.json') {
+                        Assert-TrustedPath $Path -IngressParent $StateDir
+                    }
                     [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
                 } else {
                     [IO.File]::Move($tmp, $Path)
@@ -308,7 +326,7 @@ function Clear-StaleAtomicTemps {
         Assert-TrustedPath $StatusTempDir
         $removed = 0
         foreach ($entry in Get-ChildItem -LiteralPath $StatusTempDir -Force -File) {
-            if ($entry.Name -cnotmatch '\A(?:status|result|job|(.+)\.progress)\.json\.[0-9a-f]{32}\.tmp\z' -or
+            if ($entry.Name -cnotmatch '\A(?:status|live_job|completion_seq|result|job|(.+)\.progress)\.json\.[0-9a-f]{32}\.tmp\z' -or
                 ($Matches[1] -and -not (Test-QueueId $Matches[1])) -or
                 ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 $entry.LastWriteTimeUtc -gt $Now.AddHours(-1)) { continue }
@@ -432,6 +450,7 @@ function Clear-CompletedJobs {
         $count = $jobs.Count
         $byteLimit = [long]$config.retention.max_completed_total_mb * 1MB
         foreach ($job in $jobs | Sort-Object -Property { $_.Published }, { $_.Id }) {
+            if ($job.Id -ceq $script:CompletionState.last_job_id) { continue }
             $age = $Now - $job.Published
             if ($age.TotalMinutes -lt 10 -or
                 ($age.TotalDays -le $config.retention.max_completed_age_days -and
@@ -703,8 +722,9 @@ function Get-BridgeVM {
 }
 
 function Ensure-VMRunningAndSession {
-    param([pscredential]$Credential, [scriptblock]$OnWaitTick = $null)
-    return Start-DeploymentSession -VM (Get-BridgeVM) -Credential $Credential -CanStart -OnWaitTick $OnWaitTick
+    param([pscredential]$Credential, [scriptblock]$OnWaitTick = $null, [string]$CancelPath)
+    return Start-DeploymentSession -VM (Get-BridgeVM) -Credential $Credential -CanStart -OnWaitTick $OnWaitTick `
+        -PowerGuardPath $PowerGuardPath -CancelPath $CancelPath
 }
 
 function New-ProtectedCapture {
@@ -736,6 +756,35 @@ function Get-SafeField {
     return $null
 }
 
+function Get-ResolvedModel {
+    param($Source)
+    $value = Get-SafeField $Source 'resolved_model'
+    if ($value -is [string] -and $value -cmatch '\A[A-Za-z0-9._\-\[\]:/]{1,120}\z') { return $value }
+    return $null
+}
+
+function Get-LastResolvedModel {
+    # Prefer the most recent publication, including a heartbeat from an interrupted run.
+    $files = @(Get-Item -LiteralPath $StatusPath -ErrorAction SilentlyContinue)
+    $files += @(foreach ($dir in Get-ChildItem -LiteralPath $CompletedDir -Directory -ErrorAction SilentlyContinue) {
+        if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not (Test-QueueId $dir.Name)) { continue }
+        Get-Item -LiteralPath (Join-Path $dir.FullName 'result.json') -ErrorAction SilentlyContinue
+    })
+    foreach ($file in ($files | Sort-Object LastWriteTimeUtc -Descending)) {
+        try {
+            Assert-NoReparsePath $file.FullName
+            $bytes = [BridgeFileBoundary]::Read($file.FullName, 4MB).Bytes
+            $record = $Utf8NoBom.GetString($bytes).TrimStart([char]0xfeff) | ConvertFrom-Json -ErrorAction Stop
+            if ($file.Name -eq 'status.json') {
+                $record = @{ resolved_model = Get-SafeField $record 'last_resolved_model' }
+            }
+            $name = Get-ResolvedModel $record
+            if ($name) { return $name }
+        } catch { continue }
+    }
+    return $null
+}
+
 function Get-VerifiedJob {
     param([string]$RunningJobPath, [string]$JobId, [string]$Capture)
     Assert-NoReparsePath $RunningJobPath
@@ -748,11 +797,17 @@ function Get-VerifiedJob {
         ($job.project_slug -split '\.', 2)[0] -match $devicePattern -or $job.project_slug.Contains('..')) {
         throw 'Invalid job descriptor.'
     }
+    if ($job.PSObject.Properties['reset_generation']) {
+        $generation = $job.reset_generation
+        if (($generation -isnot [int] -and $generation -isnot [long]) -or $generation -lt 0) {
+            throw 'Invalid reset generation.'
+        }
+    }
     $mode = Get-SafeField $job 'mode'
     $model = Get-SafeField $job 'model'
     $allowBash = Get-SafeField $job 'allow_bash'
     if (($mode -and $mode -cnotin @('ask', 'code')) -or
-        ($model -and $model -cnotin @('opus', 'sonnet')) -or
+        ($job.PSObject.Properties['model'] -and ($model -isnot [string] -or $model -cnotmatch $script:ValidModelRegex)) -or
         ($null -ne $allowBash -and $allowBash -isnot [bool])) { throw 'Invalid job parameters.' }
     if ($job.PSObject.Properties['effort']) {
         if ($job.effort -isnot [string] -or $job.effort -cnotin $EffortLevels) { throw 'Invalid job thinking effort.' }
@@ -1030,7 +1085,13 @@ function Get-GuestRunProgress {
             } finally { $stream.Dispose() }
         }
         $resultPath = Join-Path $Root 'result.json'
-        if ([IO.File]::Exists($resultPath)) { return [pscustomobject]@{ Ready = $true } }
+        function Get-ReadySample {
+            # A short job may finish before the first host poll.
+            $finalProgress = ''
+            try { $finalProgress = [string](Read-RunText 'progress.json') } catch {}
+            return [pscustomobject]@{ Ready = $true; Progress = $finalProgress }
+        }
+        if ([IO.File]::Exists($resultPath)) { return Get-ReadySample }
         $metaText = Read-RunText 'runner-wrapper.pid.json' 4096
         if ($metaText -and (-not $ExpectedPid -or -not $ExpectedTicks)) {
             $meta = $metaText | ConvertFrom-Json
@@ -1062,7 +1123,7 @@ function Get-GuestRunProgress {
         }
         if (-not $alive) {
             Start-Sleep -Seconds 1
-            if ([IO.File]::Exists($resultPath)) { return [pscustomobject]@{ Ready = $true } }
+            if ([IO.File]::Exists($resultPath)) { return Get-ReadySample }
             if (-not $metaText -and [IO.File]::Exists((Join-Path $Root 'runner-wrapper.pid.json'))) {
                 throw 'Guest wrapper just started. Recheck identity.'
             }
@@ -1236,7 +1297,9 @@ $script:AuthInvalidatedCredTicks = [int64]0
 $script:LastKnownCredTicks = [int64]0
 $script:ActiveJobId = $null
 $script:ActiveJobStage = $null
+$script:LastResolvedModel = $null
 $script:ActiveJobProgress = $null
+$script:LastLiveJobSnapshot = $null
 $script:CachedGuestInfo = @{
     guest_claude_installed = $null
     guest_claude_logged_in = $null
@@ -1716,6 +1779,9 @@ function Update-Heartbeat {
     $officialUsage = $cachedInfo['official_usage']
     $payload = [ordered]@{
         daemon                 = $DaemonState
+        last_completion_seq    = $script:CompletionState.completion_seq
+        completion_seq         = $script:CompletionState.completion_seq
+        last_completed_job_id  = $script:CompletionState.last_job_id
         updated_at             = [DateTime]::UtcNow.ToString('o')
         vm_state               = $vmState
         gateway_enabled       = $GatewayEnabled
@@ -1731,6 +1797,8 @@ function Update-Heartbeat {
         active_job_id          = Get-Variable -Scope Script -Name ActiveJobId -ValueOnly -ErrorAction SilentlyContinue
         active_job_stage       = Get-Variable -Scope Script -Name ActiveJobStage -ValueOnly -ErrorAction SilentlyContinue
         active_job_progress    = $activeProgress
+        default_model          = $DefaultModel
+        last_resolved_model    = $script:LastResolvedModel
         official_quota         = $officialUsage
         official_usage         = $officialUsage
         quota_refresh_ack      = Get-Variable -Scope Script -Name QuotaRefreshAck -ValueOnly -ErrorAction SilentlyContinue
@@ -1742,6 +1810,107 @@ function Update-Heartbeat {
         Write-DaemonLog -Message "Failed to write status.json: $($_.Exception.Message)" -Level 'ERROR'
         if ($RefreshRequest) { throw }
     }
+}
+
+# daemon.lock serializes reservation, terminal publication and commit.
+function Read-CompletionJson {
+    param([string]$Path)
+    Assert-NoReparsePath $Path
+    $bytes = [BridgeFileBoundary]::Read($Path, 4MB).Bytes
+    $value = $Utf8NoBom.GetString($bytes).TrimStart([char]0xfeff) | ConvertFrom-Json -ErrorAction Stop
+    if ($value -isnot [pscustomobject]) { throw 'Invalid completion record.' }
+    return $value
+}
+
+function Test-CompletionNumber {
+    param($Value)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge 0)
+}
+
+function Commit-CompletionSequence {
+    param([string]$Id, [long]$Sequence)
+    $next = [ordered]@{ schema_version = 1; completion_seq = $Sequence; last_job_id = $Id; pending = $null }
+    Write-AtomicJson -Path $CompletionPath -Object $next
+    $script:CompletionState = $next
+}
+
+function Initialize-CompletionState {
+    Assert-NoReparsePath $CompletionPath
+    $exists = [IO.File]::Exists($CompletionPath)
+    $state = [ordered]@{ schema_version = 1; completion_seq = [long]0; last_job_id = $null; pending = $null }
+    if ($exists) {
+        Assert-TrustedPath $CompletionPath -IngressParent $StateDir
+        $state = Read-CompletionJson $CompletionPath
+        if (-not (Test-CompletionNumber $state.schema_version) -or $state.schema_version -ne 1 -or
+            -not (Test-CompletionNumber $state.completion_seq) -or
+            ($state.completion_seq -eq 0 -and $null -ne $state.last_job_id) -or
+            ($state.completion_seq -gt 0 -and -not (Test-QueueId $state.last_job_id))) {
+            throw 'Invalid completion state.'
+        }
+    }
+    $pending = $state.pending
+    if ($null -ne $pending -and ($pending.job_id -isnot [string] -or
+        -not (Test-QueueId $pending.job_id) -or $pending.job_id -ceq $state.last_job_id -or
+        -not (Test-CompletionNumber $pending.completion_seq) -or
+        $pending.completion_seq -ne $state.completion_seq + 1)) { throw 'Invalid completion reservation.' }
+
+    # Recover a missing/behind counter from immutable results, never from timestamps.
+    $published = @{}
+    $highest = [long]0
+    foreach ($dir in Get-ChildItem -LiteralPath $CompletedDir -Directory -Force -ErrorAction Stop) {
+        if (-not (Test-QueueId $dir.Name)) { continue }
+        $path = Join-Path $dir.FullName 'result.json'
+        Assert-NoReparsePath $path
+        if (-not [IO.File]::Exists($path)) { continue }
+        Assert-TrustedPath $path
+        $result = Read-CompletionJson $path
+        if (-not $result.PSObject.Properties['completion_seq']) { continue }
+        $seq = $result.completion_seq
+        if (-not (Test-CompletionNumber $seq) -or $seq -eq 0 -or
+            $result.job_id -isnot [string] -or $result.job_id -cne $dir.Name -or
+            $result.state -isnot [string] -or -not $result.state -or $published.ContainsKey([long]$seq)) {
+            throw 'Conflicting completed job.'
+        }
+        if ($pending -and $pending.job_id -ceq $dir.Name -and
+            ($seq -ne $pending.completion_seq -or (Get-SafeField $result 'previous_job_id') -cne $state.last_job_id)) {
+            throw 'Conflicting pending result.'
+        }
+        $published[[long]$seq] = $dir.Name
+        if ($seq -gt $highest) { $highest = [long]$seq }
+    }
+    if ($state.completion_seq -gt $highest -or
+        ($state.completion_seq -and $published.ContainsKey([long]$state.completion_seq) -and
+            $published[[long]$state.completion_seq] -cne $state.last_job_id)) {
+        throw 'Missing or conflicting completion head.'
+    }
+    if ($pending) {
+        if ($highest -eq $state.completion_seq) {
+            $descriptor = Join-Path $RunningDir "$($pending.job_id).json"
+            Assert-NoReparsePath $descriptor
+            if (-not [IO.File]::Exists($descriptor)) { throw 'Missing pending job descriptor.' }
+        } elseif ($highest -ne $pending.completion_seq -or $published[$highest] -cne $pending.job_id) {
+            throw 'Conflicting pending completion.'
+        }
+    }
+    $script:CompletionState = $state
+    if ($highest -gt $state.completion_seq) {
+        Commit-CompletionSequence $published[$highest] $highest
+    } elseif (-not $exists) {
+        Write-AtomicJson -Path $CompletionPath -Object $state
+    }
+}
+
+function Reserve-CompletionSequence {
+    param([string]$Id)
+    $state = $script:CompletionState
+    if ($state.pending) {
+        if ($state.pending.job_id -cne $Id) { throw 'Pending completion needs recovery.' }
+        return $state.pending.completion_seq
+    }
+    if ($state.completion_seq -eq [long]::MaxValue) { throw 'Completion sequence exhausted.' }
+    $state.pending = @{ job_id = $Id; completion_seq = [long]$state.completion_seq + 1 }
+    Write-AtomicJson -Path $CompletionPath -Object $state
+    return $state.pending.completion_seq
 }
 
 function Write-JobResult {
@@ -1757,53 +1926,231 @@ function Write-JobResult {
         $RawCliMeta,
         [string]$ProjectSlug,
         [string]$Effort,
-        $RateLimits
+        $RateLimits,
+        $ExistingResult,
+        $ResetGeneration,
+        $ResolvedModel
     )
     if (-not (Test-QueueId $JobId)) { throw 'Invalid result job identifier.' }
     $jobOutDir = Join-Path $CompletedDir $JobId
     $outputsDir = Join-Path $jobOutDir 'outputs'
-    Assert-TrustedPath $CompletedDir
-    Assert-NoReparsePath $outputsDir
-    if ([IO.Directory]::Exists($jobOutDir)) { Assert-TrustedPath $jobOutDir }
-    if ([IO.Directory]::Exists($outputsDir)) { Assert-TrustedPath $outputsDir }
-    if (-not (Test-Path -LiteralPath $outputsDir)) {
-        New-Item -ItemType Directory -Path $outputsDir -Force | Out-Null
+    $resultPath = Join-Path $jobOutDir 'result.json'
+    Assert-NoReparsePath $resultPath
+    if ($null -eq $ExistingResult -and [IO.File]::Exists($resultPath)) {
+        $ExistingResult = Read-CompletionJson $resultPath
     }
-    $cfList = New-Object System.Collections.Generic.List[string]
-    if ($null -ne $ChangedFiles) {
-        foreach ($cf in $ChangedFiles) {
-            if (-not [string]::IsNullOrEmpty($cf)) {
-                $cfList.Add([string]$cf)
+    if ($null -ne $ExistingResult) {
+        if (($ExistingResult.PSObject.Properties['job_id'] -and $ExistingResult.job_id -cne $JobId) -or
+            ($ExistingResult.PSObject.Properties['completion_seq'] -and
+                (-not (Test-CompletionNumber $ExistingResult.completion_seq) -or
+                 $ExistingResult.completion_seq -eq 0 -or $ExistingResult.job_id -cne $JobId)) -or
+            $ExistingResult.state -isnot [string] -or -not $ExistingResult.state) { throw 'Invalid existing result.' }
+        $State = $ExistingResult.state
+    }
+    $liveJobFile = Get-Variable -Name LiveJobPath -ValueOnly -ErrorAction SilentlyContinue
+    $previous = Get-Variable -Scope Script -Name LastLiveJobSnapshot -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $ExistingResult) {
+        $ResolvedModel = Get-ResolvedModel $ExistingResult
+    } else {
+        $ResolvedModel = Get-ResolvedModel @{ resolved_model = $ResolvedModel }
+        if (-not $ResolvedModel -and (Get-SafeField $previous 'job_id') -ceq $JobId) {
+            $ResolvedModel = Get-ResolvedModel $previous
+        }
+        if ($ResolvedModel) { $script:LastResolvedModel = $ResolvedModel }
+    }
+    if ($null -eq $ExistingResult) {
+        Assert-TrustedPath $CompletedDir
+        Assert-NoReparsePath $outputsDir
+        if ([IO.Directory]::Exists($jobOutDir)) { Assert-TrustedPath $jobOutDir }
+        if ([IO.Directory]::Exists($outputsDir)) { Assert-TrustedPath $outputsDir }
+        if (-not (Test-Path -LiteralPath $outputsDir)) {
+            New-Item -ItemType Directory -Path $outputsDir -Force | Out-Null
+        }
+        $cfList = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $ChangedFiles) {
+            foreach ($cf in $ChangedFiles) {
+                if (-not [string]::IsNullOrEmpty($cf)) {
+                    $cfList.Add([string]$cf)
+                }
             }
         }
+        $cfArray = [string[]]$cfList.ToArray()
+        $cachedInfo = if (Get-Variable -Scope Script -Name CachedGuestInfo -ErrorAction SilentlyContinue) { $script:CachedGuestInfo } else { $null }
+        $officialUsage = if ($cachedInfo -is [System.Collections.IDictionary]) {
+            $cachedInfo['official_usage']
+        } elseif ($null -ne $cachedInfo -and $cachedInfo.PSObject.Properties['official_usage']) {
+            $cachedInfo.official_usage
+        } else { $null }
+        $seq = Reserve-CompletionSequence $JobId
+        $resultObj = [ordered]@{
+            job_id        = $JobId
+            completion_seq = $seq
+            previous_job_id = $script:CompletionState.last_job_id
+            reset_generation = $ResetGeneration
+            state         = $State
+            finished_at   = [DateTime]::UtcNow.ToString('o')
+            model         = $Model
+            resolved_model = $ResolvedModel
+            session_id    = $SessionId
+            response_text = $ResponseText
+            changed_files = $cfArray
+            duration_ms   = $DurationMs
+            error         = $ErrorMessage
+            raw_cli_meta  = $RawCliMeta
+            project_slug  = $ProjectSlug
+            effort        = $Effort
+            rate_limits   = $RateLimits
+            official_quota = $officialUsage
+        }
+        Write-AtomicJson -Path $resultPath -Object $resultObj -Depth 12
+        Commit-CompletionSequence $JobId $seq
+    } else {
+        # Recovery of an already published result must leave result.json untouched.
+        $fields = @{}
+        foreach ($field in $ExistingResult.PSObject.Properties) { $fields[$field.Name] = $field.Value }
+        $seq = $fields['completion_seq']
+        $ProjectSlug = $fields['project_slug']
+        $cfArray = [string[]]@($fields['changed_files'])
+        $ResponseText = [string]$fields['response_text']
+        $DurationMs = [long]$fields['duration_ms']
+        $ErrorMessage = [string]$fields['error']
+        $RawCliMeta = $fields['raw_cli_meta']
+        $SessionId = [string]$fields['session_id']
     }
-    $cfArray = [string[]]$cfList.ToArray()
-    $cachedInfo = if (Get-Variable -Scope Script -Name CachedGuestInfo -ErrorAction SilentlyContinue) { $script:CachedGuestInfo } else { $null }
-    $officialUsage = if ($cachedInfo -is [System.Collections.IDictionary]) {
-        $cachedInfo['official_usage']
-    } elseif ($null -ne $cachedInfo -and $cachedInfo.PSObject.Properties['official_usage']) {
-        $cachedInfo.official_usage
-    } else { $null }
-    $resultObj = [ordered]@{
-        job_id        = $JobId
-        state         = $State
-        finished_at   = [DateTime]::UtcNow.ToString('o')
-        model         = $Model
-        session_id    = $SessionId
-        response_text = $ResponseText
-        changed_files = $cfArray
-        duration_ms   = $DurationMs
-        error         = $ErrorMessage
-        raw_cli_meta  = $RawCliMeta
-        project_slug  = $ProjectSlug
-        effort        = $Effort
-        rate_limits   = $RateLimits
-        official_quota = $officialUsage
+
+    if ([string]::IsNullOrWhiteSpace($liveJobFile)) { return }
+    try {
+        $owner = Get-Variable -Scope Script -Name ActiveJobId -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -ne $previous -and $previous -isnot [System.Collections.IDictionary]) {
+            $snapshotFields = @{}
+            foreach ($field in $previous.PSObject.Properties) { $snapshotFields[$field.Name] = $field.Value }
+            $previous = $snapshotFields
+        }
+        if ($null -ne $ExistingResult -or $previous -isnot [System.Collections.IDictionary] -or
+            $previous['job_id'] -cne $JobId) {
+            $previous = @{}
+            if ([IO.File]::Exists($liveJobFile)) {
+                try {
+                    Assert-NoReparsePath $liveJobFile
+                    $bytes = [BridgeFileBoundary]::Read($liveJobFile, 262144).Bytes
+                    $disk = $Utf8NoBom.GetString($bytes).TrimStart([char]0xfeff) | ConvertFrom-Json -ErrorAction Stop
+                    if ($disk -is [pscustomobject] -and $disk.PSObject.Properties['active'] -and
+                        $disk.active -is [bool] -and $disk.active -and $disk.PSObject.Properties['job_id'] -and
+                        $disk.job_id -is [string] -and $disk.job_id -ceq $JobId) {
+                        foreach ($field in $disk.PSObject.Properties) { $previous[$field.Name] = $field.Value }
+                    }
+                } catch {}
+            }
+            if (-not $previous.Count -and ($owner -cne $JobId -or $null -ne $ExistingResult)) { return }
+        }
+
+        $finishedAtIso = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $safeError = ([string]$ErrorMessage -replace '[\r\n]+', ' ').Trim()
+        $safeError = $safeError.Substring(0, [Math]::Min(512, $safeError.Length))
+        $details = @($ErrorMessage)
+        foreach ($key in @('stderr','diagnostic')) {
+            if ($RawCliMeta -is [System.Collections.IDictionary]) { $details += $RawCliMeta[$key] }
+            elseif ($null -ne $RawCliMeta -and $RawCliMeta.PSObject.Properties[$key]) { $details += $RawCliMeta.$key }
+        }
+        $blockedPattern = 'claude\.ai/restricted|account[\s_-]*(?:has\s+been\s+)?(?:suspended|restricted|disabled|banned|terminated)|' +
+            'organization[\s_-]*(?:has\s+been\s+)?disabled|usage[\s_-]*policy|acceptable[\s_-]*use[\s_-]*policy|' +
+            '(?:content|safety)[\s_-]*policy[\s_-]*violation|\bpolicy[\s_-]*violation\b|cryptanalysis|cyber[\s_-]*safeguard'
+        $preview = [string]$previous['live_preview_text']
+        $previewKind = [string]$previous['live_preview_kind']
+        if ($previewKind -cnotin @('thinking','tool_write','text')) { $previewKind = 'text' }
+        $partialChars = [int]$previous['partial_chars']
+        if ($State -cin @('policy_blocked','account_restricted') -or ($details -join ' ') -match $blockedPattern) {
+            $preview = ''
+            $previewKind = 'text'
+        } elseif (-not [string]::IsNullOrEmpty($ResponseText)) {
+            $preview = $ResponseText
+            $previewKind = 'text'
+            $partialChars = $ResponseText.Length
+        }
+        $files = [Collections.Generic.List[object]]::new()
+        foreach ($cf in $cfArray) {
+            if ($files.Count -ge 32) { break }
+            if (-not $cf -or $cf -match '(^[\\/]|:|(?:^|[\\/])\.\.?(?:[\\/]|$))') { continue }
+            $relative = $cf.Replace('\','/')
+            $size = 0L
+            $updated = ''
+            foreach ($old in $previous['workspace_files']) {
+                try {
+                    if ($old.path -ceq $relative) {
+                        $size = [long]$old.size_bytes
+                        $updated = [string]$old.updated_at
+                        break
+                    }
+                } catch { continue }
+            }
+            try {
+                $path = Join-Path $outputsDir ($relative.Replace('/','\'))
+                Assert-NoReparsePath $path
+                $item = [IO.FileInfo]::new($path)
+                if ($item.Exists) {
+                    $size = $item.Length
+                    $updated = $item.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+                }
+            } catch {}
+            $files.Add([ordered]@{ path = $relative; size_bytes = $size; updated_at = $updated })
+        }
+        # A restart restores JSON objects instead of the in-memory dictionaries.
+        $events = [Collections.Generic.List[object]]::new()
+        foreach ($event in $previous['recent_events']) {
+            try {
+                $kind = [string]$event.kind
+                $summary = [string]$event.summary -replace '[\r\n]+',' '
+                $events.Add([ordered]@{
+                    at_ms = [long]$event.at_ms
+                    kind = $kind.Substring(0, [Math]::Min(32, $kind.Length))
+                    summary = $summary.Substring(0, [Math]::Min(160, $summary.Length))
+                })
+                if ($events.Count -gt 12) { $events.RemoveAt(0) }
+            } catch { continue }
+        }
+        if (-not $SessionId) { $SessionId = [string]$previous['session_id'] }
+        $terminal = [ordered]@{
+            schema_version = 1
+            active = $false
+            completion_seq = $seq
+            job_id = $JobId
+            stage = 'finished'
+            mode = [string]$previous['mode']
+            project_slug = if ($ProjectSlug) { $ProjectSlug } else { [string]$previous['project_slug'] }
+            model = if ($Model) { $Model } else { [string]$previous['model'] }
+            resolved_model = if ($ResolvedModel) { $ResolvedModel } else { Get-ResolvedModel $previous }
+            effort = if ($Effort) { $Effort } else { [string]$previous['effort'] }
+            started_at = [string]$previous['started_at']
+            updated_at = $finishedAtIso
+            elapsed_ms = [long]$DurationMs
+            session_id = if ($SessionId) { $SessionId } else { $null }
+            phase = if ($State -cin @('completed','cancelled')) { $State } else { 'error' }
+            turns_seen = [int]$previous['turns_seen']
+            stream_frames_seen = [long]$previous['stream_frames_seen']
+            last_stream_at = [string]$previous['last_stream_at']
+            thinking_blocks_seen = [int]$previous['thinking_blocks_seen']
+            active_tool = ''
+            active_tool_target = ''
+            tool_stream_bytes = 0L
+            partial_chars = $partialChars
+            api_retry_count = [int]$previous['api_retry_count']
+            cancel_requested = [bool]($State -ceq 'cancelled')
+            live_preview_kind = $previewKind
+            live_preview_text = $preview.Substring([Math]::Max(0, $preview.Length - 4000))
+            workspace_files = [object[]]$files.ToArray()
+            recent_events = [object[]]$events.ToArray()
+            terminal_state = [string]$State
+            finished_at = $finishedAtIso
+            error = $safeError
+        }
+        Write-AtomicJson -Path $liveJobFile -Object $terminal -Depth 10
+    } catch {
+        Write-DaemonLog -Message "Could not finalize live tracker for $JobId." -Level 'WARN'
     }
-    Write-AtomicJson -Path (Join-Path $jobOutDir 'result.json') -Object $resultObj -Depth 12
 }
 
 function Recover-OrphanedRunningJobs {
+    $liveJobFile = Get-Variable -Name LiveJobPath -ValueOnly -ErrorAction SilentlyContinue
     function Remove-OrphanFiles {
         param([IO.FileInfo]$Descriptor, [string]$Id)
         if (-not (Test-QueueId $Id)) { return }
@@ -1822,6 +2169,10 @@ function Recover-OrphanedRunningJobs {
 
     try {
         $orphans = @(Get-ChildItem -LiteralPath $RunningDir -Filter '*.json' -File -ErrorAction SilentlyContinue)
+        if ($script:CompletionState.pending) {
+            $first = $script:CompletionState.pending.job_id
+            $orphans = @($orphans | Sort-Object { $_.BaseName -cne $first })
+        }
         foreach ($of in $orphans) {
             if ($of.Name.EndsWith('.progress.json')) { continue }
             try {
@@ -1840,9 +2191,14 @@ function Recover-OrphanedRunningJobs {
                         continue
                     }
                     if ($existingObj -is [pscustomobject] -and
+                        (-not $existingObj.PSObject.Properties['job_id'] -or $existingObj.job_id -ceq $orphanId) -and
+                        (-not $script:CompletionState.pending -or $script:CompletionState.pending.job_id -cne $orphanId) -and
                         $null -ne $existingObj.PSObject.Properties['state'] -and
                         $existingObj.state -is [string] -and
                         -not [string]::IsNullOrWhiteSpace($existingObj.state)) {
+                        if (-not [string]::IsNullOrWhiteSpace($liveJobFile) -and [IO.File]::Exists($liveJobFile)) {
+                            Write-JobResult -JobId $orphanId -State $existingObj.state -ExistingResult $existingObj
+                        }
                         Remove-OrphanFiles $of $orphanId
                         Write-DaemonLog -Message "Preserved existing terminal result.json for orphaned running job '$orphanId'."
                         continue
@@ -1851,14 +2207,20 @@ function Recover-OrphanedRunningJobs {
                     continue
                 }
                 $orphanModel = $DefaultModel
+                $orphanSlug = $generation = $null
                 try {
                     Assert-NoReparsePath $of.FullName
                     $obj = $Utf8NoBom.GetString([BridgeFileBoundary]::Read($of.FullName, 12MB).Bytes) | ConvertFrom-Json
+                    $candidate = Get-SafeField $obj 'project_slug'
+                    if ($candidate -is [string] -and $candidate.Length -le 64 -and (Test-QueueId $candidate) -and
+                        -not $candidate.Contains('..')) { $orphanSlug = $candidate }
+                    $candidate = Get-SafeField $obj 'reset_generation'
+                    if (Test-CompletionNumber $candidate) { $generation = $candidate }
                     if ($obj -and $obj.PSObject.Properties.Name -contains 'model' -and $obj.model) {
                         $orphanModel = [string]$obj.model
                     }
                 } catch {}
-                Write-JobResult -JobId $orphanId -State 'error' -Model $orphanModel -SessionId $null `
+                Write-JobResult -JobId $orphanId -ProjectSlug $orphanSlug -ResetGeneration $generation -State 'error' -Model $orphanModel -SessionId $null `
                     -ResponseText '' -ChangedFiles @() -DurationMs 0 `
                     -ErrorMessage 'Recovered orphaned running job after daemon restart.' -RawCliMeta $null
                 Remove-OrphanFiles $of $orphanId
@@ -1956,6 +2318,8 @@ function Remove-CancelRequest {
 
 function Invoke-QueuedJob {
     param([IO.FileInfo]$QueuedFile, [pscredential]$Credential)
+    $jobStartedIso = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $liveJobFile = Get-Variable -Name LiveJobPath -ValueOnly -ErrorAction SilentlyContinue
     $script:PostJobNeedsUsage = $false
     $script:PostJobUsageProbed = $false
     $jobId = [IO.Path]::GetFileNameWithoutExtension($QueuedFile.Name)
@@ -1966,8 +2330,10 @@ function Invoke-QueuedJob {
     Assert-NoReparsePath $QueuedFile.FullName
     $runningPath = Join-Path $RunningDir $QueuedFile.Name
     Assert-NoReparsePath $runningPath
+    if (Test-PowerGuardActive $PowerGuardPath) { return }
     try { [IO.File]::Move($QueuedFile.FullName, $runningPath) }
     catch [IO.IOException] { return }
+    $blockedAtClaim = Test-PowerGuardActive $PowerGuardPath
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $session = $null
@@ -1978,16 +2344,149 @@ function Invoke-QueuedJob {
     $cancelPath = Join-Path $CancelDir "$jobId.json"
     $progressPath = Join-Path $RunningDir "$jobId.progress.json"
     $progress = $job = $slug = $null
+    $publishing = $published = $false
     $partial = ''
+    $mode = $effort = ''
+    $cancelClock = $runtime = $null
+    $script:LastLiveJobSnapshot = $null
+
+    function Get-LiveString($Source, [string]$Key, [int]$Limit) {
+        $value = Get-SafeField $Source $Key
+        if ($value -isnot [string]) { return '' }
+        return $value.Substring(0, [Math]::Min($value.Length, $Limit))
+    }
+    function Get-LiveCount($Source, [string]$Key, [long]$Limit = [long]::MaxValue) {
+        $value = Get-SafeField $Source $Key
+        if (($value -is [int] -or $value -is [long]) -and $value -gt 0) {
+            return [Math]::Min([long]$value, $Limit)
+        }
+        return 0L
+    }
+    function Update-LiveJob {
+        # Rebuild the tracker from allowlisted scalars. Never serialize a
+        # remoting object, job descriptor or arbitrary guest properties here.
+        $cancelForwarded = $null -ne $cancelClock
+        $cancelRequested = [bool]([IO.File]::Exists($cancelPath) -or $cancelForwarded)
+        $liveStage = if ($script:ActiveJobStage -eq 'cancelling') { 'running' } else { $script:ActiveJobStage }
+        $resolvedModel = Get-ResolvedModel $progress
+        if ($resolvedModel) {
+            $script:LastResolvedModel = $resolvedModel
+        } else {
+            # Reset at each claim, so a previous job can never supply this field.
+            $resolvedModel = Get-ResolvedModel $script:LastLiveJobSnapshot
+        }
+        $cleanSess = Get-LiveString $progress 'session_id' 128
+        $phase = Get-LiveString $progress 'phase' 32
+        $partialChars = Get-LiveCount $progress 'partial_chars' ([int]::MaxValue)
+        $activeTool = Get-LiveString $progress 'active_tool' 128
+        $target = Get-LiveString $progress 'active_tool_target' 200
+        $toolBytes = Get-LiveCount $progress 'tool_stream_bytes'
+        if ($phase -cnotin @('starting','thinking','streaming_text','writing_file','running_tool')) {
+            if (-not $activeTool) { $activeTool = Get-LiveString $progress 'last_tool' 128 }
+            $phase = if ($activeTool -in @('Write','Edit','MultiEdit')) { 'writing_file' }
+                     elseif ($activeTool) { 'running_tool' }
+                     elseif ($partialChars) { 'streaming_text' }
+                     else { 'starting' }
+        }
+        if ($phase -notin @('writing_file','running_tool')) {
+            $activeTool = $target = ''
+            $toolBytes = 0L
+        }
+        $preview = Get-SafeField $progress 'live_preview_text'
+        if ($preview -isnot [string]) { $preview = [string]$partial }
+        $previewKind = Get-LiveString $progress 'live_preview_kind' 32
+        if ($previewKind -cnotin @('text','thinking','tool_write')) {
+            $previewKind = if ($preview.Length) { 'text' } else { 'thinking' }
+        }
+        $files = [Collections.Generic.List[object]]::new()
+        foreach ($entry in (Get-SafeField $progress 'workspace_files')) {
+            if ($files.Count -ge 32) { break }
+            $path = Get-LiveString $entry 'path' 1024
+            if (-not $path) { continue }
+            $files.Add([ordered]@{
+                path = $path
+                size_bytes = Get-LiveCount $entry 'size_bytes'
+                updated_at = Get-LiveString $entry 'updated_at' 64
+            })
+        }
+        $events = [Collections.Generic.List[object]]::new()
+        foreach ($entry in (Get-SafeField $progress 'recent_events')) {
+            $kind = Get-LiveString $entry 'kind' 32
+            if (-not $kind) { continue }
+            $events.Add([ordered]@{
+                at_ms = Get-LiveCount $entry 'at_ms'
+                kind = $kind
+                summary = ((Get-LiveString $entry 'summary' 160) -replace '[\r\n]+',' ')
+            })
+            if ($events.Count -gt 12) { $events.RemoveAt(0) }
+        }
+        $livePayload = [ordered]@{
+            schema_version = 1
+            active = $true
+            job_id = [string]$jobId
+            stage = [string]$liveStage
+            mode = [string]$mode
+            project_slug = [string]$slug
+            model = [string]$model
+            resolved_model = $resolvedModel
+            effort = [string]$effort
+            started_at = $jobStartedIso
+            updated_at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            elapsed_ms = [long]$sw.ElapsedMilliseconds
+            session_id = if ($cleanSess) { [string]$cleanSess } else { $null }
+            phase = $phase
+            turns_seen = [int](Get-LiveCount $progress 'turns_seen' ([int]::MaxValue))
+            stream_frames_seen = Get-LiveCount $progress 'stream_frames_seen'
+            last_stream_at = Get-LiveString $progress 'last_stream_at' 64
+            thinking_blocks_seen = [int](Get-LiveCount $progress 'thinking_blocks_seen' ([int]::MaxValue))
+            active_tool = $activeTool
+            active_tool_target = $target
+            tool_stream_bytes = $toolBytes
+            partial_chars = [int]$partialChars
+            api_retry_count = [int](Get-LiveCount $progress 'api_retry_count' ([int]::MaxValue))
+            cancel_requested = $cancelRequested
+            live_preview_kind = $previewKind
+            live_preview_text = $preview.Substring([Math]::Max(0, $preview.Length - 4000))
+            workspace_files = [object[]]$files.ToArray()
+            recent_events = [object[]]$events.ToArray()
+            terminal_state = ''
+            finished_at = $null
+            error = ''
+        }
+        $script:LastLiveJobSnapshot = $livePayload
+        if ($null -ne $runtime) {
+            $summary = [ordered]@{ job_id = $jobId; elapsed_sec = [long]$runtime.Elapsed.TotalSeconds }
+            foreach ($key in @('pid','state','updated_at','elapsed_ms','session_id','turns_seen','last_event_type',
+                               'last_tool','partial_chars','api_retry_count','stage','turn')) {
+                $value = Get-SafeField $progress $key
+                if ($value -is [long] -or $value -is [int]) { $summary[$key] = [long]$value }
+                elseif ($value -is [string] -and $value.Length -le 256) { $summary[$key] = [string]$value }
+            }
+            foreach ($key in @('phase','mode','project_slug','model','resolved_model','effort','stream_frames_seen','last_stream_at',
+                               'active_tool','active_tool_target','tool_stream_bytes','cancel_requested')) {
+                $summary[$key] = $livePayload[$key]
+            }
+            $summary.workspace_file_count = [long]$files.Count
+            $script:ActiveJobProgress = $summary
+        }
+        if (-not [string]::IsNullOrWhiteSpace($liveJobFile)) {
+            try { Write-AtomicJson -Path $liveJobFile -Object $livePayload -Depth 10 }
+            catch { Write-DaemonLog -Message "Could not publish live tracker for $jobId." -Level 'WARN' }
+        }
+    }
+
     $script:ActiveJobId = $jobId
     $script:ActiveJobStage = 'preparing'
     try {
+        Update-LiveJob
         Update-Heartbeat
         $capture = New-ProtectedCapture
         try { $job = Get-VerifiedJob $runningPath $jobId $capture }
         catch {
             $message = 'Airlock rejected the claimed job or its staged files.'
+            $publishing = $true
             Write-JobResult -JobId $jobId -State rejected -Model $model -ErrorMessage $message -DurationMs $sw.ElapsedMilliseconds
+            $published = $true
             return $message
         }
         $mode = [string](Get-SafeField $job 'mode')
@@ -1996,17 +2495,29 @@ function Invoke-QueuedJob {
         $model = [string](Get-SafeField $job 'model')
         if (-not $model) { $model = $DefaultModel }
         $effort = [string](Get-SafeField $job 'effort')
+        Update-LiveJob
         $turns = [int](Get-SafeField $job 'max_turns')
         if (-not $turns) { $turns = if ($mode -eq 'code') { 80 } else { 25 } }
         $timeout = [int](Get-SafeField $job 'timeout_sec')
-        if ([IO.File]::Exists($cancelPath)) {
-            Write-JobResult -JobId $jobId -State cancelled -Model $model -DurationMs $sw.ElapsedMilliseconds -ProjectSlug $slug -Effort $effort
+        # Dot-source in this scope so failed publication still preserves the claim.
+        $publishCancellation = {
+            $publishing = $true
+            Write-JobResult -JobId $jobId -State cancelled -Model $model -DurationMs $sw.ElapsedMilliseconds `
+                -ProjectSlug $slug -Effort $effort -ResetGeneration (Get-SafeField $job 'reset_generation')
+            $published = $true
+        }
+        if ($blockedAtClaim -or (Test-PowerGuardActive $PowerGuardPath) -or [IO.File]::Exists($cancelPath)) {
+            . $publishCancellation
             return
         }
 
         Ensure-GatewayHealthy -OnWaitTick { Update-Heartbeat }
         Update-Heartbeat
-        $session = Ensure-VMRunningAndSession -Credential $Credential -OnWaitTick { Update-Heartbeat }
+        if ((Test-PowerGuardActive $PowerGuardPath) -or [IO.File]::Exists($cancelPath)) {
+            . $publishCancellation
+            return
+        }
+        $session = Ensure-VMRunningAndSession -Credential $Credential -OnWaitTick { Update-Heartbeat } -CancelPath $cancelPath
         Update-Heartbeat
         $routeEvent = Read-RouteEvent (Get-GatewayPortStates) $true
         $routeProof = Get-VerifiedRoute $routeEvent $Credential $session
@@ -2046,9 +2557,10 @@ function Invoke-QueuedJob {
         if (Get-SafeField $job 'allow_bash') { $invokeParams.AllowBash = $true }
         $runnerPath = Join-Path $GuestControlRoot ('bin\' + $GuestRunner)
         $script:ActiveJobStage = 'running'
+        Update-LiveJob
         Update-Heartbeat
-        if ([IO.File]::Exists($cancelPath)) {
-            Write-JobResult -JobId $jobId -State cancelled -Model $model -DurationMs $sw.ElapsedMilliseconds -ProjectSlug $slug -Effort $effort
+        if ((Test-PowerGuardActive $PowerGuardPath) -or [IO.File]::Exists($cancelPath)) {
+            . $publishCancellation
             return
         }
         $runtime = [Diagnostics.Stopwatch]::StartNew()
@@ -2066,7 +2578,6 @@ function Invoke-QueuedJob {
             Start-Sleep -Seconds 3
         }
 
-        $cancelClock = $null
         $forcedState = $null
         $startConfirmed = ($wrapperPid -gt 0 -and $wrapperTicks -gt 0)
         while ($true) {
@@ -2082,17 +2593,24 @@ function Invoke-QueuedJob {
                     Send-GuestFile -Session $session -Path (Join-Path $guestRunDir 'cancel.request') -Bytes ([byte[]]@(49)) -OnWaitTick { Update-Heartbeat }
                     $cancelClock = [Diagnostics.Stopwatch]::StartNew()
                     $script:ActiveJobStage = 'cancelling'
+                    Update-LiveJob
+                    Update-Heartbeat
                 }
                 if ($requested -and $cancelClock) { Remove-CancelRequest $cancelPath }
 
                 $sample = Get-GuestRunProgress $session $guestRunDir $wrapperPid $wrapperTicks -StopWrapper:([bool]$forcedState)
                 $ready = Get-SafeField $sample 'Ready'
                 if ($null -eq $ready) { throw 'Missing guest poll response.' }
-                if ($ready) { break }
+                if ($ready) {
+                    $finalProgress = Get-SafeField $sample 'Progress'
+                    if ($finalProgress) { $progress = $finalProgress }
+                    break
+                }
                 $alive = Get-SafeField $sample 'Alive'
                 $failure = Get-SafeField $sample 'Failure'
                 if ($alive) { $startConfirmed = $true }
                 if (-not $startConfirmed -and -not $failure -and $runtime.Elapsed.TotalSeconds -lt 30) {
+                    Update-LiveJob
                     Start-Sleep -Seconds 3
                     continue
                 }
@@ -2100,6 +2618,7 @@ function Invoke-QueuedJob {
                 Write-DaemonLog -Message "Guest poll unavailable for $jobId. Reconnecting." -Level 'WARN'
                 if ($session) { try { Close-DirectSession $session } catch {} }
                 $session = $null
+                Update-LiveJob
                 Start-Sleep -Seconds 3
                 continue
             }
@@ -2118,21 +2637,19 @@ function Invoke-QueuedJob {
                 Stop-GuestClaudeOrphans -Credential $Credential -GuestRunDir $guestRunDir
                 continue
             }
-            $script:ActiveJobProgress = [ordered]@{ job_id = $jobId; elapsed_sec = [long]$runtime.Elapsed.TotalSeconds }
-            foreach ($key in @('pid','state','updated_at','elapsed_ms','session_id','turns_seen','last_event_type',
-                               'last_tool','partial_chars','api_retry_count','stage','turn')) {
-                $value = Get-SafeField $progress $key
-                if ($value -is [long] -or $value -is [int]) { $script:ActiveJobProgress[$key] = [long]$value }
-                elseif ($value -is [string] -and $value.Length -le 256) { $script:ActiveJobProgress[$key] = [string]$value }
-            }
+            Update-LiveJob
+            Update-Heartbeat
             try {
-                $live = [ordered]@{}
-                if ($progress -is [System.Collections.IDictionary]) {
-                    foreach ($key in $progress.Keys) { $live[$key] = Get-SafeField $progress $key }
-                } elseif ($null -ne $progress) {
-                    foreach ($field in $progress.PSObject.Properties) { $live[$field.Name] = $field.Value }
+                $live = [ordered]@{ job_id = $jobId }
+                foreach ($key in @('pid','state','updated_at','elapsed_ms','session_id','turns_seen','last_event_type',
+                                   'last_tool','partial_chars','api_retry_count','stage','turn','rate_limits')) {
+                    $live[$key] = Get-SafeField $progress $key
                 }
-                $live.job_id = $jobId
+                foreach ($key in @('resolved_model','phase','stream_frames_seen','last_stream_at','thinking_blocks_seen','active_tool',
+                                   'active_tool_target','tool_stream_bytes','live_preview_kind','live_preview_text',
+                                   'workspace_files','recent_events')) {
+                    $live[$key] = $script:LastLiveJobSnapshot[$key]
+                }
                 $live.partial_response_text = [string]$partial
                 Write-AtomicJson -Path $progressPath -Object $live -Depth 12
             } catch {
@@ -2142,6 +2659,7 @@ function Invoke-QueuedJob {
         }
 
         $script:ActiveJobStage = 'exporting'
+        Update-LiveJob
         Update-Heartbeat
         # Reconnect if the poll succeeded just before a session drop. Retry only
         # the read phase, never an already started publication to the host.
@@ -2224,13 +2742,17 @@ function Invoke-QueuedJob {
         }
         $terminal = @{
             JobId = $jobId; State = $state; Model = $model; SessionId = $sessionId
+            ResolvedModel = Get-SafeField $result 'resolved_model'
             ResponseText = $responseText; ChangedFiles = Get-SafeField $export 'Changed'
             ProjectSlug = $slug; Effort = $effort; RateLimits = $resRateLimits
             DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = $resultError; RawCliMeta = $rawCliMeta
         }
-        Write-JobResult @terminal
+        $publishing = $true
+        Write-JobResult @terminal -ResetGeneration (Get-SafeField $job 'reset_generation')
+        $published = $true
         return $resultError
     } catch {
+        if ($publishing) { throw }
         Write-DaemonLog -Message "Job $jobId failed: $($_.Exception.Message)" -Level 'ERROR'
         $message = 'The bridge could not complete or validate the guest job.'
         $failed = @{
@@ -2238,11 +2760,13 @@ function Invoke-QueuedJob {
             ProjectSlug = $slug; Effort = (Get-SafeField $job 'effort'); ResponseText = $partial
             SessionId = (Get-SafeField $progress 'session_id'); RateLimits = (Get-SafeField $progress 'rate_limits')
         }
-        Write-JobResult @failed
+        Write-JobResult @failed -ResetGeneration (Get-SafeField $job 'reset_generation')
+        $published = $true
         return $message
     } finally {
         $script:ActiveJobId = $script:ActiveJobStage = $null
         $script:ActiveJobProgress = $null
+        $script:LastLiveJobSnapshot = $null
         try {
             Assert-NoReparsePath $progressPath
             [IO.File]::Delete($progressPath)
@@ -2266,7 +2790,7 @@ function Invoke-QueuedJob {
             catch { Write-DaemonLog -Message 'Protected capture cleanup was unavailable.' -Level 'WARN' }
         }
         # The descriptor is a single validated protocol file in the protected running directory.
-        try { [IO.File]::Delete($runningPath) }
+        try { if ($published) { [IO.File]::Delete($runningPath) } }
         catch { Write-DaemonLog -Message "Could not remove the running descriptor for $jobId." -Level 'WARN' }
     }
 }
@@ -2323,7 +2847,10 @@ try {
 
 try {
     Write-DaemonLog -Message "Host-VMBusDaemon starting (BridgeRoot=$BridgeRoot, GatePy=$GatePyPath, GuestProbeIntervalSec=$GuestProbeIntervalSec, GuestUsageIntervalSec=$GuestUsageIntervalSec)."
+    Initialize-CompletionState
+    $script:LastResolvedModel = Get-LastResolvedModel
     Recover-OrphanedRunningJobs
+    if ($script:CompletionState.pending) { throw 'Pending completion recovery failed.' }
     $housekeepingClock = [Diagnostics.Stopwatch]::StartNew()
     $nextHousekeepingSec = 60.0
     $cred = $null
@@ -2365,11 +2892,16 @@ try {
             # Invalid, inaccessible or newly replaced requests leave the heartbeat unchanged.
         }
 
-        $queued = @(Get-ChildItem -LiteralPath $QueuedDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
+        $queued = @()
+        if (-not (Test-PowerGuardActive $PowerGuardPath)) {
+            $queued = @(Get-ChildItem -LiteralPath $QueuedDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object CreationTimeUtc)
+        }
         if ($queued.Count -gt 0 -and $cred) {
             foreach ($qf in $queued) {
+                if (Test-PowerGuardActive $PowerGuardPath) { break }
                 try { $lastError = Invoke-QueuedJob -QueuedFile $qf -Credential $cred }
                 catch {
+                    if ($script:CompletionState.pending) { throw }
                     $lastError = 'Queued job processing failed.'
                     Write-DaemonLog -Message $lastError -Level 'ERROR'
                 }

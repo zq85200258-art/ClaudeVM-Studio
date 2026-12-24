@@ -17,6 +17,20 @@ export interface AppearanceSettings {
   rimIntensity: number;
 }
 
+/** Snake_case live appearance payload for the backend `ui_set_appearance` action (native tray menu sync). */
+export interface UiAppearancePayload {
+  theme: ThemeMode;
+  color_style: ColorStyle;
+  /** 18–94 */
+  glass_opacity: number;
+  /** 0–48 */
+  blur_px: number;
+  /** 0–100 */
+  glow_intensity: number;
+  /** 0–100 */
+  rim_intensity: number;
+}
+
 export interface ApiError {
   code: string;
   message: string;
@@ -47,14 +61,44 @@ export interface VmPolicies {
 
 export type GpuPartitionState = 'unknown' | 'unavailable' | 'detached' | 'attached' | 'conflict';
 
+export type GpuCheck = 'pass' | 'warn' | 'fail' | 'skip';
+export interface GpuProbe {
+  probed_at: string;
+  summary_code: 'READY' | 'SESSION0_PARTIAL' | 'DRIVER_ERROR' | 'UNATTACHED' | 'VM_OFF' | 'UNPROBED';
+  checks: Record<'pnp' | 'dx12' | 'cuda' | 'nvenc' | 'vulkan' | 'opengl', GpuCheck>;
+}
+
 export interface GpuPartitionSnapshot {
   state: GpuPartitionState;
   adapter_count: number | null;
+  gpu_name: string | null;
+  host_vram_mb: number | null;
+  quota_mode: 'default_shared' | 'capped' | 'none';
+  vram_quota_pct: number | null;
+  vram_quota_mb: number | null;
+  shared_pool_note: string | null;
+  driver_sync: {
+    synced: boolean;
+    guest_driver_version: string | null;
+    host_driver_version: string | null;
+    needs_resync: boolean;
+    last_stage: string | null;
+  };
+  probe: GpuProbe | null;
+}
+
+export type VmPowerAction = 'start' | 'stop' | 'restart';
+
+export interface VmPowerRequest {
+  action: VmPowerAction;
+  force?: boolean;
+  expected_snapshot_epoch?: string;
 }
 
 export interface ComputePresetRequest {
   cpu_count?: number;
   fixed_memory_mb?: number;
+  gpu_vram_percent?: number;
   allow_restart?: boolean;
   expected_snapshot_epoch?: string;
 }
@@ -154,6 +198,60 @@ export interface BridgeQuota {
   };
 }
 
+export interface BridgeLiveWorkspaceFile {
+  path: string;
+  size_bytes: number;
+  updated_at: string | null;
+}
+
+export interface BridgeLiveEvent {
+  at_ms: number;
+  kind: string;
+  summary: string;
+}
+
+export interface BridgeLiveJob {
+  active: boolean;
+  job_id: string;
+  stage: 'preparing' | 'running' | 'exporting' | 'finished' | string;
+  mode: 'ask' | 'code' | string;
+  project_slug: string;
+  model: string;
+  resolved_model?: string | null;
+  effort: string;
+  started_at: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  elapsed_ms: number;
+  session_id: string | null;
+  phase:
+    | 'starting'
+    | 'thinking'
+    | 'streaming_text'
+    | 'writing_file'
+    | 'running_tool'
+    | 'completed'
+    | 'cancelled'
+    | 'error'
+    | string;
+  turns_seen: number;
+  stream_frames_seen: number;
+  last_stream_at: string | null;
+  thinking_blocks_seen: number;
+  active_tool: string;
+  active_tool_target: string;
+  tool_stream_bytes: number;
+  partial_chars: number;
+  api_retry_count: number;
+  cancel_requested: boolean;
+  live_preview_kind: 'text' | 'tool_write' | 'thinking' | string;
+  live_preview_text: string;
+  workspace_files: BridgeLiveWorkspaceFile[];
+  recent_events: BridgeLiveEvent[];
+  terminal_state: string;
+  error: string;
+}
+
 export interface BridgeSnapshot {
   enabled: boolean;
   daemon_healthy: boolean;
@@ -170,6 +268,7 @@ export interface BridgeSnapshot {
   last_error: string;
   active_job_id?: string | null;
   active_job_stage?: string | null;
+  live_job?: BridgeLiveJob | null;
   quota_refresh_state?: 'sampled' | 'deferred' | 'failed' | 'timeout' | string;
   queues: {
     queued: number;
@@ -231,6 +330,7 @@ export interface EditableConfig {
     };
     cpu_presets: number[];
     fixed_memory_presets_mb: number[];
+    gpu_vram_presets_pct: number[];
     memory_presets_mb: MemoryPreset[];
   };
   network: {
@@ -354,6 +454,7 @@ export interface ConfigSummary {
   poll_interval_ms: number;
   cpu_presets: number[];
   fixed_memory_presets_mb: number[];
+  gpu_vram_presets_pct: number[];
   memory_presets_mb: MemoryPreset[];
 }
 

@@ -3,12 +3,13 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Direct')]$Session,
     [Parameter(Mandatory, ParameterSetName = 'Connect')][guid]$VmId,
-    [Parameter(Mandatory, ParameterSetName = 'Connect')][string]$CredentialFile
+    [Parameter(Mandatory, ParameterSetName = 'Connect')][string]$CredentialFile,
+    [switch]$SkipBlender
 )
 
 $ErrorActionPreference = 'Stop'
 $probe = {
-    param($context)
+    param($context, [bool]$skipRenders)
     $ErrorActionPreference = 'Stop'
     $checks = [ordered]@{}
     function Record-Check($name, $status, $detail) {
@@ -296,6 +297,10 @@ if 'FINISHED' not in bpy.ops.render.render():
     raise RuntimeError('render failed')
 '@
     foreach ($mode in 'CUDA','OPTIX','EEVEE') {
+        if ($skipRenders) {
+            Record-Check "blender_$mode" 'skip' 'skipped (fast probe)'
+            continue
+        }
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($python.Replace('BACKEND', $mode)))
         $expression = "import base64;exec(base64.b64decode('$encoded'))"
         $options = '--background --factory-startup --python-exit-code 9 --python-expr "' + $expression + '"'
@@ -306,7 +311,7 @@ if 'FINISHED' not in bpy.ops.render.render():
 
 if ($PSCmdlet.ParameterSetName -eq 'Local') {
     $context = if ($env:SESSIONNAME -like 'RDP-*') { 'RDP' } elseif (Get-Variable -Name PSSenderInfo -ValueOnly -ErrorAction SilentlyContinue) { 'PSDirect' } else { 'Local' }
-    & $probe $context
+    & $probe $context $SkipBlender.IsPresent
 } else {
     Import-Module (Join-Path $PSScriptRoot 'VmDirect.psm1')
     $own = $PSCmdlet.ParameterSetName -eq 'Connect'
@@ -315,6 +320,6 @@ if ($PSCmdlet.ParameterSetName -eq 'Local') {
         $Session = Open-BoundedVmSession -VmId $VmId -Credential $credential
     }
     try {
-        Invoke-BoundedVmCommand -Session $Session -ScriptBlock $probe -ArgumentList 'PSDirect' -TimeoutSec 360
+        Invoke-BoundedVmCommand -Session $Session -ScriptBlock $probe -ArgumentList @('PSDirect', $SkipBlender.IsPresent) -TimeoutSec 360
     } finally { if ($own) { Close-BoundedVmSession $Session } }
 }

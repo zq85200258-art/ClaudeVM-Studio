@@ -52,6 +52,7 @@ On error (NEVER throw raw stack traces to JS, NEVER leak credentials/passwords):
 | Request and response | `INVALID_PAYLOAD`, `INTERNAL_ERROR` |
 | HTTP transport | `INVALID_REQUEST`, `INVALID_JSON`, `PAYLOAD_TOO_LARGE`, `PERMISSION_DENIED`, `UNAUTHORIZED`, `REQUEST_TIMEOUT`, `SERVER_BUSY` |
 | Configuration and actions | `CONFIG_INVALID`, `CONFIG_WRITE_FAILED`, `NOT_FOUND`, `COMMAND_FAILED`, `VM_OFFLINE`, `GATEWAY_TIMEOUT`, `CONFIRM_RESTART_REQUIRED`, `CONFIRM_BINDING_REQUIRED`, `PROFILE_CHANGED`, `CONFIG_CONFLICT`, `PLATFORM_UNSUPPORTED` |
+| Bridge jobs and restart | `ACTION_BUSY`, `NO_ACTIVE_JOB`, `CANCEL_FAILED` |
 | Desktop RDP | `CREDENTIAL_UNAVAILABLE`, `NATIVE_RDP_NOT_BUILT`, `NATIVE_RDP_DESKTOP_REQUIRED`, `NATIVE_RDP_DEPENDENCY_MISSING`, `NATIVE_RDP_LOAD_FAILED`, `NATIVE_RDP_FAILED`, `WINDOW_FULLSCREEN_FAILED` |
 | Launcher diagnostics | `DESKTOP_DEPENDENCY_MISSING`, `DESKTOP_START_FAILED`, `FRONTEND_NOT_BUILT`, `STARTUP_FAILED` |
 
@@ -88,7 +89,24 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "cpu_count": 4,
     "dynamic_memory": true,
     "memory_startup_mb": 4096,
-    "gpu_partition": { "state": "detached", "adapter_count": 0 },
+    "gpu_partition": {
+      "state": "detached",
+      "adapter_count": 0,
+      "gpu_name": null,
+      "host_vram_mb": null,
+      "quota_mode": "none",
+      "vram_quota_pct": null,
+      "vram_quota_mb": null,
+      "shared_pool_note": null,
+      "driver_sync": {
+        "synced": false,
+        "guest_driver_version": null,
+        "host_driver_version": null,
+        "needs_resync": false,
+        "last_stage": null
+      },
+      "probe": null
+    },
     "memory_assigned_mb": 4096,
     "memory_demand_mb": 2375,
     "memory_min_mb": 4096,
@@ -118,7 +136,7 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "last_checked_at": "2026-12-08T08:00:00Z",
     "ports": [
       { "id": "socks", "label": "Local Gateway SOCKS", "host": "127.0.0.1", "port": 1080, "open": true },
-      { "id": "vm_relay", "label": "VM Isolated Relay", "host": "172.16.0.1", "port": 8080, "open": true },
+      { "id": "vm_relay", "label": "VM Isolated Relay", "host": "192.0.2.2", "port": 8080, "open": true },
       { "id": "rdp_relay", "label": "Local RDP Relay", "host": "127.0.0.1", "port": 13389, "open": true }
     ]
   },
@@ -136,7 +154,45 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "effort_revision": null,
     "guest_exit_ip": "203.0.113.10",
     "last_error": "",
-    "queues": { "queued": 0, "running": 0, "completed": 6 },
+    "active_job_id": "job-20261208-075925-a1b2c3d4",
+    "active_job_stage": "running",
+    "live_job": {
+      "active": true,
+      "job_id": "job-20261208-075925-a1b2c3d4",
+      "stage": "running",
+      "mode": "code",
+      "project_slug": "default",
+      "model": "opus",
+      "resolved_model": "claude-opus-5-6",
+      "effort": "high",
+      "started_at": "2026-12-08T07:59:25.000Z",
+      "updated_at": "2026-12-08T07:59:55.800Z",
+      "finished_at": null,
+      "elapsed_ms": 30800,
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "phase": "writing_file",
+      "turns_seen": 2,
+      "stream_frames_seen": 148,
+      "last_stream_at": "2026-12-08T07:59:55.800Z",
+      "thinking_blocks_seen": 2,
+      "active_tool": "Write",
+      "active_tool_target": "docs/architecture.md",
+      "tool_stream_bytes": 4096,
+      "partial_chars": 612,
+      "api_retry_count": 0,
+      "cancel_requested": false,
+      "live_preview_kind": "tool_write",
+      "live_preview_text": "# Architecture\n\nStudio reads job status from the bridge.",
+      "workspace_files": [
+        { "path": "docs/architecture.md", "size_bytes": 4096, "updated_at": "2026-12-08T07:59:55.800Z" }
+      ],
+      "recent_events": [
+        { "at_ms": 30600, "kind": "write", "summary": "Writing docs/architecture.md" }
+      ],
+      "terminal_state": "",
+      "error": ""
+    },
+    "queues": { "queued": 0, "running": 1, "completed": 6 },
     "quota": {
       "plan_label": "Claude Pro",
       "source": "official_sync",
@@ -190,7 +246,8 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
     "language": "zh-CN",
     "poll_interval_ms": 5000,
     "cpu_presets": [4, 8, 12],
-    "fixed_memory_presets_mb": [8192, 12288, 16384],
+    "fixed_memory_presets_mb": [8192, 12288, 16384, 24576],
+    "gpu_vram_presets_pct": [25, 50, 75, 100],
     "memory_presets_mb": [
       { "id": "light", "label": "Light (4-8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
       { "id": "balanced", "label": "Balanced (4-12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },
@@ -201,6 +258,37 @@ Returns the complete live cockpit snapshot in one fast call (target latency **< 
 ```
 
 `timezone_redirection_blocked` describes the enforced policy. The client locks `redirect_timezone: false`, and the Windows guest must apply the Group Policy setting `fEnableTimeZoneRedirection=0` to enforce the block inside the VM.
+
+#### GPU and memory telemetry
+
+`vm.gpu_partition` describes the current Hyper-V partition. Clients should distinguish unavailable data (`null`) from a measured zero.
+
+| Fields | Meaning |
+| --- | --- |
+| `state`, `adapter_count` | `detached` (0), `attached` (1), `conflict` (multiple adapters or inconsistent evidence), `unknown` (query failed) or `unavailable` (feature absent). The count can be `null`. |
+| `gpu_name`, `host_vram_mb` | Sanitized display model and physical video memory in MiB, each nullable. |
+| `quota_mode`, `vram_quota_pct` | `default_shared` exposes the default 100% ceiling. `capped` reports an explicit limit, including an explicit 100%, with a nullable percentage when the scale is unknown. Other states report `none` and `null`. |
+| `vram_quota_mb`, `shared_pool_note` | Rounded `host_vram_mb × vram_quota_pct / 100` when both are known, otherwise `null`. The note explains that the guest shares physical VRAM with the host up to this ceiling. It is `null` without an attached adapter. |
+| `driver_sync` | `guest_driver_version` and `host_driver_version` are nullable version strings. `synced` requires matching versions and `last_stage: "drivers"`. `needs_resync` signals two known, different versions. `last_stage` is `none`, `snapshot`, `adapter_added`, `configured`, `drivers`, `removed` or `null`. |
+| `probe` | Latest capability report from `vm_probe_gpu` (§3.4.2), or `null` before detection or after invalidation. Refreshing a snapshot does not start a probe. |
+
+`vm.memory_startup_mb` is the configured boot size. Fixed memory reports that size for both minimum and maximum. Off VMs retain configured sizes and report zero assigned memory. For preset capacity checks the host can use `host_ram_free_mb` plus the current `memory_assigned_mb` only when Running.
+
+#### Bridge job telemetry
+
+`bridge.live_job.model` is the requested model. `bridge.live_job.resolved_model` is the actual model identifier reported by the job, for example `claude-opus-5-6` for `opus`. Missing or invalid values become `null`. Older producers may omit the field. Display the requested and resolved values together when different, and show a matching identifier only once. A floating alias alone gives no version information.
+
+Frontend mock validation of `bridge.default_model` accepts `opus`, `sonnet`, short versioned aliases such as `opus-5-6`, and full IDs such as `claude-opus-4-5-20251101`, each with optional `[1m]`. The current Python configuration validator requires the `claude-` prefix for versioned settings.
+
+`active_job_id` and `active_job_stage` preserve nonempty status strings, including legacy identifiers, or return `null`. The `live_job` key is always present. It holds the current or most recent valid job, or `null` when the bridge is disabled or no valid job is available. Its complete field set appears above.
+
+Studio reads `state/live_job.json` beside the configured status file. When this record is absent, invalid or belongs to another job, a valid `status.json` active ID selects the legacy fallback. Studio takes only mode, project slug, model, effort and creation time from `jobs/running/<id>.json`, then applies matching status progress and finally `jobs/running/<id>.progress.json`. Each probe reads job files afresh. Studio excludes job `prompt` fields from telemetry, caches and responses.
+
+- `job_id` follows the ASCII pattern in §5.6. The stage is `preparing`, `running`, `exporting` or `finished`. Mode is `ask`, `code` or empty. Project and model are ASCII identifiers or empty. Effort uses the levels in §5.4 or an empty string. An unavailable session ID is `null`.
+- All timestamps use UTC or `null`. Elapsed milliseconds, turn, frame, thinking block and retry counts, tool bytes and partial characters are nonnegative integers.
+- Phase is `starting`, `thinking`, `streaming_text`, `writing_file`, `running_tool`, `completed`, `cancelled` or `error`. The tool name is limited to 64 characters and its target to 200, with absolute path roots removed.
+- Preview kind is `text`, `tool_write` or `thinking`. Preview text retains the last 4,000 characters with tabs and normalized line breaks. Up to 32 workspace files have safe relative paths, byte sizes and update times. The last 12 events carry millisecond offsets, kinds up to 32 characters and summaries up to 160 characters.
+- A stale heartbeat (missing or over 90 seconds old), an explicit stale flag or a stopped, offline or failed daemon forces `active` to `false`, including on cached snapshots. While active, `terminal_state` is empty. Otherwise it is `completed`, `cancelled`, `network_interrupted`, `timeout` or `error`. The error string is empty or a safe diagnostic. An active job reflects a matching cancellation marker immediately in `cancel_requested`.
 
 #### Snapshot deltas via `get_snapshot_delta(cursor)` (`POST /api/v1/snapshot`)
 
@@ -222,6 +310,22 @@ The credential reference accepts a local `.xml` path. Gateway status and the bri
 
 ### 2.4 `validate_config(payload)` (`POST /api/v1/actions/validate_config`)
 Dry-run validator used by the frontend Network AI-Assisted Import panel before saving. Returns `{ "valid": true|false, "errors": [...], "warnings": [...] }`.
+
+### 2.4.1 `ui_set_appearance(payload)` (`POST /api/v1/actions/ui_set_appearance`)
+Synchronizes live ephemeral UI appearance settings to the backend so native desktop chrome (such as the animated Liquid Glass system tray popup) matches the active Studio theme and glass sliders in real time without modifying `config.local.json` or `get_snapshot()`'s seven sections. Does not require `expected_snapshot_epoch` (optional if provided).
+- Input (partial or full object):
+  ```json
+  {
+    "theme": "light | dark",
+    "color_style": "apple | cool | warm | neutral",
+    "glass_opacity": 46,
+    "blur_px": 28,
+    "glow_intensity": 40,
+    "rim_intensity": 48
+  }
+  ```
+  `glass_opacity` accepts integers `18–94`, `blur_px` accepts `0–48`, and `glow_intensity`/`rim_intensity` accept `0–100`. Unknown keys, booleans, or out-of-range values return `INVALID_PAYLOAD`.
+- Output: the normalized full 6-field appearance object.
 
 ### 2.5 Opt-in profile catalog
 
@@ -273,7 +377,7 @@ On a Running VM with the static MAC in place, use `-Apply -RenameGuest -GuestCom
 
 ## 3. VM & Embedded RDP Endpoints
 
-For schema `2.0` catalogs, every mutating VM, network, companion-service, and bridge action (`vm_connect`, `vm_disconnect`, `vm_power`, `vm_apply_compute_preset`, `vm_apply_memory_preset`, `vm_toggle_clipboard`, `network_verify`, `network_restart_gateway`, `service_action`, `bridge_reset_breaker`, `bridge_reset_session`, `bridge_restart_daemon`, `bridge_update_plan_settings`, `bridge_refresh_quota`) requires `expected_snapshot_epoch` from the active snapshot and returns `PROFILE_CHANGED` when missing or mismatched. Plain `1.1` profiles accept the legacy payload when `expected_snapshot_epoch` is omitted and enforce it when supplied.
+For schema `2.0` catalogs, every mutating VM, network, companion-service, and bridge action (`vm_connect`, `vm_disconnect`, `vm_power`, `vm_apply_compute_preset`, `vm_apply_memory_preset`, `vm_toggle_clipboard`, `network_verify`, `network_restart_gateway`, `service_action`, `bridge_reset_breaker`, `bridge_reset_session`, `bridge_restart_daemon`, `bridge_update_plan_settings`, `bridge_refresh_quota`, `bridge_cancel_job`) requires `expected_snapshot_epoch` from the active snapshot and returns `PROFILE_CHANGED` when missing or mismatched. Plain `1.1` profiles accept the legacy payload when `expected_snapshot_epoch` is omitted and enforce it when supplied.
 
 ### 3.1 `vm_connect()`
 
@@ -285,8 +389,13 @@ Ensures VM is started + RDP relay port is reachable + queues credential consumpt
 Disconnects the embedded RDP session cleanly while keeping the VM running in the background.
 
 ### 3.3 `vm_power(payload)`
-- Input: `{ "action": "start | stop | restart" }`
-- `stop` performs a graceful guest shutdown with timeout; returns updated VM state.
+
+- Send `{ "action": "stop", "force": false, "expected_snapshot_epoch": "<current-epoch>" }`. Actions are `start`, `stop` and `restart`. The epoch rules in §3 apply even with force enabled. The optional `force` field defaults to `false`. Non-boolean values and `start` with `force: true` return `INVALID_PAYLOAD`.
+- With Bridge enabled, ordinary stop and restart check for a live client, queued or running work, unresolved progress and active job or heartbeat evidence. Busy or unverifiable state returns `ACTION_BUSY` before changing the desktop, GPU probe or VM state. Save the draft with 「Claude 桥接」 → 「停止并保稿」 and retry after the job finishes.
+- Explicit `force: true` allows interruption of existing jobs. Studio requests cancellation for queued jobs and attempts cancellation for running jobs without waiting for completion. Both modes use graceful guest shutdown. Neither cuts power. Startup and profiles with Bridge disabled skip the job check.
+- Studio registers a bounded power guard under the Bridge transition lock, releases the lock before power commands, then clears its own guard in cleanup. MCP publishes under that lock only if the generation is unchanged. Daemons defer claims and automatic starts while the guard is active. The guard expires on owner exit, PID reuse or after at most 300 seconds. Unreadable or malformed guards block admission. Existing power guards also block forced requests.
+- The 45-second command timeout includes waiting for startup or shutdown in progress. A paused guest resumes for shutdown. Saved and unknown states reject shutdown. Success returns the updated VM state, `Off` for stop or `Running` for restart.
+- Tray exit binds the confirmed snapshot epoch. Only explicit confirmation of the active-job warning enables force. A job arriving after an ordinary prompt leaves Studio and the desktop available for a new confirmation. Studio disconnects the desktop after the power command and exits only on a verified `Off` response. Closing the main window still minimizes it to the tray.
 
 ### 3.4 `vm_apply_memory_preset(payload)`
 - Input: `{ "preset_id": "light | balanced | heavy", "allow_restart": true }`
@@ -297,16 +406,33 @@ Disconnects the embedded RDP session cleanly while keeping the VM running in the
 Desktop and `POST /api/v1/actions/vm_apply_compute_preset` accept the same JSON object. A combined request can use the following fields.
 
 ```json
-{ "cpu_count": 8, "fixed_memory_mb": 12288, "allow_restart": true, "expected_snapshot_epoch": "<current epoch>" }
+{ "cpu_count": 8, "fixed_memory_mb": 12288, "gpu_vram_percent": 50, "allow_restart": true, "expected_snapshot_epoch": "<current epoch>" }
 ```
 
-Supply at least one size. Each size must be a JSON integer from the corresponding active `config_summary.cpu_presets` or `fixed_memory_presets_mb` list. Omitted sizes retain their current settings. Booleans, unknown sizes and unrecognized fields return `INVALID_PAYLOAD`. The epoch rule above applies. Success returns the updated VM block in `data` with `ok: true`.
+Supply at least one of `cpu_count`, `fixed_memory_mb` or `gpu_vram_percent`. Each must be a JSON integer from the corresponding active `config_summary.cpu_presets`, `config_summary.fixed_memory_presets_mb` or `config_summary.gpu_vram_presets_pct` list. Omitted settings retain their values. Booleans in numeric fields, unknown tiers and unrecognized fields return `INVALID_PAYLOAD`. The epoch rule above applies. Success returns the updated VM block in `data` with `ok: true`.
 
-The optional profile arrays default to the lists shown in the snapshot. Both require distinct positive integers and at least one entry. CPU counts range from 1 through 128. Fixed sizes are multiples of 1024 MiB. Preset edits preserve the active binding and snapshot epoch.
+The optional profile arrays default to the lists shown in the snapshot. Each requires distinct positive integers and at least one entry. CPU counts range from 1 through 128. Fixed sizes are multiples of 1024 MiB. `vm.gpu_vram_presets_pct` accepts percentages from 1 through 100. Preset edits preserve the active binding and snapshot epoch.
 
-`memory_startup_mb` is the configured boot size. Fixed memory reports that size for both minimum and maximum. Off VMs retain configured sizes and report zero assigned memory. The read-only `gpu_partition` reports `detached` (0), `attached` (1), `conflict` (multiple or invalid), `unknown` (query failed) or `unavailable` (feature absent). An unavailable count is null.
+`gpu_vram_percent` requires `vm.gpu_partition.state = "attached"` both before the change and at offline recheck, otherwise the action returns `GPU_NOT_ATTACHED`. The live adapter applies the selected percentage to the maximum and optimal VRAM, decode, compute and encode limits, with zero minimums. CPU, fixed RAM and GPU changes share one restart confirmation and rollback path.
 
 Both preset actions accept Off and Running VMs. Other states return `VM_STATE_UNSUPPORTED`. Running requires explicit `allow_restart: true` or returns `CONFIRM_RESTART_REQUIRED`. Capacity checks can return `HOST_RESOURCES_INSUFFICIENT`. A busy Bridge returns `ACTION_BUSY` and a failed desktop detach returns `NATIVE_RDP_FAILED`. Dynamic presets reject attached or conflicting partitions with `GPU_REQUIRES_FIXED_MEMORY` and uncertain evidence with `GPU_STATE_UNKNOWN`. Readback mismatches return `COMPUTE_VERIFY_FAILED`. A failed restore returns `COMPUTE_ROLLBACK_REQUIRED` and leaves the VM off for manual review.
+
+### 3.4.2 `vm_probe_gpu(payload)`
+
+Desktop and `POST /api/v1/actions/vm_probe_gpu` accept only `{ "expected_snapshot_epoch": "<current epoch>" }`. Schema 1.1 also accepts `{}`. Schema 2.0 requires the current epoch. A stale epoch returns `PROFILE_CHANGED` and unexpected fields return `INVALID_PAYLOAD`. The action returns the following object directly in `data` and publishes it to `vm.gpu_partition.probe`.
+
+```json
+{
+  "probed_at": "2026-12-08T07:10:00Z",
+  "summary_code": "SESSION0_PARTIAL",
+  "checks": {
+    "pnp": "pass", "dx12": "pass", "cuda": "pass",
+    "nvenc": "pass", "vulkan": "warn", "opengl": "skip"
+  }
+}
+```
+
+`probed_at` is a UTC timestamp. Every check is `pass`, `warn`, `fail` or `skip`. Only a Running VM with an attached partition runs guest checks. Other states return `VM_OFF` or `UNATTACHED` with skipped checks in a successful envelope. `READY` means the core device, DX12 and CUDA checks passed. `DRIVER_ERROR` indicates a core failure. `SESSION0_PARTIAL` indicates background graphics limitations with DX12 and CUDA passing. Retest Vulkan and OpenGL in the interactive desktop. `UNPROBED` indicates insufficient evidence.
 
 ### 3.5 `vm_toggle_clipboard(payload)`
 - Input: `{ "enabled": true | false }`
@@ -369,10 +495,20 @@ Restarts the configured gateway scheduled task / service, waits for readiness (b
 ## 5. Claude Bridge Endpoints
 
 ### 5.1 `bridge_reset_breaker()`
-Clears `circuit_breaker.json` cleanly so queued or subsequent MCP calls can resume.
+Closes the breaker under the Bridge state lock. The stored `cleared_at_seq` (also `cleared_through_seq`) covers all results published at reset time, including a reserved sequence whose matching result already exists. A reservation alone stays outside the boundary. Older failures cannot reopen the breaker. Later failures still apply. If the publication state cannot be verified, Studio preserves the existing breaker and returns `CONFIG_CONFLICT`. Call budgets and cooldown timestamps are unchanged.
 
 ### 5.2 `bridge_reset_session(payload)`
 - Input: `{ "slug": "default" }` (or `"*"` to clear all saved session IDs).
+
+A successful reset increments `reset_seq` and records the generation under the project slug or `*` in `reset_generations`. A global reset supersedes all project generations. A missing single project returns `NOT_FOUND`. Studio reads legacy session maps, lists and wrappers and writes a `schema_version: 1` envelope. Unreadable state returns `CONFIG_CONFLICT`.
+
+Each submission captures the greater of the project and global generations, with zero as the legacy default. Only a clean success with a matching generation, valid session ID and newer completion sequence can save a session. This includes fresh and explicit resume requests. A delayed wait after reset still returns the result.
+
+#### MCP terminal results
+
+The host result owns `project_slug`. A different valid slug supplied to `claude_job_wait` is ignored. Missing or invalid ownership skips session storage. An identity mismatch or conflicting completion chain stops settlement with `settlement_conflict`. Results without `completion_seq` remain readable without changing state.
+
+Repeated waits and cancellation of finished jobs leave sessions, cooldown, breaker and budgets unchanged after settlement. Inspecting a successful job alone leaves its session unsaved. Inspecting a restricted failure settles its protection once. VM status and submission preflight also reconcile detached failures. The daemon's sequence orders updates even when timestamps coincide or move backwards. The rate-limit interval starts at `finished_at`.
 
 ### 5.3 `bridge_restart_daemon()`
 Restarts the configured `daemon_task_name` (if set) when no MCP call or queued/running bridge job is active (returns `ACTION_BUSY` if the single-flight lock or job queue is busy), and returns updated `bridge` block.
@@ -389,3 +525,28 @@ Restarts the configured `daemon_task_name` (if set) when no MCP call or queued/r
 In live mode, atomically writes `quota_refresh_request.json` beside the configured bridge status file. The request contains a UTC `requested_at` timestamp. The backend waits up to 2.5 seconds for `quota_refresh_ack.requested_at` in `status.json` to match `requested_at`.
 
 Returns the current `bridge` block as response data, including when the daemon is offline or the wait expires. In mock mode, it returns the current mock bridge block. The quota's `sampled_at` is the newest valid sample time from the active official windows, and `source_kind` is one of `claude_desktop_history`, `claude_code_stream`, `claude_code_statusline`, `claude_local_cache`, `oauth_api`, `mixed`, or `null`. When official quota data is unavailable, `source` is `local_counter` and both fields are `null`.
+
+The returned `quota_refresh_state` is `sampled` for a fresh sample, `deferred` for a postponed attempt, `failed` for a failed attempt or `timeout` when acknowledgement does not arrive in time. The last three retain cached quota data. The mock returns `sampled`.
+
+Tray verification and quota refresh run independently per snapshot epoch. The tray limits repeat quota requests to one per five seconds per active profile. Only this local limit or an explicit cooldown code indicates cooldown. The tray maps results and known errors to fixed Chinese notifications, tooltip and menu summaries. Profile changes discard old feedback.
+
+### 5.6 `bridge_cancel_job(payload)`
+
+Send a JSON object containing only optional `job_id` and `expected_snapshot_epoch`. Schema `2.0` catalogs require the current epoch as described in §3. An explicit job ID must match `^job-\d{8}-\d{6}-[0-9a-f]{8}$` in ASCII.
+
+With an omitted or null ID, Studio selects the active job reported by the daemon, then a single running job, then the sole eligible job. An explicit ID can select a running or queued job. When the daemon is stale, stopped, offline or in error, only queued jobs qualify.
+
+In live mode Studio atomically writes `jobs/cancel/<job_id>.json` with the selected ID, a UTC request time and the source shown below.
+
+```json
+{ "job_id": "job-20261208-075925-a1b2c3d4", "requested_at": "2026-12-08T08:00:00.000Z", "source": "studio_ui" }
+```
+
+Response `data` is the updated `BridgeSnapshot` from §2.1. A matching active job immediately shows `cancel_requested: true`. The daemon reports completion of cancellation later through `terminal_state: "cancelled"`. Mock mode updates the in-memory sample.
+
+| Error | Cause |
+| --- | --- |
+| `INVALID_PAYLOAD` | Unknown fields, malformed job ID or invalid epoch format |
+| `NO_ACTIVE_JOB` | No eligible job, ambiguous selection or unknown target |
+| `CONFIG_INVALID` | Disabled or unconfigured bridge, unsafe path or reparse point |
+| `CANCEL_FAILED` | The request file could not be written |

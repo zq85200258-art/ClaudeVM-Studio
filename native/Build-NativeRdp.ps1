@@ -26,8 +26,8 @@ try {
     }
 
     Write-Host '[3/3] Compiling ClaudeVMNative.dll...' -ForegroundColor Cyan
-    & $csc /nologo /langversion:5 /warn:4 /warnaserror+ /target:library /out:ClaudeVMNative.dll /r:MSTSCLib.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll NativeRdpHost.cs
-    if ($LASTEXITCODE -ne 0) { throw "NativeRdpHost.cs compile failed (exit=$LASTEXITCODE)" }
+    & $csc /nologo /langversion:5 /warn:4 /warnaserror+ /target:library /out:ClaudeVMNative.dll /r:MSTSCLib.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll NativeRdpHost.cs NativeTrayMenu.cs
+    if ($LASTEXITCODE -ne 0) { throw "ClaudeVMNative.dll compile failed (exit=$LASTEXITCODE)" }
 
     Write-Host '[OK] Built native/MSTSCLib.dll and native/ClaudeVMNative.dll successfully.' -ForegroundColor Green
 } finally {

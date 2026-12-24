@@ -93,6 +93,18 @@ Studio reads `state/status.json` and requests quota updates through `state/quota
 
 Both `claude_ask` and `claude_code` accept `effort` as `auto`, `low`, `medium`, `high`, `xhigh` or `max`. An omitted value uses `policy.default_effort` in the user-mode Bridge configuration. An explicit `auto` leaves the choice to the guest CLI. Use a fixed value supported by the guest CLI and model.
 
+### Terminal publication and recovery
+
+Upgrade the installer, daemon, MCP client and Studio together. Drain the queue and check the last detached result with the previous client before switching. Resolve any outstanding restrictions first. Historical results without a sequence remain read-only. Keep the existing state directory across upgrades.
+
+1. The single daemon reserves a positive 64-bit sequence in protected `state/completion_seq.json`, atomically publishes `jobs/completed/<job_id>/result.json`, then commits the head and clears the reservation. Results include `completion_seq`, `previous_job_id`, `finished_at`, the verified `project_slug` and the submission's `reset_generation`. The generation stays on the host. Terminal live state includes the sequence. Heartbeats report `last_completion_seq`, `completion_seq` and `last_completed_job_id`.
+2. At startup the daemon checks retained results for a missing or stale counter. It commits an already published reservation or reuses it for the interrupted running descriptor. Existing terminal results keep their original bytes. The latest result is exempt from retention.
+3. MCP checks the protected head directly before and after taking the single-flight lock. Under `client.transition.lock` it records pending work, applies each effect by sequence and commits `state/settled_jobs.json`. This client-owned ledger keeps 256 metadata entries and a permanent contiguous watermark. On interruption, already applied effects are skipped. Missing predecessors, conflicting identities, invalid state or a gap beyond 256 records stop submission. Preserve the state files and running descriptors, verify the daemon version and repair the chain before retrying.
+
+`claude_job_wait`, cancellation of a completed job and preflight settle each result once. Only the result's project can receive its session. Studio resets invalidate older submissions even when the user requested a new session. A successful `claude_job_status` inspection alone leaves session state unchanged.
+
+For `rate_limited`, `auth_required`, `policy_blocked` and `account_restricted`, the first job inspection, VM status reconciliation or submission preflight applies the breaker even without a wait. Rate limits run from completion time. Authentication requires a newer healthy logged-in heartbeat. Use Studio to clear hard restrictions after review. The clear boundary prevents older results from reopening the breaker.
+
 ### Bridge retention
 
 - The MCP client keeps seven days of call history in `state/call_history.json`. `history_coverage_since_utc` marks the earliest time covered by the retained history. Rolling quotas count calls up to five seconds ahead of the local clock as current and exclude calls farther ahead.

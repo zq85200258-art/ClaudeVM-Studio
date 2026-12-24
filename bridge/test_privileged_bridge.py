@@ -35,6 +35,25 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
             self.assertGreaterEqual(position, offset, f"Missing or out-of-order PowerShell step: {step}")
             offset = position + len(step)
 
+    def test_guard_covers_daemon_claim_and_start_without_holding_transition_lock(self):
+        daemon = source(DAEMON)
+        scripts = [daemon]
+        local = BRIDGE.parent / "local_bridge_admin" / DAEMON
+        if local.is_file():
+            scripts.append(local.read_text(encoding="utf-8-sig"))
+        self.assertNotIn("ConPTY", daemon)
+        for script in scripts:
+            self.assert_order(script, "if (-not (Test-PowerGuardActive", "$queued = @(Get-ChildItem",
+                              "if (Test-PowerGuardActive", "Invoke-QueuedJob -QueuedFile")
+            self.assert_order(function("Invoke-QueuedJob", script), "Test-PowerGuardActive", "[IO.File]::Move",
+                              "$blockedAtClaim = Test-PowerGuardActive", "Ensure-GatewayHealthy",
+                              "Test-PowerGuardActive", "Ensure-VMRunningAndSession", "Test-PowerGuardActive",
+                              "Start-DetachedGuestRunner")
+            self.assertIn("-PowerGuardPath $PowerGuardPath", function("Ensure-VMRunningAndSession", script))
+        self.assert_order(function("Start-DeploymentSession", source(INSTALLER)),
+                          "$permit = [IO.File]::Open", "Test-PowerGuardActive", "Exists($CancelPath)",
+                          "Invoke-BoundedPowerShell", "$permit.Dispose()", "Open-DirectSession")
+
     def test_drain_and_snapshot_precede_mutation_and_recovery_is_guarded(self):
         installer = source(INSTALLER)
         deployment = installer.split("if ($RuntimeHelpersOnly) { return }", 1)[1]
@@ -97,6 +116,19 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
         self.assert_order(function("Invoke-QueuedJob", daemon), "finally {", "Clear-GuestRun",
                           "[IO.File]::Delete($runningPath)")
 
+    def test_completion_publication_uses_protected_files_and_preserves_claim(self):
+        daemon = source(DAEMON)
+        installer = source(INSTALLER)
+        self.assertIn("Assert-TrustedPath $Layout.Completion -IngressParent $Layout.State", installer)
+        self.assertIn("Set-BridgeLockedAcl $tmp -ReadAccount $usersSid", function("Initialize-DataLayout", installer))
+        self.assertIn("Assert-TrustedPath $Path -IngressParent $StateDir", function("Write-AtomicJson", daemon))
+        self.assert_order(daemon, "$daemonGuard = ", "Initialize-CompletionState", "Recover-OrphanedRunningJobs")
+        self.assert_order(function("Write-JobResult", daemon), "Reserve-CompletionSequence", "Write-AtomicJson -Path $resultPath",
+                          "Commit-CompletionSequence", "Write-AtomicJson -Path $liveJobFile")
+        self.assert_order(function("Invoke-QueuedJob", daemon), "$publishing = $true", "if ($publishing) { throw }",
+                          "Write-JobResult @failed", "if ($published) { [IO.File]::Delete($runningPath)")
+        self.assertNotIn("settled_jobs.json", daemon)
+
     def test_pr4_legacy_deployment_snapshots_only_the_touched_artifacts(self):
         installer = source(INSTALLER)
         deploy = function("Invoke-GuestDeployment", installer)
@@ -135,7 +167,7 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
                           "BeginInvoke()", "WaitOne($TimeoutMs)", "BeginStop", "WaitOne(2000)")
         self.assert_order(function("Invoke-QueuedJob", daemon), "$script:PostJobUsageProbed = $true",
                           "-ExistingSession $session -SkipExitIpProbe -PostJob",
-                          "$result.state -eq 'auth_required'", "[IO.File]::Delete($runningPath)")
+                          "$state -eq 'auth_required'", "[IO.File]::Delete($runningPath)")
         config = json.loads((BRIDGE / "bridge.config.example.json").read_text(encoding="utf-8"))
         self.assertEqual(config["guest_sampling"], {"usage_interval_sec": 300, "health_interval_sec": 1200})
 
@@ -177,8 +209,8 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
             "$assigned = [ClaudeVMJobObject.NativeJob]::AssignProcess($hJob, $proc.Handle)",
             "if (-not $assigned -and -not $proc.HasExited)",
             "Failed to assign guest Claude process to Job Object.",
-            "claude-runner.pid.json",
             "start_ticks",
+            "claude-runner.pid.json",
         )
         self.assert_order(
             function("Stop-GuestClaudeOrphans", daemon),
@@ -234,8 +266,8 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
         )
         self.assert_order(
             function("Update-Heartbeat", daemon),
-            "active_job_id          = $script:ActiveJobId",
-            "active_job_stage       = $script:ActiveJobStage",
+            "active_job_id          = Get-Variable -Scope Script -Name ActiveJobId",
+            "active_job_stage       = Get-Variable -Scope Script -Name ActiveJobStage",
         )
         self.assert_order(
             function("Invoke-QueuedJob", daemon),
@@ -249,7 +281,8 @@ class PrivilegedBridgeContractTests(unittest.TestCase):
             "-OnWaitTick { Update-Heartbeat }",
             "$script:ActiveJobStage = 'exporting'",
             "Update-Heartbeat",
-            "Get-GuestTransfer -Session $session -RunDir $guestRunDir -OnWaitTick { Update-Heartbeat }",
+            "$transfer = @{ RunDir = $guestRunDir; OnWaitTick = { Update-Heartbeat } }",
+            "Get-GuestTransfer -Session $session @transfer",
             "$script:ActiveJobId = $script:ActiveJobStage = $null",
         )
 
@@ -389,6 +422,54 @@ class PrivilegedBridgePowerShellTests(unittest.TestCase):
             env={**os.environ, "PR1_FIXTURE": str(self.fixture), "PR1_ADMIN_SOURCE": str(ADMIN)}, timeout=30,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_power_guard_expiry_owner_identity_and_start_permit(self):
+        self.run_ps(r"""
+. (Import-FixtureFunctions 'Install-Bridge.ps1' @('Assert-LocalPath','Assert-NoReparsePath',
+    'Initialize-FileBoundary','Initialize-PowerGuard','Test-PowerGuardActive','Start-DeploymentSession'))
+$assignment = (Read-ScriptAst 'Install-Bridge.ps1').Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$fileBoundarySource'
+}, $false)
+. ([scriptblock]::Create($assignment.Extent.Text))
+Initialize-FileBoundary
+$path = Join-Path $env:PR1_FIXTURE 'power_guard.json'
+Initialize-PowerGuard $path
+Assert-Fixture (-not (Test-PowerGuardActive $path)) 'Initial lease should be idle'
+$guard = @{schema_version=1;generation=1;active=$true;owner_token='fixture';owner_pid=$PID
+    process_creation_time_100ns=(Get-Process -Id $PID).StartTime.ToFileTimeUtc()
+    expires_at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60}
+function Write-Lease { [IO.File]::WriteAllText($path, ($guard | ConvertTo-Json -Compress)) }
+Write-Lease
+Assert-Fixture (Test-PowerGuardActive $path) 'Live lease ignored'
+function Invoke-BoundedPowerShell {
+    $blocked = $false
+    try { [IO.File]::Delete($path) } catch [IO.IOException] { $blocked = $true }
+    Assert-Fixture $blocked 'Start command allowed concurrent replacement'
+    $script:starts++
+}
+function Open-DirectSession { [IO.File]::Delete($path) }
+$script:starts = 0
+$options = @{VM=@{State='Paused';Id='fixture'};CanStart=$true;PowerGuardPath=$path}
+try { Start-DeploymentSession @options } catch { if ($_ -notmatch 'maintenance') { throw } }
+Assert-Fixture ($script:starts -eq 0) 'Guarded resume'
+$guard.process_creation_time_100ns = 1
+Write-Lease
+Assert-Fixture (-not (Test-PowerGuardActive $path)) 'Reused PID'
+$guard.process_creation_time_100ns = $null
+$guard.owner_pid = 2147483647
+Write-Lease
+Assert-Fixture (-not (Test-PowerGuardActive $path)) 'Dead owner'
+$guard.owner_pid = $PID
+$guard.expires_at = 1
+Write-Lease
+Assert-Fixture (-not (Test-PowerGuardActive $path)) 'Expired guard'
+Start-DeploymentSession @options
+Assert-Fixture ($script:starts -eq 1 -and -not [IO.File]::Exists($path)) 'Start permit leaked'
+[IO.File]::WriteAllText($path, '{')
+Assert-Fixture (Test-PowerGuardActive $path) 'Malformed guard'
+""")
 
     def test_scripts_parse_with_windows_powershell_51(self):
         self.run_ps(r"""
@@ -599,6 +680,7 @@ $QueuedDir = Join-Path $root 'queued'
 $RunningDir = Join-Path $root 'running'
 foreach ($path in @($StateDir, $CompletedDir, $QueuedDir, $RunningDir)) { $null = [IO.Directory]::CreateDirectory($path) }
 $now = [DateTime]::UtcNow
+$script:CompletionState = @{ last_job_id = $null }
 function New-CompletedFixture {
     param([string]$Id, [double]$AgeDays, [int]$Bytes = 0)
     $job = Join-Path $CompletedDir $Id
@@ -765,7 +847,7 @@ Assert-Throws { Assert-TrustedPath $root } '*Untrusted path write or replacement
         self.addCleanup(junction.rmdir)
         self.run_ps(PATH_FIXTURE + r"""
 . (Import-FixtureFunctions 'Guest-RunClaude.ps1' @('Assert-GuestPath','Resolve-GuestOutputPath'))
-. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Publish-GuestTransfer'))
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Get-SafeField','Publish-GuestTransfer'))
 foreach ($relative in @('', '../escape.txt', './report.txt', 'empty//report.txt', '\rooted',
     'C:relative', '\\fixture\share', 'C:\absolute', 'COM0.txt', 'LPT0 .txt', 'CONIN$', 'CONOUT$',
     'report.txt:stream', 'space ', 'dot.', 'x|y', ([string][char]0xe9), ('x' + [char]9))) {
@@ -841,7 +923,7 @@ foreach ($wrong in @(
 
     def test_stopped_vm_debounces_requests_and_bounds_powershell_direct_work(self):
         self.run_ps(r"""
-. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Probe-GuestHealth','Invoke-RequestedUsageProbe'))
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Get-SafeField','Probe-GuestHealth','Invoke-RequestedUsageProbe'))
 . (Import-FixtureFunctions 'Install-Bridge.ps1' @('Close-DirectRunspace','Invoke-BoundedPowerShell'))
 $credentials = [pscredential]::new('FIXTURE\Operator', (ConvertTo-SecureString 'fixture' -AsPlainText -Force))
 $script:vmState = 'Off'
@@ -1347,7 +1429,7 @@ foreach ($offsetSec in @(0, 60)) {
 }
 
 # 3. End-to-end Probe-GuestHealth JSON merge across statusline cache + Desktop plan-usage-history.json
-. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Probe-GuestHealth'))
+. (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Get-SafeField','Probe-GuestHealth'))
 $GuestProfileDir = Join-Path $root 'guest-profile'
 $GuestControlRoot = Join-Path $root 'guest-control'
 $StreamCache = 'stream-rate-limits.json'
@@ -1694,7 +1776,8 @@ Assert-Fixture (($hostWarnings | Out-String) -like '*Preserving externally modif
         self.run_ps(r"""
 Set-StrictMode -Version Latest
 . (Import-FixtureFunctions 'Host-VMBusDaemon.ps1' @('Assert-LocalPath', 'Assert-NoReparsePath',
-    'Test-QueueId', 'Write-AtomicJson', 'Write-JobResult', 'Recover-OrphanedRunningJobs'))
+    'Test-QueueId', 'Get-SafeField', 'Get-ResolvedModel', 'Write-AtomicJson', 'Write-JobResult', 'Recover-OrphanedRunningJobs',
+    'Read-CompletionJson','Test-CompletionNumber','Initialize-CompletionState','Reserve-CompletionSequence','Commit-CompletionSequence'))
 . (Import-FixtureFunctions 'Install-Bridge.ps1' @('Initialize-FileBoundary'))
 $assignment = (Read-ScriptAst 'Install-Bridge.ps1').Find({
     param($node)
@@ -1717,6 +1800,9 @@ function Set-BridgeLockedAcl { param($Path, $ReadAccount) }
 function Write-DaemonLog { param($Message, $Level) }
 $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
 
+$StateDir = $root
+$CompletionPath = Join-Path $root 'completion_seq.json'
+Initialize-CompletionState
 # Job 1: Already has a succeeded terminal result.json in completed/<id>/result.json
 $doneId = 'job-20261212-020000-11111111'
 $doneCompletedDir = Join-Path $CompletedDir $doneId
@@ -1737,6 +1823,41 @@ $lostId = 'job-20261212-020001-22222222'
 [IO.File]::WriteAllText((Join-Path $RunningDir "$lostId.json"), '{"job_id":"job-20261212-020001-22222222","model":"sonnet"}', $Utf8NoBom)
 [IO.File]::WriteAllText((Join-Path $RunningDir "$lostId.prompt.txt"), 'prompt2', $Utf8NoBom)
 
+# A reservation survives restart before publication and is reused during recovery.
+$third = 'job-20000101-000000-00000003'
+[IO.File]::WriteAllText("$RunningDir\$third.json", '{"project_slug":"demo","reset_generation":2}', $Utf8NoBom)
+$seq = Reserve-CompletionSequence $third
+Initialize-CompletionState
+Assert-Fixture ((Reserve-CompletionSequence $third) -eq $seq) 'Changed pending number'
+Assert-Throws { Reserve-CompletionSequence $lostId } '*pending*'
+Recover-OrphanedRunningJobs
+$recovered = Read-CompletionJson "$CompletedDir\$third\result.json"
+Assert-Fixture ($recovered.completion_seq -eq 1 -and $recovered.project_slug -ceq 'demo' -and
+    $recovered.reset_generation -eq 2 -and $recovered.finished_at) 'Lost pending result metadata'
+$head = Read-CompletionJson $CompletionPath
+Assert-Fixture ($head.completion_seq -eq 2 -and $head.last_job_id -ceq $lostId) 'Orphan sequence order'
+
+# Simulate interruption after result publication, before commit, then rollback and loss.
+$fourth = 'job-20000101-000000-00000004'
+$null = Reserve-CompletionSequence $fourth
+$reservation = [IO.File]::ReadAllText($CompletionPath)
+Write-JobResult -JobId $fourth -State 'completed' -ProjectSlug 'demo' -ResetGeneration 3
+$proof = [IO.File]::ReadAllText("$CompletedDir\$fourth\result.json")
+[IO.File]::WriteAllText($CompletionPath, $reservation)
+Initialize-CompletionState
+Assert-Fixture ($script:CompletionState.completion_seq -eq 3 -and -not $script:CompletionState.pending) 'Pending commit lost'
+Write-JobResult -JobId $fourth -State 'error'
+Assert-Fixture ([IO.File]::ReadAllText("$CompletedDir\$fourth\result.json") -ceq $proof) 'Replaced immutable result'
+Write-AtomicJson $CompletionPath $head
+Initialize-CompletionState
+Assert-Fixture ($script:CompletionState.completion_seq -eq 3) 'Stale counter was not repaired'
+[IO.File]::Delete($CompletionPath)
+Initialize-CompletionState
+Assert-Fixture ($script:CompletionState.completion_seq -eq 3) 'Missing counter was not rebuilt'
+$head.completion_seq = $true
+Write-AtomicJson $CompletionPath $head
+Assert-Throws { Initialize-CompletionState } '*Invalid completion state*'
+
 # Job 3: Oversize (>4 MiB) or unreadable existing result.json -> NEVER overwritten and running/*.json left untouched
 $oversizeId = 'job-20261212-020002-33333333'
 $oversizeCompletedDir = Join-Path $CompletedDir $oversizeId
@@ -1756,6 +1877,7 @@ Assert-Fixture (-not [IO.File]::Exists((Join-Path $RunningDir "$doneId.json")) -
 
 # Verify Job 2 (no result.json) was marked state='error' and cleaned from RunningDir
 $lostResult = [IO.File]::ReadAllText((Join-Path (Join-Path $CompletedDir $lostId) 'result.json'), $Utf8NoBom) | ConvertFrom-Json
+Assert-Fixture ($lostResult.completion_seq -eq 2 -and $lostResult.previous_job_id -ceq $third) 'Broken predecessor link'
 Assert-Fixture ($lostResult.state -ceq 'error' -and $lostResult.model -ceq 'sonnet') 'Orphaned job without result.json was not marked error'
 Assert-Fixture (-not [IO.File]::Exists((Join-Path $RunningDir "$lostId.json")) -and -not [IO.File]::Exists((Join-Path $RunningDir "$lostId.prompt.txt"))) 'Orphaned running files survived'
 
@@ -1796,7 +1918,10 @@ Assert-Throws {
 } '*exceeded its deadline*'
 Assert-Fixture ($script:timeoutTicks -ge 1) 'Expected OnWaitTick to fire before deadline expiration'
 
+$script:CompletionState = @{ completion_seq = 7; last_job_id = 'job-20000101-000000-00000007' }
 # 2. Update-Heartbeat writes active_job_id and active_job_stage to status.json
+$DefaultModel = 'opus'
+$script:LastResolvedModel = $null
 $Utf8NoBom = [Text.UTF8Encoding]::new($false, $true)
 $StatusTempDir = Join-Path $root 'temp'
 $QueuedDir = Join-Path $root 'queued'
@@ -1821,6 +1946,7 @@ foreach ($stage in @('preparing', 'running', 'exporting')) {
     $script:ActiveJobStage = $stage
     Update-Heartbeat
     $statusObj = [IO.File]::ReadAllText($StatusPath, $Utf8NoBom) | ConvertFrom-Json
+    Assert-Fixture ($statusObj.last_completion_seq -eq 7 -and $statusObj.last_completed_job_id -ceq $script:CompletionState.last_job_id) 'Missing completion head'
     Assert-Fixture ($statusObj.active_job_id -ceq 'job-20261212-030000-abcdef01' -and $statusObj.active_job_stage -ceq $stage) "Heartbeat missed active job stage '$stage'"
 }
 $script:ActiveJobId = $script:ActiveJobStage = $null
@@ -1848,12 +1974,19 @@ $resultPath = Join-Path $runDir 'result.json'
 $stopwatch = [Diagnostics.Stopwatch]::StartNew()
 
 $runnerText = [IO.File]::ReadAllText((Join-Path $admin 'Guest-RunClaude.ps1'))
+$uuidAssignment = (Read-ScriptAst 'Guest-RunClaude.ps1').Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ceq '$sessionUuidRegex'
+}, $false)
+. ([scriptblock]::Create($uuidAssignment.Extent.Text))
 $classifyStart = $runnerText.IndexOf('$cappedStderr = ''''')
 Assert-Fixture ($classifyStart -gt 0) 'Could not locate classification block in Guest-RunClaude.ps1'
 $classifyBlock = [scriptblock]::Create($runnerText.Substring($classifyStart))
 
-# 1. Exit code 0 with assistant frame OR bare {"type":"result"} lacking terminal fields -> error & null session_id
-$timedOut = $false
+# 1. Exit code 0 with assistant frame OR bare {"type":"result"} lacking terminal fields -> partial error with resumable session
+$timedOut = $cancelled = $networkInterrupted = $false
+$executionError = $stdinError = $collectionError = ''
 $exitCode = 0
 $stderrText = ''
 $rateLimits = @{}
@@ -1868,7 +2001,7 @@ foreach ($badStream in @(
     $writtenBad = & $classifyBlock
     Assert-Fixture ($writtenBad.state -ceq 'error') 'Missing/bare result frame did not fail closed as error'
     Assert-Fixture ($writtenBad.error -ceq 'Claude CLI exited without a valid terminal result frame.') 'Unexpected error message for missing result frame'
-    Assert-Fixture ($null -eq $writtenBad.session_id) 'Unfinished session_id was leaked without valid terminal result frame'
+    Assert-Fixture ($writtenBad.raw_cli_meta.partial -and $writtenBad.session_id -ceq $cliOutput.session_id) 'Lost resumable partial result'
 }
 
 # 2. Valid terminal type='result' frame with UUID session_id -> completed + stderr capped at 32768 chars; invalid session_id sanitized to $null

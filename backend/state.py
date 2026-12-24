@@ -86,10 +86,11 @@ class SnapshotState:
         return full if cursor is None else {"full": True, "snapshot": full}
 
 
-def validate_compute(vm, cpu_count, fixed_memory_mb):
-    if cpu_count is None and fixed_memory_mb is None:
+def validate_compute(vm, cpu_count, fixed_memory_mb, gpu_vram_percent=None):
+    if cpu_count is None and fixed_memory_mb is None and gpu_vram_percent is None:
         raise BackendError("INVALID_PAYLOAD", "Select at least one compute preset.")
-    for value, key in ((cpu_count, "cpu_presets"), (fixed_memory_mb, "fixed_memory_presets_mb")):
+    for value, key in ((cpu_count, "cpu_presets"), (fixed_memory_mb, "fixed_memory_presets_mb"),
+                       (gpu_vram_percent, "gpu_vram_presets_pct")):
         if value is not None and (type(value) is not int or value not in vm[key]):
             raise BackendError("INVALID_PAYLOAD", "Select a preset from the active profile.")
 
@@ -108,6 +109,7 @@ def snapshot_for(config, path, mode):
             "theme": ui["theme"],
             "language": ui["language"],
             "poll_interval_ms": ui["poll_interval_ms"],
+            "gpu_vram_presets_pct": config["vm"]["gpu_vram_presets_pct"],
             "cpu_presets": config["vm"]["cpu_presets"],
             "fixed_memory_presets_mb": config["vm"]["fixed_memory_presets_mb"],
             "memory_presets_mb": config["vm"]["memory_presets_mb"],

@@ -1,18 +1,19 @@
 import { useRef, useState } from 'react';
-import { Cpu, Layers2, Lock, Palette, ShieldCheck } from 'lucide-react';
+import { Cpu, Layers2, Loader2, Lock, Palette, ShieldCheck } from 'lucide-react';
 import { AppearanceControls } from '../components/AppearanceControls';
 import { ConfirmPopover } from '../components/GlassPopover';
 import { GlassSegmented } from '../components/GlassSegmented';
 import { bridgeClient } from '../services/bridge';
-import type { AppearanceSettings, CatalogAction, CockpitSnapshot, ProfileCatalog,
+import type { AppearanceSettings, CatalogAction, GpuProbe, ProfileCatalog, RevisionedSnapshot, VmSnapshot,
   IsolationAudit, IsolationCheck, ProfileDefinition, ThemeMode, TransportKind } from '../types/api';
 import { hasPlaintextConfigFields } from '../utils/configAi';
 import {
-  computeChanges, DEFAULT_CPUS, DEFAULT_FIXED_MB, dynamicLock, gpuPartition, liveMemoryLabel, matchesMemory,
+  canAllocate, computeChanges, DEFAULT_CPUS, DEFAULT_FIXED_MB, DEFAULT_GPU_PCT, driverStatus, dynamicLock,
+  fixedMemoryBadge, formatVramTier, gb, gpuPartition, gpuStatus, liveMemoryLabel, matchesMemory, startupMb,
 } from '../utils/compute';
 
 interface SettingsViewProps {
-  snapshot: CockpitSnapshot;
+  snapshot: RevisionedSnapshot;
   appearance: AppearanceSettings;
   transport: TransportKind;
   pendingAction: string | null;
@@ -36,17 +37,32 @@ const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
 
 const NEW_PROFILE = {
   account_label: '',
-  vm: { vm_name: '', vm_id: '', credential_ref: '', rdp: { host: '192.168.0.20', port: 3389 } },
+  vm: { vm_name: '', vm_id: '', credential_ref: '', rdp: { host: '', port: 3389 } },
   identity: { vm_id: '', static_mac: '', guest_computer_name: '', guest_username: '', expected_timezone_id: '' },
   network: { probe_ports: [], expected_exit_ip: '', expected_country: '' },
   bridge: { enabled: false, root_dir: '', daemon_task_name: '', locked_dir: '' },
 };
 
+// Keep saved machine bindings out of the editor DOM. Unchanged placeholders
+// round-trip to their original values before validation and binding comparison.
+function profileDraft(id: string, original: ProfileDefinition) {
+  const hidden = new Map<string, string>();
+  const text = JSON.stringify(original, (key, value) => {
+    if (typeof value !== 'string' || !value) return value;
+    if (!['vm_name', 'computer_name', 'guest_computer_name', 'guest_username', 'host', 'expected_exit_ip'].includes(key)
+      && !/[\\/](?:Users|home)[\\/]|PCI[\\#]/i.test(value)) return value;
+    const token = `<保留原值 ${hidden.size + 1}>`;
+    hidden.set(key + token, value);
+    return token;
+  }, 2);
+  return { id, original, hidden, text };
+}
+
 function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
   SettingsViewProps, 'catalog' | 'pendingAction' | 'onCatalogAction'
 >) {
   const [draft, setDraft] = useState<{
-    id: string; text: string; original?: ProfileDefinition;
+    id: string; text: string; original?: ProfileDefinition; hidden?: Map<string, string>;
   } | null>(null);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState<{
@@ -63,10 +79,9 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
     try {
       const detail = await bridgeClient.getProfileCatalog(id);
       if (request !== readId.current || !detail.profile) return;
-      setDraft({ id, original: detail.profile,
-        text: JSON.stringify(detail.profile, null, 2) });
-    } catch (err) {
-      if (request === readId.current) setError(err instanceof Error ? err.message : '读取绑定失败');
+      setDraft(profileDraft(id, detail.profile));
+    } catch {
+      if (request === readId.current) setError('读取绑定失败，请刷新后重试。');
     }
   };
 
@@ -75,7 +90,8 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
     setError('');
     let profile: Partial<ProfileDefinition>;
     try {
-      profile = JSON.parse(draft.text);
+      profile = JSON.parse(draft.text, (key, value) =>
+        typeof value === 'string' ? draft.hidden?.get(key + value) ?? value : value);
       if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error();
     } catch {
       setError('请填写有效的 JSON 对象。');
@@ -155,6 +171,7 @@ function ProfileSettings({ catalog, pendingAction, onCatalogAction }: Pick<
               placeholder="workspace-2" maxLength={64} disabled={busy} />
           </label>}
           <label><span>工作区配置</span>
+            {draft.hidden?.size ? <small>绑定信息已隐藏。保留占位符可沿用原值，替换占位符可修改绑定。</small> : null}
             <textarea className="glass-textarea" value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })}
               spellCheck={false} rows={16} disabled={busy} />
           </label>
@@ -257,7 +274,7 @@ function AuditSettings({
           {auditResult.checks.map(({ check, status, summary }) => (
             <li className="profile-entry" key={check}>
               <div><strong>{CHECK_LABELS[check]}</strong><small>{summary}</small></div>
-              <span className={'badge ' + ({ pass: 'ok', warn: 'warn', fail: 'danger', skip: 'idle' }[status])}>
+              <span className={`badge ${CHECK_TONES[status]}`}>
                 {AUDIT_STATUS[status]}
               </span>
             </li>
@@ -268,68 +285,191 @@ function AuditSettings({
   );
 }
 
+const CAPABILITIES = [
+  ['dx12', 'DX12'], ['cuda', 'CUDA'], ['nvenc', 'NVENC'], ['vulkan', 'Vulkan'], ['opengl', 'OpenGL'],
+] as const;
+const CHECK_TONES = { pass: 'ok', warn: 'warn', fail: 'danger', skip: 'idle' };
+const PROBE_STATUS = { pass: '通过', warn: '需复测', fail: '失败', skip: '已跳过' };
+
+function MemoryMeter({ vm }: { vm: VmSnapshot }) {
+  const assigned = vm.memory_assigned_mb;
+  const demand = vm.memory_demand_mb;
+  const free = vm.host_ram_free_mb;
+  const total = Math.max(assigned + free, vm.host_ram_total_mb, 1);
+  const width = (mb: number) => `${100 * mb / total}%`;
+  return (
+    <div className="memory-meter tabular">
+      <div className="memory-track" aria-hidden="true">
+        <span className="memory-assigned" style={{ width: width(assigned) }}>
+          <span className="memory-demand" style={{ width: `${Math.min(100, demand * 100 / (assigned || 1))}%` }} />
+        </span>
+        <span className="memory-free" style={{ width: width(free) }} />
+      </div>
+      <div className="compute-row card-sub">
+        <span><i className="dot memory-assigned" /> {vm.state === 'Off' ? '已关机，未分配内存' : `已分配 ${gb(assigned)} GB`}</span>
+        <span><i className="dot memory-demand" /> 需求 {gb(demand)} GB</span>
+        <span><i className="dot memory-free" /> 宿主机可用 {gb(free)} GB</span>
+      </div>
+    </div>
+  );
+}
+
 function ComputeCard({
-  snapshot: { vm, config_summary: presets }, pendingAction, onApplyCompute, catalog, auditPending, onRunAudit,
+  snapshot: { vm, config_summary: presets, snapshot_epoch }, pendingAction, onApplyCompute, catalog, auditPending, onRunAudit,
 }: Pick<SettingsViewProps, 'snapshot' | 'pendingAction' | 'onApplyCompute' | 'catalog' | 'auditPending' | 'onRunAudit'>) {
   const applyRef = useRef<HTMLButtonElement>(null);
   const cpus = presets.cpu_presets ?? DEFAULT_CPUS;
   const fixed = presets.fixed_memory_presets_mb ?? DEFAULT_FIXED_MB;
   const dynamic = presets.memory_presets_mb;
   const gpu = gpuPartition(vm);
-  const gpuLabel = { attached: '已连接', detached: '未配置', unavailable: '不可用', conflict: '异常', unknown: '未知' }[gpu.state];
+  const attached = gpu.state === 'attached';
+  const driver = driverStatus(gpu);
+  const tiers = presets.gpu_vram_presets_pct ?? DEFAULT_GPU_PCT;
+  const [gpuPercent, setGpuPercent] = useState(gpu.vram_quota_pct ?? undefined);
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState('');
+  const [lastProbe, setLastProbe] = useState<GpuProbe | null>(null);
+  const probe = lastProbe && (!gpu.probe || Date.parse(lastProbe.probed_at) > Date.parse(gpu.probe.probed_at))
+    ? lastProbe : gpu.probe;
+  const limited = probe?.summary_code === 'SESSION0_PARTIAL'
+    || probe?.checks?.vulkan === 'warn' || probe?.checks?.opengl === 'warn';
   const lock = dynamicLock(vm);
+  const customMemory = fixedMemoryBadge(vm, fixed);
   const [cpu, setCpu] = useState(vm.cpu_count);
-  const [mode, setMode] = useState(vm.dynamic_memory ? 'dynamic' : 'fixed');
-  const [fixedMb, setFixedMb] = useState(fixed.find((n) => matchesMemory(vm, n)) ?? (vm.dynamic_memory ? fixed[0] : undefined));
+  const [mode, setMode] = useState(vm.dynamic_memory && !lock ? 'dynamic' : 'fixed');
+  const [fixedMb, setFixedMb] = useState(vm.dynamic_memory ? fixed.find((n) => canAllocate(vm, n)) : startupMb(vm));
   const [dynamicId, setDynamicId] = useState(dynamic.find((p) => matchesMemory(vm, p))?.id ?? (!vm.dynamic_memory ? dynamic[0]?.id : undefined));
   const [confirm, setConfirm] = useState(false);
   const isFixed = mode === 'fixed';
   const memory = isFixed ? fixedMb : dynamic.find((p) => p.id === dynamicId);
-  const changes = computeChanges(vm, cpu, memory);
+  const changes = computeChanges(vm, cpu, memory, gpuPercent);
   const split = changes.dynamicId !== undefined && cpu !== vm.cpu_count;
   const running = vm.state === 'Running';
-  const busy = pendingAction !== null || auditPending;
-  const disabled = busy || (!running && vm.state !== 'Off') || split || !changes.diff.length
-    || (!isFixed && Boolean(lock) && changes.dynamicId !== undefined)
+  const busy = pendingAction !== null || auditPending || probing;
+  const insufficient = !canAllocate(vm, typeof memory === 'number' ? memory : memory?.startup_mb ?? startupMb(vm));
+  const incompatible = vm.dynamic_memory && Boolean(lock);
+  const disabled = busy || incompatible || insufficient || (!running && vm.state !== 'Off') || split || !changes.diff.length
     || (memory === undefined && isFixed === vm.dynamic_memory);
   const applying = pendingAction === 'vm_apply_compute_preset' || pendingAction === 'vm_apply_memory_preset';
+
+  const runProbe = async () => {
+    setProbing(true);
+    setProbeError('');
+    try {
+      const result = await bridgeClient.vmProbeGpu(snapshot_epoch);
+      if (result.ok && result.data) setLastProbe(result.data);
+      else setProbeError(result.error?.code === 'PROFILE_CHANGED' ? '工作区已切换，请刷新后重试' : '检测失败，请稍后重试');
+    } catch {
+      setProbeError('检测失败，请检查连接后重试');
+    } finally {
+      setProbing(false);
+    }
+  };
 
   return (
     <section className="glass-surface glass-card compute-card">
       <div className="card-head">
-        <div className="card-title"><Cpu size={17} color="var(--accent)" /> 工作站算力</div>
-        <span className={`badge ${gpu.state === 'attached' ? 'ok' : lock ? 'warn' : ''}`}>GPU-PV · {gpuLabel}</span>
+        <div className="card-title"><Cpu size={17} color="var(--accent)" /> 工作站算力与显卡直通</div>
       </div>
-      <div className="card-sub tabular">
-        当前 {vm.cpu_count} vCPU · {liveMemoryLabel(vm)}<br />
-        {vm.state === 'Off' ? '已关机，未分配内存' : `已分配 ${(vm.memory_assigned_mb / 1024).toFixed(1)} GB · 需求 ${(vm.memory_demand_mb / 1024).toFixed(1)} GB`}
-        {' · '}宿主机可用 {(vm.host_ram_free_mb / 1024).toFixed(1)} GB
+      <div className="inner-tile gpu-strip">
+        <div className="compute-row">
+          <strong>
+            <span className={`dot ${attached ? 'ok' : lock ? 'warn' : 'idle'}`} /> {gpuStatus(gpu)}
+          </strong>
+          {attached && <span className={`badge ${driver.tone}`}>{driver.label}</span>}
+        </div>
+        {attached && (
+          <>
+            <div className="card-sub">{gpu.shared_pool_note || '客机与宿主机共享物理显存，配额为使用上限。'}</div>
+            <div className="compute-row" aria-label="加速能力">
+              {CAPABILITIES.map(([key, label]) => {
+                const status = probe?.checks?.[key] ?? 'skip';
+                const description = `${label} · ${probe ? PROBE_STATUS[status] : '尚未检测'}`;
+                return <span key={key} className={`badge ${CHECK_TONES[status]}`}
+                  title={description} aria-label={description}>{label}</span>;
+              })}
+            </div>
+            <div className="compute-row" role="status">
+              <span title={!running ? '需先开机检测' : undefined}>
+                <button type="button" className="btn btn-sm" disabled={!running || busy || confirm} title={!running ? '需先开机检测' : undefined}
+                  onClick={runProbe} aria-busy={probing}>
+                  {probing && <Loader2 className="spin" size={13} />}
+                  {probing ? '检测中' : '检测加速能力'}
+                </button>
+              </span>
+              <span className="card-sub tabular">
+                {probe ? `上次检测 ${new Date(probe.probed_at).toLocaleString('zh-CN', { hour12: false })}` : '尚未检测'}
+              </span>
+            </div>
+            {probeError && <div role="alert" className="card-sub profile-error">{probeError}</div>}
+            {limited && <div className="card-sub">后台探测受限，Vulkan/OpenGL 可在远程桌面内复测</div>}
+            {probe?.summary_code === 'DRIVER_ERROR' && <div className="card-sub compute-warning">驱动或核心加速检测失败，请检查客机驱动</div>}
+            {probe?.summary_code === 'UNPROBED' && <div className="card-sub">未获取完整检测结果，请稍后重试</div>}
+          </>
+        )}
       </div>
       <fieldset disabled={busy || confirm} className="compute-controls">
+        <div className="compute-row">
+          <strong>处理器</strong>
+          <span className="badge idle tabular">当前：{vm.cpu_count} vCPU</span>
+        </div>
         <GlassSegmented ariaLabel="处理器" layoutId="compute-cpu" value={String(cpu)}
           options={cpus.map((n) => ({ value: String(n), label: `${n} vCPU` }))}
           onChange={(value) => setCpu(Number(value))} />
-        <div className="compute-modes">
-          <GlassSegmented ariaLabel="内存模式" layoutId="compute-mode" value={mode}
-            options={lock ? [{ value: 'fixed', label: '固定内存' }] : [
-              { value: 'fixed', label: '固定内存' }, { value: 'dynamic', label: '动态内存' },
-            ]}
-            onChange={setMode} />
-          {lock && <span className="badge warn"><Lock size={12} /> {lock.message}</span>}
+
+        <div className="compute-row">
+          <strong>客机内存</strong>
+          <span className="badge accent tabular">
+            当前：{vm.dynamic_memory ? liveMemoryLabel(vm) : `${gb(startupMb(vm))} GB（固定内存）`}
+          </span>
         </div>
+        <MemoryMeter vm={vm} />
+        {lock ? (
+          <div className="card-sub compute-warning">
+            <Lock size={12} /> {attached
+              ? '已开启显卡直通，Hyper-V 强制使用固定内存（可自由切换固定 GB 档位，移除显卡直通后解锁动态内存）'
+              : lock.message}
+          </div>
+        ) : (
+          <GlassSegmented ariaLabel="内存模式" layoutId="compute-mode" value={mode}
+            options={[{ value: 'fixed', label: '固定内存' }, { value: 'dynamic', label: '动态内存' }]}
+            onChange={setMode} />
+        )}
         {isFixed ? (
           <GlassSegmented ariaLabel="固定内存容量" layoutId="compute-fixed" value={String(fixedMb)}
-            options={fixed.map((n) => ({ value: String(n), label: `${n / 1024} GB` }))}
+            options={[
+              ...(customMemory ? [{ value: String(startupMb(vm)), label: <span className="badge idle">{customMemory}</span>, disabled: true }] : []),
+              ...fixed.map((n) => ({ value: String(n), label: `${gb(n)} GB`, disabled: !canAllocate(vm, n) })),
+            ]}
             onChange={(value) => setFixedMb(Number(value))} />
-        ) : !lock && (
+        ) : (
           <GlassSegmented ariaLabel="动态内存档位" layoutId="compute-dynamic" value={dynamicId ?? ''}
             options={dynamic.map((p) => ({ value: p.id, label: p.label }))}
             onChange={setDynamicId} />
         )}
+        {isFixed && fixed.some((n) => !canAllocate(vm, n)) && (
+          <div className="card-sub">灰色档位超出宿主机可用内存{running ? '（含关机后释放的客机内存）' : ''}。</div>
+        )}
+
+        {attached && (
+          <>
+            <div className="compute-row">
+              <strong>显存上限配额</strong>
+              <span className="badge idle tabular">
+                当前：{gpu.vram_quota_pct == null ? '未知' : formatVramTier(gpu.vram_quota_pct, gpu.host_vram_mb)}
+              </span>
+            </div>
+            <GlassSegmented ariaLabel="显存上限配额" layoutId="compute-vram" value={String(gpuPercent)}
+              options={tiers.map((n) => ({ value: String(n), label: formatVramTier(n, gpu.host_vram_mb) }))}
+              onChange={(value) => setGpuPercent(Number(value))} />
+          </>
+        )}
       </fieldset>
       <div className="card-sub" role="status">
         {!running && vm.state !== 'Off' ? '请在运行中或关机时应用配置。'
+          : incompatible ? '当前动态内存与显卡状态不兼容，请先在 Hyper-V 中核对配置。'
           : split ? '动态内存与处理器需分别应用，请先还原其中一项。'
+          : insufficient && changes.diff.length ? '宿主机可用内存不足，请选择更小的档位。'
           : changes.diff.join('、') || '当前配置已生效'}
       </div>
       <div className="compute-actions">
@@ -369,7 +509,10 @@ export function SettingsView({
 }: SettingsViewProps) {
   const { vm, config_summary } = snapshot;
   const auditAnchor = useRef<HTMLElement>(null);
-  const hardwareKey = JSON.stringify([vm.cpu_count, liveMemoryLabel(vm), vm.state, gpuPartition(vm), config_summary]);
+  // A fresh probe must not discard pending preset selections.
+  const gpu = gpuPartition(vm);
+  const hardwareKey = JSON.stringify([vm.cpu_count, liveMemoryLabel(vm), vm.state, vm.uptime_started_at,
+    gpu.state, gpu.gpu_name, gpu.driver_sync, gpu.host_vram_mb, gpu.vram_quota_pct, config_summary]);
 
   return (
     <div className="view-scroll">
@@ -487,7 +630,7 @@ export function SettingsView({
           </div>
           <div className="kv-row">
             <span className="kv-key">本地配置路径（已加入 .gitignore）</span>
-            <span className="kv-val mono">{config_summary.config_path}</span>
+            <span className="kv-val mono">{config_summary.config_path.replace(/([\\/](?:Users|home)[\\/])[^\\/]+/gi, '$1…')}</span>
           </div>
           <div className="kv-row">
             <span className="kv-key">当前后端传输通道</span>

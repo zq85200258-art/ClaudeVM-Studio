@@ -1218,16 +1218,74 @@ function Invoke-GuestDeployment {
     }
 }
 
+function Initialize-PowerGuard {
+    param([string]$Path)
+    # Inherit the State operator ACL. Never replace a concurrently registered lease.
+    Assert-NoReparsePath $Path
+    if ([IO.File]::Exists($Path)) { return }
+    $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    $stream = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes('{"schema_version":1,"generation":0,"active":false}')
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        try { [IO.File]::Move($tmp, $Path) }
+        catch [IO.IOException] { if (-not [IO.File]::Exists($Path)) { throw } }
+    } finally { [IO.File]::Delete($tmp) }
+}
+
+function Test-PowerGuardActive {
+    param([string]$Path)
+    try {
+        Assert-NoReparsePath $Path
+        if (-not [IO.File]::Exists($Path)) { return [IO.Directory]::Exists($Path) }
+        $sample = [BridgeFileBoundary]::Read($Path, 4096)
+        $guard = [Text.Encoding]::UTF8.GetString($sample.Bytes) | ConvertFrom-Json -ErrorAction Stop
+        if ($guard.schema_version -isnot [int] -or $guard.schema_version -ne 1 -or $guard.active -isnot [bool] -or
+            ($guard.generation -isnot [int] -and $guard.generation -isnot [long]) -or $guard.generation -lt 0) { return $true }
+        if (-not $guard.active) { return $false }
+        if ($guard.owner_pid -isnot [int] -or $guard.owner_pid -le 0 -or
+            ($guard.expires_at -isnot [int] -and $guard.expires_at -isnot [long]) -or
+            $guard.owner_token -isnot [string] -or -not $guard.owner_token) { return $true }
+        $now = [DateTimeOffset]::UtcNow
+        if ($now.ToUnixTimeSeconds() -ge $guard.expires_at -or
+            $now.UtcTicks -ge $sample.Ticks + [TimeSpan]::FromSeconds(300).Ticks) { return $false }
+        try { $owner = [Diagnostics.Process]::GetProcessById($guard.owner_pid) }
+        catch [ArgumentException] { return $false }
+        try {
+            if ($owner.HasExited) { return $false }
+            $created = $guard.process_creation_time_100ns
+            return ($null -eq $created -or $owner.StartTime.ToFileTimeUtc() -eq $created)
+        } finally { $owner.Dispose() }
+    } catch {
+        # Invalid or unreadable coordination data cannot authorize an automatic start.
+        return $true
+    }
+}
+
 function Start-DeploymentSession {
-    param($VM, [pscredential]$Credential, [switch]$CanStart, [scriptblock]$OnWaitTick = $null)
+    param($VM, [pscredential]$Credential, [switch]$CanStart, [scriptblock]$OnWaitTick = $null,
+          [string]$PowerGuardPath, [string]$CancelPath)
     if ($VM.State -ne 'Running' -and -not $CanStart) {
         throw 'The guest must be running for credential verification.'
     }
     if ($VM.State -in @('Off', 'Saved', 'Paused')) {
         $command = if ($VM.State -eq 'Paused') { 'Resume-VM' } else { 'Start-VM' }
-        Invoke-BoundedPowerShell -TimeoutMs 30000 -OnWaitTick $OnWaitTick -Arguments @($command, $VM) -Script {
-            & $args[0] -VM $args[1] | Out-Null
-        }
+        $permit = $null
+        try {
+            if ($PowerGuardPath) {
+                Initialize-PowerGuard $PowerGuardPath
+                # Deny marker replacement only across the bounded start/resume command.
+                $permit = [IO.File]::Open($PowerGuardPath, 'Open', 'Read', 'Read')
+                if ((Test-PowerGuardActive $PowerGuardPath) -or [IO.File]::Exists($CancelPath)) {
+                    throw 'Automatic start blocked by power maintenance.'
+                }
+            }
+            Invoke-BoundedPowerShell -TimeoutMs 30000 -OnWaitTick $OnWaitTick -Arguments @($command, $VM) -Script {
+                & $args[0] -VM $args[1] | Out-Null
+            }
+        } finally { if ($permit) { $permit.Dispose() } }
     } elseif ($VM.State -notin @('Running', 'Starting', 'Resuming')) {
         throw 'The guest is in an unavailable state.'
     }
@@ -1259,6 +1317,7 @@ function Get-DataLayout {
         Logs = Join-Path $Root 'logs'
         Temp = Join-Path $Root '.daemon-temp'
         Status = Join-Path $Root 'state\status.json'
+        Completion = Join-Path $Root 'state\completion_seq.json'
     }
 }
 
@@ -1272,6 +1331,10 @@ function Assert-DaemonOwnership {
     }
     foreach ($name in @('State', 'Queued', 'Staged')) { Assert-TrustedPath $Layout[$name] -AllowIngress -VerifiedPaths $VerifiedPaths }
     Assert-TrustedPath $Layout.Status -IngressParent $Layout.State -VerifiedPaths $VerifiedPaths
+    Assert-NoReparsePath $Layout.Completion
+    if ([IO.File]::Exists($Layout.Completion)) {
+        Assert-TrustedPath $Layout.Completion -IngressParent $Layout.State -VerifiedPaths $VerifiedPaths
+    }
     foreach ($name in @('Completed', 'Logs', 'Temp')) { Assert-ProtectedTree $Layout[$name] -VerifiedPaths $VerifiedPaths }
     foreach ($name in @('Queued', 'Running', 'Staged', 'State')) { Assert-PlainTree $Layout[$name] }
 }
@@ -1291,7 +1354,17 @@ function Initialize-DataLayout {
         Write-AtomicBytes -Path $Layout.Status -Bytes ($utf8NoBom.GetBytes('{}')) -Locked
         Set-BridgeLockedAcl $Layout.Status -ReadAccount $usersSid
     }
+    # Publish from the protected temp directory. Never replace an ingress file during upgrade.
+    if (-not [IO.File]::Exists($Layout.Completion)) {
+        $tmp = Join-Path $Layout.Temp ("completion_seq.json.{0}.tmp" -f [guid]::NewGuid().ToString('N'))
+        try {
+            [IO.File]::WriteAllText($tmp, '{"schema_version":1,"completion_seq":0,"last_job_id":null,"pending":null}', $utf8NoBom)
+            Set-BridgeLockedAcl $tmp -ReadAccount $usersSid
+            [IO.File]::Move($tmp, $Layout.Completion)
+        } finally { [IO.File]::Delete($tmp) }
+    }
     Set-BridgeLockedAcl $Layout.State -Directory -ReadAccount $Account -Layout State
+    Initialize-PowerGuard (Join-Path $Layout.State 'power_guard.json')
     Set-BridgeLockedAcl $Layout.Queued -Directory -ReadAccount $Account -Layout State
     Set-BridgeLockedAcl $Layout.Staged -Directory -ReadAccount $Account -Layout Ingress
     Assert-DaemonOwnership $Layout

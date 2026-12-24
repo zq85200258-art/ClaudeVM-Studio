@@ -22,6 +22,17 @@ from .common import (
 )
 
 
+DEFAULT_MODEL = re.compile(
+    r"\A(?:(?:opus|sonnet)|(?:claude-)?(?:opus|sonnet)-[4-9](?:-[0-9]{1,2})?"
+    r"(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?)(?:\[1m\])?\Z",
+    re.ASCII,
+)
+
+
+def valid_default_model(value):
+    return isinstance(value, str) and DEFAULT_MODEL.fullmatch(value) is not None
+
+
 SECRET_KEYS = (
     "password", "passwd", "secret", "token", "apikey", "privatekey", "passphrase",
     "bearer", "cookie", "authorization",
@@ -219,7 +230,8 @@ PROFILE_DEFAULTS = {
     "vm": {
         "rdp": {"dynamic_resize": True, "fixed_resolution": "1920x1080"},
         "cpu_presets": [4, 8, 12],
-        "fixed_memory_presets_mb": [8192, 12288, 16384],
+        "fixed_memory_presets_mb": [8192, 12288, 16384, 24576],
+        "gpu_vram_presets_pct": [25, 50, 75, 100],
     },
     "bridge": {"default_effort": "auto", "config_path": ""},
 }
@@ -237,6 +249,7 @@ SCHEMA = {
             "dpi_scale_percent": integer(100, 500),
         },
         "cpu_presets": [integer(1, 128)],
+        "gpu_vram_presets_pct": [integer(1, 100)],
         "fixed_memory_presets_mb": [lambda n: type(n) is int and n > 0 and n % 1024 == 0],
         "memory_presets_mb": [PRESET],
     },
@@ -251,7 +264,7 @@ SCHEMA = {
     "bridge": {
         "enabled": boolean, "root_dir": local_path, "daemon_task_name": task_name,
         **dict.fromkeys(BRIDGE_FILES, bridge_file),
-        "default_model": nonempty, "default_effort": choice(*EFFORT_LEVELS), "config_path": bridge_config_path,
+        "default_model": valid_default_model, "default_effort": choice(*EFFORT_LEVELS), "config_path": bridge_config_path,
         "plan": {
             "label": nonempty, "has_five_hour_limit": boolean, "has_weekly_limit": boolean,
             "has_weekly_opus_limit": boolean, "cooldown_sec": integer(0, 86400),
@@ -300,7 +313,7 @@ def validate_profile(value: dict, base: Path | None = None) -> list[str]:
     errors = list(field_errors(value, SCHEMA))
     if errors:
         return errors
-    for key in ("cpu_presets", "fixed_memory_presets_mb"):
+    for key in ("cpu_presets", "fixed_memory_presets_mb", "gpu_vram_presets_pct"):
         presets = value["vm"][key]
         if not presets or len(set(presets)) != len(presets):
             errors.append(f"vm.{key} must contain one or more distinct values.")
@@ -359,7 +372,8 @@ V1_1_DEFAULTS = json.loads(r"""{
       "dpi_scale_percent": 100
     },
     "cpu_presets": [4, 8, 12],
-    "fixed_memory_presets_mb": [8192, 12288, 16384],
+    "fixed_memory_presets_mb": [8192, 12288, 16384, 24576],
+    "gpu_vram_presets_pct": [25, 50, 75, 100],
     "memory_presets_mb": [
       { "id": "light", "label": "轻量 (4–8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
       { "id": "balanced", "label": "均衡 (4–12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },
@@ -513,7 +527,7 @@ def _new_profile(key):
 
 def _topology(profile):
     vm, network, bridge = (deepcopy(profile[key]) for key in ("vm", "network", "bridge"))
-    for field in ("memory_presets_mb", "cpu_presets", "fixed_memory_presets_mb"):
+    for field in ("memory_presets_mb", "cpu_presets", "fixed_memory_presets_mb", "gpu_vram_presets_pct"):
         vm.pop(field, None)
     for key in ("redirect_clipboard", "dynamic_resize", "fixed_resolution", "dpi_scale_percent"):
         vm["rdp"].pop(key)

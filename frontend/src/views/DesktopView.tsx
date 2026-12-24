@@ -17,6 +17,7 @@ import { bridgeClient, elapsedSeconds } from '../services/bridge';
 import type { CockpitSnapshot, TransportKind } from '../types/api';
 import { formatUptime, translateRdpStatus } from '../utils/configAi';
 import { SPRING_CONTROL } from '../utils/springs';
+import { exitAddress, gb, gpuPartition } from '../utils/compute';
 
 interface DesktopViewProps {
   snapshot: CockpitSnapshot;
@@ -81,6 +82,7 @@ export function DesktopView({
 
   const [liveResolution, setLiveResolution] = useState<string>('');
   const connected = snapshot.vm.rdp_state === 'connected';
+  const gpu = gpuPartition(snapshot.vm);
   const vmRunning = snapshot.vm.state === 'Running';
   const netOk = snapshot.network.gateway_state === 'online' && snapshot.network.exit_verified;
   const isConnecting = pendingAction === 'vm_connect';
@@ -219,7 +221,7 @@ export function DesktopView({
           >
             <span className="rdp-fs-pill tabular">
               <span className={`dot ${connected ? 'ok' : vmRunning ? 'info' : 'warn'}`} />
-              <strong>{snapshot.vm.name}</strong>
+              <strong>远程桌面</strong>
               <span style={{ color: 'var(--text-tertiary)' }}>·</span>
               <span>{vmRunning ? statusText : '已关机'}</span>
             </span>
@@ -227,7 +229,7 @@ export function DesktopView({
             <span className="rdp-fs-pill mono">
               <span className={`dot ${netOk ? 'ok' : 'danger'}`} />
               <span>
-                {snapshot.network.actual_country || '--'} · {snapshot.network.actual_exit_ip || '--'}
+                {snapshot.network.actual_country || '--'} · {exitAddress(snapshot.network.actual_exit_ip)}
               </span>
               {snapshot.network.exit_verified && <ShieldCheck size={12} color="var(--ok-dot)" />}
             </span>
@@ -304,7 +306,7 @@ export function DesktopView({
               <Monitor size={30} />
             </div>
             <div style={{ fontSize: 19, fontWeight: 720, letterSpacing: '-0.02em' }}>
-              {connected ? `${snapshot.vm.name} · 画面已连接（试看）` : `${snapshot.vm.name} 远程桌面`}
+              {connected ? '画面已连接（试看）' : '远程桌面'}
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
               {connected
@@ -346,6 +348,12 @@ export function DesktopView({
               {vmRunning ? statusText : '已关机'}
             </span>
             <span className="badge accent mono">{displayResolution}</span>
+            {gpu.state === 'attached' && (
+              <button type="button" className="badge badge-btn ok tabular" title="查看显卡直通设置"
+                onClick={() => document.getElementById('settings-navigation')?.click()}>
+                独显加速{gpu.vram_quota_mb ? ` · ${gb(gpu.vram_quota_mb)}G` : ''}
+              </button>
+            )}
             <span className="badge info tabular">
               <Clock size={12} /> 运行 {formatUptime(Math.floor(elapsedSeconds(snapshot.vm.uptime_started_at, snapshot.vm.uptime_sec, now)))}
             </span>

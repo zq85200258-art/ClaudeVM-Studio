@@ -10,6 +10,7 @@ import {
 import { motion } from 'motion/react';
 import type { CockpitSnapshot, NavTab, ProfileCatalog, TransportKind } from '../types/api';
 import { SPRING_PILL } from '../utils/springs';
+import { gpuPartition, shortGpuLabel } from '../utils/compute';
 
 interface GlassSidebarProps {
   activeTab: NavTab;
@@ -45,6 +46,8 @@ export function GlassSidebar({
   const ramGb = (snapshot.vm.memory_assigned_mb / 1024).toFixed(1);
   const maxGb = (snapshot.vm.memory_max_mb / 1024).toFixed(0);
   const hostFreeGb = (snapshot.vm.host_ram_free_mb / 1024).toFixed(1);
+  const gpu = gpuPartition(snapshot.vm);
+  const graphics = gpu.state === 'detached' || gpu.state === 'unavailable' ? '未开启' : shortGpuLabel(gpu);
 
   return (
     <aside className={`glass-surface sidebar ${collapsed ? 'collapsed' : ''}`}>
@@ -95,6 +98,7 @@ export function GlassSidebar({
           return (
             <motion.button
               key={item.id}
+              id={item.id === 'settings' ? 'settings-navigation' : undefined}
               type="button"
               className={`nav-item ${isActive ? 'active' : ''}`}
               onClick={() => onSelectTab(item.id)}
@@ -127,6 +131,10 @@ export function GlassSidebar({
             <span className="tabular" style={{ fontWeight: 650 }}>
               {ramGb} / {maxGb} GB
             </span>
+          </div>
+          <div className="sidebar-metric-row">
+            <span>显卡直通</span>
+            <span className="tabular sidebar-gpu" title={graphics}>{graphics}</span>
           </div>
           <div className="sidebar-metric-row">
             <span>宿主机可用</span>

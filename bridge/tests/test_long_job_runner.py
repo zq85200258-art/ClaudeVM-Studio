@@ -65,7 +65,46 @@ if ($env:TEST_CASE -eq 'disabled') {
     $options.MaxTurns = 500
     $options.MaxApiErrorRetries = 0
 }
-if ($env:TEST_CASE -eq 'complete') { $options.Remove('TimeoutSec') }
+if ($env:TEST_CASE -eq 'complete') {
+    $options.Remove('TimeoutSec')
+    $options.Model = 'claude-opus-5-6[1m]'
+}
+if ($env:TEST_CASE -eq 'write') {
+    # Exercise the transcript parser without the runner's globals or factory.
+    & {
+        Set-StrictMode -Version Latest
+        $ast = [scriptblock]::Create($source).Ast
+        foreach ($node in $ast.EndBlock.Statements) {
+            if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -in @('Get-QuotaField','Read-ClaudeOutput')) {
+                . ([scriptblock]::Create($node.Extent.Text))
+            }
+        }
+        foreach ($invalid in @("opus`n", "opus;calc", ('a' * 121), @('opus'), 4)) {
+            $frame = @{ type = 'system'; subtype = 'init'; model = $invalid }
+            $bad = Read-ClaudeOutput -Text ($frame | ConvertTo-Json -Compress)
+            if ($null -ne $bad.resolved_model) { throw 'Unsafe model telemetry' }
+        }
+        $state = Read-ClaudeOutput -Text '{"type":"system","subtype":"init","model":"opus"}'
+        if ($state.resolved_model -cne 'opus') { throw 'Init model' }
+        Read-ClaudeOutput -State $state -Text '{"type":"message_start","message":{"model":"claude-opus-5-5"}}'
+        if ($state.resolved_model -cne 'claude-opus-5-5') { throw 'Message model' }
+        Read-ClaudeOutput -State $state -Text '{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-opus-5-6"}}}'
+        if ($state.resolved_model -cne 'claude-opus-5-6') { throw 'Stream model' }
+        $start = '{"type":"tool_use","name":"MultiEdit","input":{"file_path":"lib/a.py"}}'
+        Read-ClaudeOutput -State $state -Text ('{"type":"stream_event","event":{"type":"content_block_start","content_block":' + $start + '}}')
+        $fragment = '{"edits":[{"old_string":"skip","new_string":"first"},{"new_string":"last'
+        $frame = @{ type = 'stream_event'; event = @{ type = 'content_block_delta'
+            delta = @{ type = 'input_json_delta'; partial_json = $fragment } } }
+        Read-ClaudeOutput -State $state -Text ($frame | ConvertTo-Json -Compress -Depth 5)
+        if ($state.active_tool_target -ne 'lib/a.py' -or $state.live_preview_text -ne 'last') { throw 'MultiEdit delta' }
+        Read-ClaudeOutput -State $state -Text '{"type":"user"}'
+        if ($state.phase -ne 'thinking' -or $state.active_tool -or $state.tool_stream_bytes -or
+            $state.live_preview_text -ne 'last' -or $state.live_preview_kind -ne 'tool_write') { throw 'Tool result hold' }
+        Read-ClaudeOutput -State $state -Text '{"type":"stream_event","event":{"type":"message_start"}}'
+        if ($state.live_preview_text -or $state.live_preview_kind -ne 'thinking') { throw 'Turn preview reset' }
+    }
+}
 & $Runner @options | Out-Null
 """
 
@@ -95,6 +134,8 @@ $scenario = if ($env:TEST_CASE -eq 'early_auth') { 'early_auth' } else { [Consol
 $initial = Read-LiveFile "$env:TEST_RUN\progress.json" | ConvertFrom-Json
 if ($initial.partial_chars -ne 0 -or $initial.state -ne 'running') { throw 'Missing initial progress' }
 if ($null -ne $initial.session_id) { throw 'Expected a null initial session ID' }
+if ($initial.phase -ne 'starting' -or $initial.stream_frames_seen -or $initial.last_stream_at -or
+    $initial.live_preview_kind -ne 'thinking') { throw 'Invalid initial telemetry' }
 [IO.File]::WriteAllText("$PWD\notes.txt", 'Edited during run')
 '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.25,"status":"allowed"}}'
 '{"type":"system","rate_limits":{"seven_day":{"used_percent":12}}}'
@@ -102,7 +143,7 @@ if ($scenario -eq 'error') {
     '{"type":"assistant","message":{"content":[{"type":"text","text":"Earlier"}]}}'
     @{type='stream_event'; event=@{type='message_start'}; session_id=$env:TEST_SESSION} | ConvertTo-Json -Compress
 } else {
-    @{type='system'; subtype='init'; session_id=$env:TEST_SESSION} | ConvertTo-Json -Compress
+    @{type='system'; subtype='init'; model='claude-opus-5-5'; session_id=$env:TEST_SESSION} | ConvertTo-Json -Compress
     if ($scenario -eq 'snapshots') {
         '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}}}'
         '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Hello world"}]}}'
@@ -111,6 +152,44 @@ if ($scenario -eq 'error') {
         exit 0
     }
     '{"type":"stream_event","event":{"type":"message_start"}}'
+}
+if ($scenario -eq 'write') {
+    function Send-JsonDelta([string]$Fragment) {
+        @{ type = 'stream_event'; event = @{ type = 'content_block_delta'
+            delta = @{ type = 'input_json_delta'; partial_json = $Fragment } } } | ConvertTo-Json -Compress -Depth 5
+    }
+    function Capture-Write([string]$Name, [int]$Bytes, [bool]$WaitForFile) {
+        for ($i = 0; $i -lt 160; $i++) {
+            Start-Sleep -Milliseconds 50
+            $raw = Read-LiveFile "$env:TEST_RUN\progress.json"
+            $sample = $raw | ConvertFrom-Json
+            if ($sample.tool_stream_bytes -lt $Bytes -or ($WaitForFile -and -not $sample.workspace_files.Count)) {
+                continue
+            }
+            [IO.File]::WriteAllText("$env:TEST_RUN\$Name.json", $raw)
+            [IO.File]::WriteAllText("$env:TEST_RUN\$Name.txt", (Read-LiveFile "$env:TEST_RUN\partial-response.txt"))
+            return
+        }
+        throw "Missing streamed Write progress for $Name"
+    }
+    '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}'
+    '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}'
+    '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Write","input":{}}}}'
+    $target = $PWD.Path.ToUpperInvariant().Replace('\','/') + '\src\app.py'
+    $first = '{"file_path":' + (ConvertTo-Json -InputObject $target -Compress) + ',"content":"line\n\t\"quoted\"\\tail\'
+    Send-JsonDelta $first
+    Capture-Write 'first' ([Text.Encoding]::UTF8.GetByteCount($first)) $false
+    $second = 'n{\"content\": \"nested\", \"file_path\": \"fake\"}\u12'
+    Send-JsonDelta $second
+    Capture-Write 'second' ([Text.Encoding]::UTF8.GetByteCount($first + $second)) $true
+    Send-JsonDelta '34\/ok\r\b\f"}'
+    '{"type":"stream_event","event":{"type":"content_block_stop"}}'
+    Capture-Write 'closed' ([Text.Encoding]::UTF8.GetByteCount($first + $second) + 1) $false
+    '{"type":"user","message":{"content":[{"type":"tool_result"}]}}'
+    '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Edit"}}}'
+    '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}}'
+    '{"type":"result","subtype":"success","is_error":false}'
+    exit 0
 }
 '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Edit"}}}'
 
@@ -157,10 +236,10 @@ if ($scenario -eq 'network') {
     }
     if ($scenario -in 'complete', 'recover') {
         if ($scenario -eq 'recover') { $dropped }
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello world"}]}}'
+        '{"type":"assistant","message":{"model":"claude-opus-5-6","content":[{"type":"text","text":"Hello world"}]}}'
         if ($scenario -eq 'recover') { $dropped }
         # No result text to mask a duplicated stream buffer.
-        '{"type":"result","subtype":"success","is_error":false}'
+        '{"type":"result","subtype":"success","is_error":false,"modelUsage":{"claude-opus-5-6":{"inputTokens":20,"costUSD":0.25,"prompt":"omit"},"bad key":{"inputTokens":9}}}'
         exit 0
     }
     if ($scenario -eq 'cancel') {
@@ -215,6 +294,8 @@ class LongJobRunnerTests(unittest.TestCase):
         result = json.loads((self.run_dir / "result.json").read_text(encoding="utf-8"))
         options = (self.bin_dir / "options.txt").read_text().splitlines()
         self.assertIn("--include-partial-messages", options)
+        if scenario == "complete":
+            self.assertEqual(options[options.index("--model") + 1], "claude-opus-5-6[1m]")
         expected_turns = "500" if scenario == "disabled" else "50"
         self.assertEqual(options[options.index("--max-turns") + 1], expected_turns)
         self.assertEqual(result["changed_files"], ["notes.txt"], result)
@@ -245,8 +326,48 @@ class LongJobRunnerTests(unittest.TestCase):
             (state, text, self.session),
         )
 
+    def test_live_write_preview_across_unfinished_strings_and_escapes(self):
+        self.assert_response(self.run_job("write"), "completed", "Hello world")
+        first, second, closed = [
+            json.loads((self.run_dir / f"{name}.json").read_text(encoding="utf-8"))
+            for name in ("first", "second", "closed")
+        ]
+        for name, sample in (("first", first), ("second", second), ("closed", closed)):
+            self.assertEqual(sample["phase"], "writing_file")
+            self.assertEqual(sample["active_tool"], "Write")
+            self.assertEqual(sample["active_tool_target"], "src/app.py")
+            self.assertEqual(sample["live_preview_kind"], "tool_write")
+            self.assertGreater(sample["stream_frames_seen"], 0)
+            self.assertRegex(sample["last_stream_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            self.assertGreaterEqual(sample["thinking_blocks_seen"], 1)
+            self.assertEqual((self.run_dir / f"{name}.txt").read_text(encoding="utf-8"), "Hello ")
+            self.assertEqual(sample["partial_chars"], 6)
+        self.assertGreater(second["tool_stream_bytes"], first["tool_stream_bytes"])
+        self.assertGreater(closed["tool_stream_bytes"], second["tool_stream_bytes"])
+        self.assertEqual(first["live_preview_text"], 'line\n\t"quoted"\\tail')
+        self.assertEqual(second["live_preview_text"],
+                         first["live_preview_text"] + '\n{"content": "nested", "file_path": "fake"}')
+        self.assertEqual(closed["live_preview_text"], second["live_preview_text"] + '\u1234/ok\r\b\f')
+        file, = second["workspace_files"]
+        self.assertEqual((file["path"], file["size_bytes"]), ("notes.txt", len(b"Edited during run")))
+        self.assertRegex(file["updated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual([(e["kind"], e["summary"]) for e in second["recent_events"]], [
+            ("turn", "Turn 1 started"), ("thinking", "Thinking"), ("tool", "Write src/app.py"),
+        ])
+        self.assertEqual(self.progress["live_preview_kind"], "text")
+        self.assertEqual(self.progress["live_preview_text"], "Hello world")
+        self.assertEqual(self.progress["phase"], "streaming_text")
+        self.assertEqual(self.progress["active_tool"], "")
+        self.assertEqual(self.progress["active_tool_target"], "")
+        self.assertEqual(self.progress["tool_stream_bytes"], 0)
+
     def test_deltas_and_assistant_describe_one_turn(self):
         result = self.run_job("complete")
+        self.assertEqual(self.progress["resolved_model"], "claude-opus-5-6")
+        self.assertEqual(result["resolved_model"], "claude-opus-5-6")
+        self.assertEqual(result["raw_cli_meta"]["modelUsage"], {
+            "claude-opus-5-6": {"inputTokens": 20, "costUSD": 0.25},
+        })
         self.assert_response(result, "completed", "Hello world")
         self.assertEqual(self.progress["turns_seen"], 1)
 

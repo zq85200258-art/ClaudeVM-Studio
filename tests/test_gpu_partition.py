@@ -633,6 +633,7 @@ public static class GuestGpuNative {
             $env:ProgramFiles = $null
             ${env:ProgramFiles(x86)} = $null
             $env:SESSIONNAME='RDP-test'
+            ./Test-GuestGpu.ps1 -SkipBlender
             . ./Test-GuestGpu.ps1
             & $probe 'Local'
             & $probe 'PSDirect'
@@ -641,7 +642,11 @@ public static class GuestGpuNative {
                 foreach ($session in 'PSDirect','RDP','Local') { & $probe $session }
             }
         """)
-        data, local, direct, *cases = map(json.loads, output.splitlines())
+        fast, data, local, direct, *cases = map(json.loads, output.splitlines())
+        for mode in ("CUDA", "OPTIX", "EEVEE"):
+            key = f"blender_{mode}"
+            self.assertEqual(fast["checks"][key], {"status": "skip", "detail": "skipped (fast probe)"})
+            self.assertNotEqual(data["checks"][key]["detail"], "skipped (fast probe)")
         self.assertEqual(direct["checks"]["Vulkan"]["status"], "fail")
         self.assertEqual(len(cases), 18)
         for i, case in enumerate(cases):

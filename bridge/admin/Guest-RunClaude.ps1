@@ -5,7 +5,7 @@ param(
     [ValidateSet('ask', 'code')][string]$Mode = 'ask',
     [string]$ProjectSlug = 'default',
     [Parameter(Mandatory = $true)][string]$PromptFile,
-    [ValidateSet('opus', 'sonnet')][string]$Model = 'opus',
+    [ValidateScript({ $_ -cmatch '\A(?:(?:opus|sonnet)|(?:claude-)?(?:opus|sonnet)-[4-9](?:-[0-9]{1,2})?(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?)(?:\[1m\])?\z' })][string]$Model = 'opus',
     [string]$ResumeSessionId = '',
     [ValidateRange(1, 500)][int]$MaxTurns = 50,
     [switch]$AllowBash,
@@ -289,6 +289,7 @@ function New-ClaudeOutput {
         saw_result_frame = $false
         windows = @{}
         session_id = ''
+        resolved_model = $null
         last_text = ''
         text_buffer = [Text.StringBuilder]::new()
         turn_open = $false
@@ -302,6 +303,25 @@ function New-ClaudeOutput {
         diagnostic = ''
         stream_error = $false
         rate_limit_rejected = $false
+        phase = 'starting'
+        transition_dirty = $false
+        stream_frames_seen = 0L
+        last_stream_at = ''
+        thinking_blocks_seen = 0
+        turn_thinking = $false
+        active_tool = ''
+        active_tool_target = ''
+        tool_id = ''
+        tool_event = $null
+        tool_stream_bytes = 0L
+        tool_json_buffer = $null
+        has_write_preview = $false
+        write_preview_text = ''
+        live_preview_kind = 'thinking'
+        live_preview_text = ''
+        workspace_files = @()
+        last_scan_ms = -2500L
+        recent_events = @()
     }
 }
 
@@ -309,7 +329,213 @@ function Read-ClaudeOutput {
     param([string]$Text, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [hashtable]$State)
     # Share the parser between a complete transcript and incremental JSONL reads.
     $incremental = $null -ne $State
-    if (-not $incremental) { $State = New-ClaudeOutput }
+    if (-not $incremental) {
+        if (Get-Command -Name New-ClaudeOutput -ErrorAction SilentlyContinue) {
+            $State = New-ClaudeOutput
+        } else {
+            # The transcript-only fixture imports this parser in isolation.
+            $State = @{
+                result = $null
+                saw_result_frame = $false
+                windows = @{}
+                session_id = ''
+                resolved_model = $null
+                last_text = ''
+                text_buffer = [Text.StringBuilder]::new()
+                turn_open = $false
+                last_message_id = $null
+                new_text = $true
+                turns_seen = 0
+                last_event_type = ''
+                last_tool = ''
+                api_retry_count = 0
+                last_api_error = ''
+                diagnostic = ''
+                stream_error = $false
+                rate_limit_rejected = $false
+                phase = 'starting'
+                transition_dirty = $false
+                stream_frames_seen = 0L
+                last_stream_at = ''
+                thinking_blocks_seen = 0
+                turn_thinking = $false
+                active_tool = ''
+                active_tool_target = ''
+                tool_id = ''
+                tool_event = $null
+                tool_stream_bytes = 0L
+                tool_json_buffer = $null
+                has_write_preview = $false
+                write_preview_text = ''
+                live_preview_kind = 'thinking'
+                live_preview_text = ''
+                workspace_files = @()
+                last_scan_ms = -2500L
+                recent_events = @()
+            }
+        }
+    }
+    $wsRoot = Get-Variable -Name workspaceDir -ValueOnly -ErrorAction SilentlyContinue
+    $swObj = Get-Variable -Name stopwatch -ValueOnly -ErrorAction SilentlyContinue
+    $elapsedMs = if ($null -ne $swObj) { [long]$swObj.ElapsedMilliseconds } else { 0L }
+
+    function Format-Milestone([string]$Summary) {
+        $line = ($Summary -replace '[\r\n]+', ' ').Trim()
+        return $line.Substring(0, [Math]::Min(160, $line.Length))
+    }
+    function Add-Milestone([string]$Kind, [string]$Summary) {
+        $entry = [ordered]@{ at_ms = $elapsedMs; kind = $Kind; summary = Format-Milestone $Summary }
+        $State.recent_events += $entry
+        if ($State.recent_events.Count -gt 12) { $State.recent_events = $State.recent_events[-12..-1] }
+        if ($Kind -eq 'tool') { $State.tool_event = $entry }
+    }
+    function Set-StreamPhase([string]$Phase) {
+        if ($State.phase -cne $Phase) { $State.transition_dirty = $true }
+        $State.phase = $Phase
+        $State.active_tool = ''
+        $State.active_tool_target = ''
+        $State.tool_stream_bytes = 0L
+        $State.tool_id = ''
+        $State.tool_json_buffer = $null
+        $State.tool_event = $null
+    }
+    function Set-WritePreview([string]$Value) {
+        $State.has_write_preview = $true
+        $State.write_preview_text = $Value.Substring([Math]::Max(0, $Value.Length - 4000))
+    }
+    function Set-ToolTarget([string]$Key, [string]$Value) {
+        if (-not $Value) { return }
+        $rank = [array]::IndexOf(@('file_path','path','pattern','command'), $Key)
+        if ($rank -lt 0 -or $rank -gt $State.tool_json_buffer.rank) { return }
+        $State.tool_json_buffer.rank = $rank
+        $target = ($Value.Replace('\','/') -replace '[\r\n]+',' ').Trim().TrimStart('/')
+        if ($wsRoot) {
+            $prefix = ([string]$wsRoot).Replace('\','/').Trim('/') + '/'
+            if ($target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $target = $target.Substring($prefix.Length).TrimStart('/')
+            }
+        }
+        $target = $target.Substring(0, [Math]::Min(200, $target.Length))
+        if ($target -cne $State.active_tool_target) {
+            $State.transition_dirty = $true
+            $State.active_tool_target = $target
+            $State.tool_event.summary = Format-Milestone "$($State.active_tool) $target"
+        }
+    }
+    function Start-StreamTool($Block, [switch]$Snapshot) {
+        $name = [string](Get-QuotaField $Block 'name')
+        $id = [string](Get-QuotaField $Block 'id')
+        $State.last_tool = $name
+        $writing = $name -in @('Write','Edit','MultiEdit')
+        # A snapshot can confirm the streamed invocation after content_block_stop.
+        if (-not ($Snapshot -and $State.tool_event -and $name -ceq $State.active_tool -and
+                   (-not $id -or -not $State.tool_id -or $id -ceq $State.tool_id))) {
+            if ($writing) { Set-StreamPhase 'writing_file'; Set-WritePreview '' }
+            else { Set-StreamPhase 'running_tool' }
+            $State.transition_dirty = $true
+            $State.active_tool = $name
+            $State.tool_id = $id
+            $State.tool_json_buffer = @{
+                depth = 0; edits = $false; key = ''; keyNext = $false; role = ''
+                token = [Text.StringBuilder]::new(); carry = ''; rank = 4
+            }
+            Add-Milestone 'tool' $name
+        }
+        $data = Get-QuotaField $Block 'input'
+        foreach ($key in @('file_path','path','pattern','command')) {
+            $value = Get-QuotaField $data $key
+            if ($value -is [string] -and $value) { Set-ToolTarget $key $value; break }
+        }
+        if ($writing) {
+            foreach ($key in @('content','new_string')) {
+                $value = Get-QuotaField $data $key
+                if ($value -is [string]) { Set-WritePreview $value }
+            }
+            foreach ($edit in (Get-QuotaField $data 'edits')) {
+                $value = Get-QuotaField $edit 'new_string'
+                if ($value -is [string]) { Set-WritePreview $value }
+            }
+        }
+    }
+
+    # Consume each character once. Only an unfinished escape and the current
+    # token survive a chunk boundary. Quoted file contents never become keys.
+    function Add-ToolJson([string]$PartialJson) {
+        $scan = $State.tool_json_buffer
+        if ($null -eq $scan) { return }
+        $State.tool_stream_bytes += [Text.Encoding]::UTF8.GetByteCount($PartialJson)
+        $data = $scan.carry + $PartialJson
+        $scan.carry = ''
+        $escapes = @{ n = [char]10; r = [char]13; t = [char]9; b = [char]8; f = [char]12 }
+        $i = 0
+        while ($i -lt $data.Length) {
+            if (-not $scan.role) {
+                $i = $data.IndexOfAny([char[]]'{}[]",:', $i)
+                if ($i -lt 0) { break }
+                $ch = $data[$i]
+                $i++
+                if ($ch -eq '{' -or $ch -eq '[') {
+                    if ($scan.depth -eq 1) { $scan.edits = $ch -eq '[' -and $scan.key -ceq 'edits' }
+                    $scan.depth++
+                    $scan.keyNext = $ch -eq '{'
+                    $scan.key = ''
+                } elseif ($ch -eq '}' -or $ch -eq ']') {
+                    $scan.depth--
+                    if ($scan.depth -lt 2) { $scan.edits = $false }
+                    $scan.key = ''
+                } elseif ($ch -eq ',') {
+                    $scan.keyNext = $true
+                    $scan.key = ''
+                } elseif ($ch -eq ':') {
+                    $scan.keyNext = $false
+                } else {
+                    [void]$scan.token.Clear()
+                    $scan.role = 'skip'
+                    if ($scan.keyNext) { $scan.role = 'key' }
+                    elseif ($scan.depth -eq 1 -and $scan.key -cin @('file_path','path','pattern','command')) {
+                        $scan.role = 'target'
+                    } elseif ($State.phase -eq 'writing_file' -and (
+                        ($scan.depth -eq 1 -and $scan.key -cin @('content','new_string')) -or
+                        ($scan.depth -eq 3 -and $scan.edits -and $scan.key -ceq 'new_string'))) {
+                        $scan.role = 'preview'
+                    }
+                }
+                continue
+            }
+            $end = $data.IndexOfAny([char[]]'"\', $i)
+            if ($end -lt 0) { $end = $data.Length }
+            if ($scan.role -ne 'skip') { [void]$scan.token.Append($data, $i, ($end - $i)) }
+            $i = $end
+            if ($i -eq $data.Length) { break }
+            if ($data[$i] -eq '"') {
+                if ($scan.role -eq 'key') { $scan.key = $scan.token.ToString() }
+                elseif ($scan.role -eq 'target') { Set-ToolTarget $scan.key $scan.token.ToString() }
+                elseif ($scan.role -eq 'preview') { Set-WritePreview $scan.token.ToString() }
+                $scan.role = ''
+                $i++
+                continue
+            }
+            if ($i + 1 -ge $data.Length) { $scan.carry = '\'; break }
+            $code = [string]$data[$i + 1]
+            if ($code -ceq 'u') {
+                if ($i + 6 -gt $data.Length) { $scan.carry = $data.Substring($i); break }
+                $hex = $data.Substring($i + 2, 4)
+                if ($scan.role -ne 'skip' -and $hex -match '^[0-9a-f]{4}$') {
+                    [void]$scan.token.Append([char][Convert]::ToInt32($hex, 16))
+                }
+                $i += 6
+            } else {
+                if ($escapes.ContainsKey($code)) { $code = $escapes[$code] }
+                if ($scan.role -ne 'skip') { [void]$scan.token.Append($code) }
+                $i += 2
+            }
+        }
+        if ($scan.role -eq 'preview') {
+            if ($scan.token.Length -gt 4000) { [void]$scan.token.Remove(0, ($scan.token.Length - 4000)) }
+            Set-WritePreview $scan.token.ToString()
+        }
+    }
+
     $frames = [Collections.Generic.List[object]]::new()
     $trimmed = $Text.Trim()
     if ($trimmed.StartsWith('[') -or $trimmed.StartsWith('{')) {
@@ -329,15 +555,28 @@ function Read-ClaudeOutput {
     $windows = $State.windows
     $connectionPattern = 'ECONNRESET|connection (?:was )?(?:dropped|reset|closed)'
     foreach ($frame in $frames) {
+        $State.stream_frames_seen++
+        $State.last_stream_at = $Now.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
         $type = Get-QuotaField $frame 'type'
         $subtype = Get-QuotaField $frame 'subtype'
         $message = Get-QuotaField $frame 'message'
         $event = Get-QuotaField $frame 'event'
         $eventType = Get-QuotaField $event 'type'
+        $resolvedModel = $null
+        if ($type -eq 'system' -and $subtype -eq 'init') {
+            $resolvedModel = Get-QuotaField $frame 'model'
+        } elseif ($type -in @('message_start','assistant')) {
+            $resolvedModel = Get-QuotaField $message 'model'
+        } elseif ($type -eq 'stream_event' -and $eventType -eq 'message_start') {
+            $resolvedModel = Get-QuotaField (Get-QuotaField $event 'message') 'model'
+        }
+        if ($resolvedModel -is [string] -and $resolvedModel -cmatch '\A[A-Za-z0-9._\-\[\]:/]{1,120}\z') {
+            $State.resolved_model = $resolvedModel
+        }
         $State.last_event_type = if ($type -eq 'stream_event') { $eventType } else { $type }
         foreach ($source in @($frame, $message, $event, (Get-QuotaField $event 'message'))) {
             $id = Get-QuotaField $source 'session_id'
-            if ($id -is [string] -and $id -cmatch $sessionUuidRegex) {
+            if ($id -is [string] -and $id -cmatch '\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z') {
                 $State.session_id = $id
                 break
             }
@@ -410,6 +649,7 @@ function Read-ClaudeOutput {
                 $State.api_retry_count++
                 if (-not $detail) { $detail = $errorFrame.Substring(0, [Math]::Min(512, $errorFrame.Length)) }
                 $State.last_api_error = $detail
+                Add-Milestone 'retry' "API retry #$($State.api_retry_count): $detail"
                 continue
             }
             # The CLI can send a synthetic assistant message containing only an error.
@@ -433,21 +673,46 @@ function Read-ClaudeOutput {
             if (-not $sameTurn) {
                 $State.turns_seen++
                 $State.new_text = $true
+                $State.turn_thinking = $false
+                $State.has_write_preview = $false
+                $State.write_preview_text = ''
+                Add-Milestone 'turn' "Turn $($State.turns_seen) started"
             }
             if ($messageId -or -not $sameTurn) { $State.last_message_id = $messageId }
             $State.turn_open = $isStart
         }
+        if ($isStart -or $type -eq 'user') { Set-StreamPhase 'thinking' }
         if ($type -eq 'stream_event') {
             if ($eventType -eq 'content_block_start') {
                 $block = Get-QuotaField $event 'content_block'
-                if ((Get-QuotaField $block 'type') -eq 'tool_use') {
-                    $State.last_tool = Get-QuotaField $block 'name'
+                $blockType = Get-QuotaField $block 'type'
+                if ($blockType -eq 'tool_use') {
+                    Start-StreamTool $block
+                } elseif ($blockType -eq 'text') {
+                    Set-StreamPhase 'streaming_text'
+                } else {
+                    Set-StreamPhase 'thinking'
+                    if ($blockType -in @('thinking','redacted_thinking')) {
+                        $State.thinking_blocks_seen++
+                        $State.turn_thinking = $true
+                        Add-Milestone 'thinking' 'Thinking'
+                    }
                 }
             } elseif ($eventType -eq 'content_block_delta') {
                 $delta = Get-QuotaField $event 'delta'
                 $kind = Get-QuotaField $delta 'type'
                 $chunk = Get-QuotaField $delta 'text'
+                if ($kind -eq 'text_delta') {
+                    Set-StreamPhase 'streaming_text'
+                } elseif ($kind -in @('thinking_delta','signature_delta')) {
+                    Set-StreamPhase 'thinking'
+                    if (-not $State.turn_thinking) { $State.thinking_blocks_seen++; $State.turn_thinking = $true }
+                } elseif ($kind -eq 'input_json_delta') {
+                    $fragment = Get-QuotaField $delta 'partial_json'
+                    if ($fragment -is [string]) { Add-ToolJson $fragment }
+                }
                 if ($kind -eq 'text_delta' -and $chunk -is [string] -and $chunk.Length) {
+                    $State.has_write_preview = $false
                     if ($State.new_text) { [void]$State.text_buffer.Clear() }
                     $State.new_text = $false
                     [void]$State.text_buffer.Append($chunk)
@@ -459,16 +724,31 @@ function Read-ClaudeOutput {
         } elseif ($type -eq 'assistant') {
             $content = Get-QuotaField $message 'content'
             if ($null -eq $content) { $content = Get-QuotaField $frame 'content' }
+            $trailingTool = $null
+            $snapshotThinking = $false
             $blocks = foreach ($block in $content) {
+                $trailingTool = $null
                 if ($block -is [string]) {
                     if ($block.Length) { $block }
                 } else {
                     $kind = Get-QuotaField $block 'type'
                     if ($kind -eq 'text') { Get-QuotaField $block 'text' }
-                    if ($kind -eq 'tool_use') { $State.last_tool = Get-QuotaField $block 'name' }
+                    if ($kind -eq 'tool_use') {
+                        $State.last_tool = Get-QuotaField $block 'name'
+                        $trailingTool = $block
+                    } elseif ($kind -in @('thinking','redacted_thinking')) { $snapshotThinking = $true }
                 }
             }
+            if ($snapshotThinking -and -not $State.turn_thinking) {
+                $State.thinking_blocks_seen++
+                $State.turn_thinking = $true
+                Add-Milestone 'thinking' 'Thinking'
+            }
             $fullText = $blocks -join "`n"
+            if ($trailingTool) { Start-StreamTool $trailingTool -Snapshot }
+            elseif ($fullText.Length) { Set-StreamPhase 'streaming_text' }
+            elseif ($snapshotThinking) { Set-StreamPhase 'thinking' }
+            if ($fullText.Length -and $State.phase -ne 'writing_file') { $State.has_write_preview = $false }
             # A tool-only snapshot carries no replacement text.
             if ($fullText.Length) {
                 [void]$State.text_buffer.Clear().Append($fullText)
@@ -476,6 +756,17 @@ function Read-ClaudeOutput {
             $State.new_text = $true
             if ($content) { $State.api_retry_count = 0 }
         }
+    }
+    if ($State.has_write_preview) {
+        $State.live_preview_kind = 'tool_write'
+        $State.live_preview_text = $State.write_preview_text
+    } elseif ($State.text_buffer.Length) {
+        $State.live_preview_kind = 'text'
+        $length = [Math]::Min(4000, $State.text_buffer.Length)
+        $State.live_preview_text = $State.text_buffer.ToString(($State.text_buffer.Length - $length), $length)
+    } else {
+        $State.live_preview_kind = 'thinking'
+        $State.live_preview_text = ''
     }
     if (-not $incremental) {
         $State.last_text = $State.text_buffer.ToString()
@@ -491,7 +782,8 @@ function Write-ResultJson {
         [string]$ResponseText = '',
         [string[]]$ChangedFiles = @(),
         [string]$ErrorText = '',
-        [object]$RawCliMeta = $null
+        [object]$RawCliMeta = $null,
+        $ResolvedModel = $null
     )
     $stopwatch.Stop()
     $cfList = New-Object System.Collections.Generic.List[string]
@@ -510,6 +802,7 @@ function Write-ResultJson {
         state         = $State
         finished_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         model         = $Model
+        resolved_model = $ResolvedModel
         session_id    = $cleanSessionId
         response_text = $ResponseText
         changed_files = $cfArray
@@ -547,6 +840,13 @@ function Write-ResultJson {
                     $payload['raw_cli_meta'][$key] = $metaToWrite[$key]
                 }
             }
+            if ($metaToWrite -is [System.Collections.IDictionary] -and $metaToWrite.Contains('modelUsage')) {
+                # Keep sanitized usage when a long response forces metadata trimming.
+                $usageJson = ConvertTo-Json -InputObject $metaToWrite['modelUsage'] -Depth 5
+                if ($utf8Check.GetByteCount($usageJson) -le 64KB) {
+                    $payload['raw_cli_meta']['modelUsage'] = $metaToWrite['modelUsage']
+                }
+            }
             $json = $payload | ConvertTo-Json -Depth 10
         }
         if ($utf8Check.GetByteCount($json) -gt $maxResultBytes -and $payload['error'] -and $payload['error'].Length -gt 8192) {
@@ -580,6 +880,7 @@ function Write-ResultJson {
             state         = 'error'
             finished_at   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             model         = $Model
+            resolved_model = $ResolvedModel
             session_id    = $cleanSessionId
             response_text = $ResponseText.Substring(0, [Math]::Min(8192, $ResponseText.Length))
             changed_files = [string[]]@()
@@ -948,12 +1249,53 @@ function Write-AtomicText {
     }
 }
 
+# Progress is best effort. Keep the strict pre/post export snapshots separate.
+function Get-LiveWorkspaceFiles {
+    $root = [IO.Path]::GetFullPath($workspaceDir).TrimEnd('\')
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($root)
+    $changed = while ($pending.Count) {
+        $dir = $pending.Pop()
+        try {
+            Assert-GuestPath $dir
+            $entries = Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        } catch { continue }
+        foreach ($item in $entries) {
+            try {
+                if ($item.Name -in @('.git','.mcp.json') -or
+                    ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                if ($item.PSIsContainer) { $pending.Push($item.FullName); continue }
+                $relPath = $item.FullName.Substring($root.Length + 1)
+                $before = $preSnap[$relPath]
+                $mtime = $item.LastWriteTimeUtc
+                $length = $item.Length
+                if (-not $before -or $before.Ticks -ne $mtime.Ticks -or $before.Length -ne $length) {
+                    [pscustomobject]@{ path = $relPath.Replace('\','/'); modified = $mtime; size = $length }
+                }
+            } catch { continue }
+        }
+    }
+    $changed | Sort-Object @{ Expression = 'modified'; Descending = $true }, path |
+        Select-Object -First 32 | ForEach-Object {
+            [ordered]@{
+                path = $_.path
+                size_bytes = [long]$_.size
+                updated_at = $_.modified.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            }
+        }
+}
+
 function Write-ClaudeProgress {
-    param([hashtable]$State, [int]$ProcessId)
+    param([hashtable]$State, [int]$ProcessId, [switch]$Final)
+    if ($Final -or ($stopwatch.ElapsedMilliseconds - $State.last_scan_ms) -ge 2500) {
+        try { $State.workspace_files = [object[]]@(Get-LiveWorkspaceFiles) } catch {}
+        $State.last_scan_ms = $stopwatch.ElapsedMilliseconds
+    }
     $liveText = $State.text_buffer.ToString()
     $progress = [ordered]@{
         job_id = $JobId
         pid = $ProcessId
+        resolved_model = $State.resolved_model
         state = 'running'
         updated_at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
         elapsed_ms = [long]$stopwatch.ElapsedMilliseconds
@@ -964,10 +1306,21 @@ function Write-ClaudeProgress {
         partial_chars = [int]$liveText.Length
         api_retry_count = [int]$State.api_retry_count
         rate_limits = Get-LiveRateLimits $State.windows
+        phase = [string]$State.phase
+        stream_frames_seen = [long]$State.stream_frames_seen
+        last_stream_at = [string]$State.last_stream_at
+        thinking_blocks_seen = [int]$State.thinking_blocks_seen
+        active_tool = [string]$State.active_tool
+        active_tool_target = [string]$State.active_tool_target
+        tool_stream_bytes = [long]$State.tool_stream_bytes
+        live_preview_kind = [string]$State.live_preview_kind
+        live_preview_text = [string]$State.live_preview_text
+        workspace_files = [object[]]$State.workspace_files
+        recent_events = [object[]]$State.recent_events
     }
     try {
         Write-AtomicText (Join-Path $runDir 'partial-response.txt') $liveText
-        Write-AtomicText (Join-Path $runDir 'progress.json') ($progress | ConvertTo-Json -Depth 5)
+        Write-AtomicText (Join-Path $runDir 'progress.json') ($progress | ConvertTo-Json -Depth 6)
     } catch {
         # A locked progress file must not interrupt the CLI or final collection.
         Write-Warning "Progress update failed: $($_.Exception.Message)"
@@ -1055,7 +1408,8 @@ try {
                 }
                 $exited = $proc.HasExited
             }
-            if ($progressDirty -and ($nowMs - $lastProgressMs) -ge 2000) {
+            if (($progressDirty -and ($nowMs - $lastProgressMs) -ge 1500) -or
+                ($nowMs - $cliOutput.last_scan_ms) -ge 2500) {
                 Write-ClaudeProgress $cliOutput $procId
                 $lastProgressMs = $nowMs
                 $progressDirty = $false
@@ -1090,6 +1444,13 @@ try {
         }
         Read-ClaudeOutput -Text $line -State $cliOutput
         $progressDirty = $true
+        if ($cliOutput.transition_dirty) {
+            $nowMs = $stopwatch.ElapsedMilliseconds
+            Write-ClaudeProgress $cliOutput $procId
+            $lastProgressMs = $nowMs
+            $progressDirty = $false
+            $cliOutput.transition_dirty = $false
+        }
         if (-not ($cancelled -or $timedOut -or $networkInterrupted) -and
             $MaxApiErrorRetries -gt 0 -and $cliOutput.api_retry_count -ge $MaxApiErrorRetries) {
             $networkInterrupted = $true
@@ -1115,7 +1476,7 @@ try {
             $stderrText = $stderrTask.Result
         }
     }
-    if ($progressDirty) { Write-ClaudeProgress $cliOutput $procId }
+    if ($progressDirty -or $procId) { Write-ClaudeProgress $cliOutput $procId -Final }
     if ($proc) { $proc.Dispose() }
 }
 
@@ -1185,9 +1546,37 @@ $rawMeta = [ordered]@{
 if ($rateLimits.Count -gt 0) { $rawMeta['rate_limits'] = $rateLimits }
 if ($cappedStderr) { $rawMeta['stderr'] = $cappedStderr }
 if ($parsed) {
-    foreach ($metaKey in @('type', 'subtype', 'num_turns', 'duration_ms', 'duration_api_ms', 'total_cost_usd', 'usage', 'permission_denials')) {
+    foreach ($metaKey in @('type', 'subtype', 'num_turns', 'duration_ms', 'duration_api_ms', 'total_cost_usd', 'usage', 'modelUsage', 'permission_denials')) {
         if ($parsed.PSObject.Properties.Name -contains $metaKey) {
-            $rawMeta[$metaKey] = $parsed.$metaKey
+            if ($metaKey -eq 'modelUsage') {
+                # Keep only numeric usage fields. A result frame can also contain transcript data.
+                $usage = $parsed.$metaKey
+                if ($usage -isnot [pscustomobject]) { continue }
+                $byModel = [ordered]@{}
+                foreach ($entry in $usage.PSObject.Properties) {
+                    if ($entry.Name -cnotmatch '\A[A-Za-z0-9._\-\[\]:/]{1,120}\z' -or
+                        $entry.Value -isnot [pscustomobject]) { continue }
+                    $metrics = [ordered]@{}
+                    foreach ($key in @('inputTokens','outputTokens','cacheReadInputTokens','cacheCreationInputTokens',
+                                       'webSearchRequests','costUSD','contextWindow','maxOutputTokens',
+                                       'input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens',
+                                       'web_search_requests','cost_usd')) {
+                        $value = Get-QuotaField $entry.Value $key
+                        if (($value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal]) -and
+                            $value -ge 0 -and -not [double]::IsInfinity($value)) {
+                            $metrics[$key] = $value
+                        }
+                    }
+                    $byModel[$entry.Name] = $metrics
+                }
+                $rawMeta[$metaKey] = $byModel
+                # Match the MCP fallback so daemon status also sees result-only models.
+                if (-not $cliOutput.resolved_model -and $byModel.Count -eq 1) {
+                    $cliOutput.resolved_model = @($byModel.Keys)[0]
+                }
+            } else {
+                $rawMeta[$metaKey] = $parsed.$metaKey
+            }
         }
     }
 }
@@ -1241,6 +1630,7 @@ if ($finalState -ne 'completed') { $rawMeta['partial'] = $true }
 
 return (Write-ResultJson `
     -State $finalState `
+    -ResolvedModel $cliOutput.resolved_model `
     -SessionId $resolvedSessionId `
     -ResponseText $bestText `
     -ChangedFiles @($changedFiles) `

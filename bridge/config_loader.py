@@ -19,6 +19,17 @@ from uuid import UUID
 DEFAULT_BRIDGE_ROOT = Path(__file__).resolve().parent
 LOCAL_CONFIG_NAME = "bridge.config.local.json"
 EFFORT_LEVELS = ("auto", "low", "medium", "high", "xhigh", "max")
+VALID_MODEL_PATTERN = r"^(?:(?:opus|sonnet)|(?:claude-)?(?:opus|sonnet)-[4-9](?:-[0-9]{1,2})?(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?)(?:\[1m\])?$"
+VALID_MODEL_RE = re.compile(
+    r"\A(?:(?:opus|sonnet)|(?:claude-)?(?:opus|sonnet)-[4-9](?:-[0-9]{1,2})?(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))?)(?:\[1m\])?\Z",
+    re.ASCII,
+)
+
+
+def is_valid_model(value: Any) -> bool:
+    return isinstance(value, str) and VALID_MODEL_RE.fullmatch(value) is not None
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "vm": {
         "name": "Claude-Sandbox-VM",
@@ -262,7 +273,7 @@ def validate_config(config, *, installed=False, other_locked_dirs=()):
         if not all(isinstance(item, str) for item in config["airlock"][key]):
             raise ValueError(f"Invalid airlock list {key}")
     policy = config["policy"]
-    if policy["default_effort"] not in EFFORT_LEVELS or policy["default_model"] not in ("opus", "sonnet") or not (
+    if policy["default_effort"] not in EFFORT_LEVELS or not is_valid_model(policy["default_model"]) or not (
         0 <= policy["cooldown_min_sec"] <= policy["cooldown_max_sec"] <= 86400
         and 1 <= policy["budget_1h_max"] <= 10000 and 1 <= policy["budget_5h_max"] <= 10000
         and 0 <= policy["quota_high_watermark_percent"] <= 100

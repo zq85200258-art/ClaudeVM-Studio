@@ -442,6 +442,10 @@ export function translateBridgeError(err: string): string {
       return '最近一次队列任务在客机内执行或校验失败';
     case 'Last queued job timed out.':
       return '最近一次队列任务执行超时';
+    case 'API connection interrupted; partial output preserved.':
+      return '云端连接连续中断，已自动止损并保留已产出草稿与文件';
+    case 'Job stopped by operator; partial output preserved.':
+      return '任务已按指令平滑停止，已产出草稿与文件已保留';
     case 'The bridge reported an error.':
     default:
       return '守护进程记录到异常（请检查桥接日志）';

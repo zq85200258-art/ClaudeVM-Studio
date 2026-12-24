@@ -1,9 +1,13 @@
 """Bounded Hyper-V operations on the configured VM."""
 
 import json
+import os
+import re
+from fractions import Fraction
+from pathlib import Path
 from time import monotonic, time
 
-from ..common import BackendError, count, timestamp_or_none
+from ..common import ROOT, BackendError, as_dict, count, iso_utc, read_json, timestamp_or_none
 from .windows import audit_powershell, powershell
 
 
@@ -81,16 +85,225 @@ try {
 """
 
 
-def gpu_partition(sample=None):
-    if not isinstance(sample, dict):
-        return {"state": "unknown", "adapter_count": None}
-    state, n = sample.get("state"), sample.get("adapter_count")
-    if state in ("unknown", "unavailable") and n is None:
-        return {"state": state, "adapter_count": None}
-    if type(n) is not int or n < 0:
-        return {"state": "conflict", "adapter_count": None}
-    expected = {0: "detached", 1: "attached"}.get(n, "conflict")
-    return {"state": expected if state == expected else "conflict", "adapter_count": n}
+# Device identifiers stay inside PowerShell. Never guess between physical cards.
+MATCH_GPU = r"""
+$cards = @(Get-VMHostPartitionableGpu -ErrorAction Stop)
+if ($adapter.InstancePath) {
+    $cards = @($cards | Where-Object { $_.Name -eq $adapter.InstancePath })
+}
+if ($cards.Count -ne 1) { throw 'GPU match unavailable' }
+$card = $cards[0]
+"""
+
+GPU_DETAILS = r"""
+if ($gpu.state -eq 'attached') {
+    $adapter = $devices[0]
+    $gpu.vm_id = [string]$vm.Id
+    if ($null -ne $adapter.MaxPartitionVRAM) { $gpu.MaxPartitionVRAM = [string]$adapter.MaxPartitionVRAM }
+    try {
+""" + MATCH_GPU + r"""
+        $gpu.TotalVRAM = [string]$card.TotalVRAM
+        $pnp = (($card.Name -split '#\{')[0] -replace '^\\\\\?\\','').Replace('#','\')
+        $video = @(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -eq $pnp })
+        if ($video.Count -eq 1) {
+            $gpu.gpu_name = $video[0].Name
+            $gpu.host_driver_version = $video[0].DriverVersion
+            $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+            $keys = @(Get-ItemProperty -Path "$class\*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.DriverDesc -eq $gpu.gpu_name })
+            if ($keys.Count -eq 1) {
+                if ($keys[0].DriverVersion) { $gpu.host_driver_version = $keys[0].DriverVersion }
+                $size = $keys[0].'HardwareInformation.qwMemorySize'
+                if ($size -is [byte[]] -and $size.Length -eq 8) { $size = [BitConverter]::ToUInt64($size,0) }
+                if (($size -is [long] -or $size -is [uint64]) -and $size -gt 0) {
+                    $gpu.host_vram_mb = [long]($size -shr 20)
+                }
+            }
+            if (!$gpu.host_vram_mb -and $gpu.gpu_name -match '^NVIDIA ') {
+                foreach ($exe in "$env:SystemRoot\System32\nvidia-smi.exe", "$env:SystemDrive\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe") {
+                    if (![IO.File]::Exists($exe)) { continue }
+                    $mb = @(& $exe --query-gpu=memory.total --format=csv,noheader,nounits 2>$null)
+                    if ($LASTEXITCODE -eq 0 -and $mb.Count -eq 1 -and $mb[0] -match '^[0-9]+$') {
+                        $gpu.host_vram_mb = [long]$mb[0]
+                    }
+                    break
+                }
+            }
+        }
+    } catch {}
+}
+$gpu | ConvertTo-Json -Compress
+"""
+
+RESOURCES = ("VRAM", "Decode", "Compute", "Encode")
+LIMITS = ("Min", "Max", "Optimal")
+GPU_QUOTA = COMPUTE_LOCK + r"""
+$devices = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)
+if ($devices.Count -ne 1) { throw 'GPU unavailable' }
+$adapter = $devices[0]
+""" + MATCH_GPU + r"""
+$totals = @{}
+$current = @{}
+foreach ($resource in 'VRAM','Decode','Compute','Encode') {
+    $total = $card.("Total" + $resource)
+    if (!$total) { throw 'GPU scale unavailable' }
+    $totals[$resource] = [string]$total
+    foreach ($limit in 'Min','Max','Optimal') {
+        $key = $limit + 'Partition' + $resource
+        if (!$adapter.PSObject.Properties[$key]) { throw 'GPU limit unavailable' }
+        $v = $adapter.$key
+        if ($null -eq $v) { $v = if ($limit -eq 'Min') { 0 } else { $total } }
+        $current[$key] = [string]$v
+    }
+}
+if (!$env:STUDIO_GPU_QUOTA) {
+    @{ totals=$totals; values=$current } | ConvertTo-Json -Compress
+} else {
+    $request = $env:STUDIO_GPU_QUOTA | ConvertFrom-Json
+    foreach ($resource in $totals.Keys) {
+        if ($totals[$resource] -cne $request.totals.$resource) { throw 'GPU scale changed' }
+    }
+    $params = @{}
+    foreach ($key in $current.Keys) {
+        if ($request.expected -and $current[$key] -cne $request.expected.$key) { throw 'GPU settings changed' }
+        $params[$key] = [uint64]::Parse($request.values.$key)
+    }
+    Set-VMGpuPartitionAdapter -VM $vm @params -ErrorAction Stop | Out-Null
+    $after = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)
+    if ($after.Count -ne 1 -or $after[0].Id -ne $adapter.Id) { throw 'GPU changed' }
+    foreach ($key in $params.Keys) {
+        if ([string]$after[0].$key -cne [string]$params[$key]) { throw 'GPU readback failed' }
+    }
+    'VERIFIED'
+}
+""" + COMPUTE_UNLOCK
+
+
+def quota_target(totals, pct):
+    # Python integers are exact even for UINT64_MAX * 100. Only decimal
+    # strings cross the JSON boundary to avoid PowerShell 5.1 double coercion.
+    if type(pct) is not int or not 1 <= pct <= 100:
+        raise BackendError("INVALID_PAYLOAD", "显存配额无效。")
+    values = {}
+    for resource in RESOURCES:
+        total = _uint(totals.get(resource))
+        if not total:
+            raise BackendError("COMPUTE_VERIFY_FAILED", "无法确认显卡资源总量。")
+        target = total if pct == 100 else total * pct // 100
+        for limit in LIMITS:
+            values[limit + "Partition" + resource] = "0" if limit == "Min" else str(target)
+    return values
+
+
+STAGES = ("none", "snapshot", "adapter_added", "configured", "drivers", "removed")
+CHECKS = ("pnp", "dx12", "cuda", "nvenc", "vulkan", "opengl")
+POOL_NOTE = "消费级显卡直通走共享显存池，客机按配额上限与宿主机动态共享物理显存"
+
+
+def _driver_record(vm_id):
+    root = os.environ.get("ProgramData")
+    if not root or not isinstance(vm_id, str) or not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", vm_id, re.I | re.ASCII
+    ):
+        return {}
+    try:
+        path = Path(root) / "ClaudeVM-Studio" / "gpupv" / (vm_id.lower() + ".json")
+        data = as_dict(read_json(path, max_bytes=65536))
+        return {k: data.get(k) for k in ("driver_version", "last_successful_stage")}
+    except (ValueError, OSError, RecursionError):
+        return {}
+
+
+def _version(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", value) else None
+
+
+def _gpu_name(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9 ._+\-/()]+", value):
+        return None
+    name = value.strip()
+    if (not re.match(r"(?:NVIDIA|AMD|Intel|Radeon|GeForce|RTX|GTX|Quadro|Arc|Tesla)\b", name, re.I)
+            or re.search(r"luid|pci|slot|ven_|dev_|0x[0-9a-f]|(?:[0-9]+\.){3}[0-9]+|/[^ ]{2,}/|\.\.", name, re.I)):
+        return None
+    return name[:80].rstrip()
+
+
+def _uint(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 1 << 64 else None
+
+
+def gpu_partition(sample=None, record=None):
+    sample = as_dict(sample)
+    state, n = sample.get("state", "unknown"), sample.get("adapter_count")
+    if type(n) is int and n >= 0:
+        if state != {0: "detached", 1: "attached"}.get(n, "conflict"):
+            state = "conflict"
+    elif n is not None or state not in ("unknown", "unavailable"):
+        state, n = "conflict", None
+    attached = state == "attached"
+    data = sample if attached else {}
+    host_mb = data.get("host_vram_mb")
+    if type(host_mb) is not int or not 0 < host_mb < 1 << 44:
+        host_mb = None
+    pct, mode = None, "none"
+    if attached:
+        maximum, total = data.get("MaxPartitionVRAM"), _uint(data.get("TotalVRAM"))
+        if maximum is None:
+            pct, mode = 100, "default_shared"
+        else:
+            mode = "capped"
+            limit = _uint(maximum)
+            if total and limit is not None:
+                pct = min(100, max(1, round(Fraction(limit * 100, total))))
+    record = as_dict(record) if attached else {}
+    stage = record.get("last_successful_stage")
+    guest = _version(record.get("driver_version"))
+    host = _version(data.get("host_driver_version"))
+    return {
+        "state": state, "adapter_count": n,
+        "gpu_name": _gpu_name(data.get("gpu_name")), "host_vram_mb": host_mb,
+        "quota_mode": mode, "vram_quota_pct": pct,
+        "vram_quota_mb": round(Fraction(host_mb * pct, 100)) if host_mb and pct else None,
+        "shared_pool_note": POOL_NOTE if attached else None,
+        "driver_sync": {
+            "synced": bool(guest and guest == host and stage == "drivers"),
+            "guest_driver_version": guest, "host_driver_version": host,
+            "needs_resync": bool(guest and host and guest != host),
+            "last_stage": stage if stage in STAGES else None,
+        },
+        "probe": None,
+    }
+
+
+def gpu_probe(vm, raw=None):
+    checks = dict.fromkeys(CHECKS, "skip")
+    if vm["state"] != "Running":
+        code = "VM_OFF"
+    elif as_dict(vm.get("gpu_partition")).get("state") != "attached":
+        code = "UNATTACHED"
+    else:
+        source = as_dict(as_dict(raw).get("checks"))
+        for key in (*CHECKS, "ConfigManagerErrorCode"):
+            name = {"vulkan": "Vulkan", "opengl": "OpenGL"}.get(key, key)
+            status = as_dict(source.get(name, source.get(key))).get("status")
+            if key == "ConfigManagerErrorCode":
+                if status == "fail":
+                    checks["pnp"] = "fail"
+            elif status in ("pass", "warn", "fail", "skip"):
+                checks[key] = status
+        core = [checks[k] for k in ("pnp", "dx12", "cuda")]
+        if "fail" in core:
+            code = "DRIVER_ERROR"
+        elif checks["dx12"] == checks["cuda"] == "pass" and (
+                checks["vulkan"] in ("warn", "fail") or checks["opengl"] == "warn"):
+            code = "SESSION0_PARTIAL"
+        elif all(status == "pass" for status in core):
+            code = "READY"
+        else:
+            code = "UNPROBED"
+    return {"probed_at": iso_utc(), "summary_code": code, "checks": checks}
 
 
 INSPECT = """
@@ -104,7 +317,6 @@ try {
     $system = Get-CimInstance @cim
 } catch {}
 [pscustomobject]@{
-    name = $vm.Name
     state = [string]$vm.State
     uptime_sec = [long]$vm.Uptime.TotalSeconds
     cpu_count = [int]$vm.ProcessorCount
@@ -123,8 +335,22 @@ START = """
 if ($vm.State -ne 'Running') { Start-VM -VM $vm | Out-Null }
 """
 STOP = """
-if ($vm.State -eq 'Running') { Stop-VM -VM $vm }
-elseif ($vm.State -ne 'Off') { throw 'VM must be running or off' }
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$resumed = $stopping = $false
+while ($vm.State -ne 'Off') {
+    if ($watch.Elapsed.TotalSeconds -ge 44) { throw 'Shutdown timed out' }
+    if ($vm.State -eq 'Running' -and !$stopping) {
+        Stop-VM -VM $vm -ErrorAction Stop
+        $stopping = $true
+    } elseif ($vm.State -eq 'Paused' -and !$resumed -and !$stopping) {
+        Resume-VM -VM $vm -ErrorAction Stop
+        $resumed = $true
+    } elseif ($vm.State -notin @('Starting', 'Stopping', 'Running', 'Paused', 'Resuming')) {
+        throw 'Unsupported power state'
+    }
+    Start-Sleep -Milliseconds 200
+    $vm = Get-VM -Id $vm.Id -ErrorAction Stop
+}
 """
 METRICS = (
     "uptime_sec", "cpu_count", "memory_startup_mb", "memory_assigned_mb", "memory_demand_mb",
@@ -135,7 +361,7 @@ STATES = {"Running", "Off", "Starting", "Stopping", "Saved", "Paused"}
 
 def vm_snapshot(config):
     return {
-        "name": config["vm_name"],
+        "name": "工作站",
         "state": "Unknown",
         **dict.fromkeys(METRICS, 0),
         "uptime_started_at": None,
@@ -157,7 +383,7 @@ class HyperVAdapter:
     def __init__(self, config):
         self.config = config
 
-    def _run(self, script, *, timeout, **values):
+    def _run(self, script, *, timeout, bypass_execution_policy=False, **values):
         name = self.config["vm_name"]
         vm_id = self.config["vm_id"]
         if not vm_id and (not name or any(char in name for char in "*?[]")):
@@ -170,7 +396,7 @@ class HyperVAdapter:
                 "STUDIO_COMPUTER": self.config["computer_name"],
                 **values,
             },
-            timeout=timeout,
+            timeout=timeout, bypass_execution_policy=bypass_execution_policy,
         )
 
     def audit_inspect(self, script, *, operation, deadline, vm_id="", **values):
@@ -236,15 +462,30 @@ class HyperVAdapter:
             if not result["dynamic_memory"]:
                 result["memory_min_mb"] = result["memory_max_mb"] = result["memory_startup_mb"]
             try:
-                raw = self._run(GPU_SAMPLE + "$gpu | ConvertTo-Json -Compress", timeout=4)
-                result["gpu_partition"] = gpu_partition(json.loads(raw))
+                raw = self._run(GPU_SAMPLE + GPU_DETAILS, timeout=6)
+                sample = as_dict(json.loads(raw))
+                record = _driver_record(sample.get("vm_id")) if sample.get("state") == "attached" else {}
+                result["gpu_partition"] = gpu_partition(sample, record)
             except (BackendError, ValueError, OSError):
                 pass
-            if isinstance(data.get("name"), str):
-                result["name"] = data["name"]
             if result["state"] == "Running" and type(data.get("uptime_sec")) is int:
                 result["uptime_started_at"] = timestamp_or_none(sampled_at - result["uptime_sec"])
         return result
+
+    def probe_gpu(self, vm, base):
+        if (vm["state"] != "Running" or vm["gpu_partition"]["state"] != "attached"
+                or not self.config.get("credential_ref")):
+            return gpu_probe(vm)
+        try:
+            raw = self._run("""
+                if ($vm.State -ne 'Running') { throw 'VM offline' }
+                & $env:STUDIO_GPU_PROBE -VmId $vm.Id -CredentialFile $env:STUDIO_CREDENTIAL_FILE -SkipBlender
+            """, timeout=60, bypass_execution_policy=True,
+                STUDIO_GPU_PROBE=str(ROOT / "tools" / "Test-GuestGpu.ps1"),
+                STUDIO_CREDENTIAL_FILE=str((base / self.config["credential_ref"]).absolute()))
+            return gpu_probe(vm, json.loads(raw))
+        except (BackendError, ValueError, OSError, RecursionError):
+            return gpu_probe(vm)
 
     def power(self, action):
         self._run({"start": START, "stop": STOP, "restart": STOP + "\nStart-VM -VM $vm | Out-Null\n"}[action], timeout=45)
@@ -256,6 +497,28 @@ class HyperVAdapter:
             ))
         except (BackendError, ValueError):
             return 0
+
+    def read_gpu_quota(self):
+        try:
+            raw = as_dict(json.loads(self._run(GPU_QUOTA, timeout=30)))
+            totals = as_dict(raw.get("totals"))
+            values = as_dict(raw.get("values"))
+            keys = quota_target(totals, 100)
+            if any(_uint(values.get(key)) is None for key in keys):
+                raise ValueError
+            return ({r: str(_uint(totals[r])) for r in RESOURCES},
+                    {key: str(_uint(values[key])) for key in keys})
+        except (BackendError, ValueError, RecursionError, OSError):
+            raise BackendError("COMPUTE_VERIFY_FAILED", "无法读取原显卡配额。") from None
+
+    def set_gpu_quota(self, totals, values, *, expected=None):
+        request = json.dumps({"totals": totals, "values": values, "expected": expected})
+        try:
+            if self._run(GPU_QUOTA, timeout=30, STUDIO_GPU_QUOTA=request).strip() == "VERIFIED":
+                return
+        except (BackendError, OSError):
+            pass
+        raise BackendError("COMPUTE_VERIFY_FAILED", "显卡配额写入或回读失败。")
 
     def set_cpu(self, count):
         self._run(COMPUTE_LOCK + "Set-VMProcessor -VM $vm -Count ([int]$env:STUDIO_CPU_COUNT)" + COMPUTE_UNLOCK,

@@ -1,14 +1,15 @@
-import { gpuPartition, startupMb } from '../utils/compute';
+import { driverStatus, exitAddress, gpuPartition, gpuStatus, liveMemoryLabel, shortGpuLabel, shortRamLabel } from '../utils/compute';
 import { useEffect, useRef } from 'react';
 import { elapsedSeconds } from '../services/bridge';
 import { Moon, Palette, Power, RefreshCw, ShieldCheck, Sun, X } from 'lucide-react';
-import type { AppearanceSettings, CockpitSnapshot, NavTab } from '../types/api';
+import type { AppearanceSettings, BridgeLiveJob, CockpitSnapshot, NavTab } from '../types/api';
 import { formatElapsedCompact, translateVmState } from '../utils/configAi';
 import { AppearanceControls } from './AppearanceControls';
 import { ConfirmPopover, GlassPopover } from './GlassPopover';
 
 interface TopStatusBarProps {
   snapshot: CockpitSnapshot;
+  bridgeElapsed: string;
   now: number;
   appearance: AppearanceSettings;
   appearanceOpen: boolean;
@@ -25,8 +26,22 @@ interface TopStatusBarProps {
   onPowerToggle: () => void;
 }
 
+function activityLabel(job: BridgeLiveJob | null | undefined): string {
+  if (job?.cancel_requested) return '停止中';
+  if (job?.stage === 'preparing' || job?.phase === 'starting') return '准备中';
+  if (job?.stage === 'exporting') return '回传中';
+  switch (job?.phase) {
+    case 'thinking': return '思考中';
+    case 'streaming_text': return '回复中';
+    case 'writing_file': return '写文件中';
+    case 'running_tool': return '调工具中';
+    default: return '执行中';
+  }
+}
+
 export function TopStatusBar({
   snapshot,
+  bridgeElapsed,
   now,
   appearance,
   appearanceOpen,
@@ -47,10 +62,17 @@ export function TopStatusBar({
   const theme = appearance.theme;
 
   const vmRunning = snapshot.vm.state === 'Running';
-  const gpu = gpuPartition(snapshot.vm).state;
-  const accelerator = { attached: 'GPU-PV', detached: 'CPU', unavailable: 'CPU', conflict: 'GPU 异常', unknown: 'GPU —' }[gpu];
-  const hardware = `${snapshot.vm.cpu_count}C · ${startupMb(snapshot.vm) / 1024}G`;
+  const gpu = gpuPartition(snapshot.vm);
+  const hardware = [
+    `${translateVmState(snapshot.vm.state)} · ${snapshot.vm.cpu_count} vCPU · ${liveMemoryLabel(snapshot.vm)}`,
+    gpuStatus(gpu),
+    gpu.state === 'attached' && driverStatus(gpu).label,
+    '查看工作站算力与显卡直通',
+  ].filter(Boolean).join('\n');
   const netOk = snapshot.network.gateway_state === 'online' && snapshot.network.exit_verified;
+  const liveJob = snapshot.bridge.live_job;
+  const bridgeJobActive = Boolean(liveJob?.active || snapshot.bridge.active_job_id || (snapshot.bridge.queues?.running ?? 0) > 0);
+  const activeJob = liveJob?.active ? liveJob : null;
   const bridgeOk =
     snapshot.bridge.daemon_healthy &&
     !snapshot.bridge.daemon_stale &&
@@ -87,14 +109,14 @@ export function TopStatusBar({
             type="button"
             className="glass-pill tabular workstation-pill"
             onClick={() => onNavigate('settings')}
-            title={`${snapshot.vm.name} · ${hardware} · ${accelerator} · 查看工作站算力`}
+            title={hardware}
           >
             <span className={`dot ${vmRunning ? 'ok' : 'warn'}`} />
-            <span className="workstation-name">{snapshot.vm.name}</span>
-            <span style={{ color: 'var(--text-tertiary)' }}>·</span>
-            <span>{translateVmState(snapshot.vm.state)}</span>
-            <span className="workstation-spec">· {hardware}</span>
-            <span className={gpu === 'conflict' ? 'workstation-warning' : undefined}>· {accelerator}</span>
+            <span className="workstation-spec">{translateVmState(snapshot.vm.state)} · {snapshot.vm.cpu_count}C ·</span>
+            <span>{shortRamLabel(snapshot.vm)}</span>
+            <span className={gpu.state === 'conflict' ? 'workstation-warning' : 'workstation-name'}>
+              · {shortGpuLabel(gpu, ' ')}
+            </span>
           </button>
 
           <button
@@ -105,21 +127,23 @@ export function TopStatusBar({
           >
             <span className={`dot ${netOk ? 'ok' : 'danger'}`} />
             <span>
-              {snapshot.network.actual_country || '--'} · {snapshot.network.actual_exit_ip || '未配置'}
+              {snapshot.network.actual_country || '--'} · {exitAddress(snapshot.network.actual_exit_ip)}
             </span>
             {snapshot.network.exit_verified && <ShieldCheck size={14} color="var(--ok-dot)" />}
           </button>
 
           <button
             type="button"
-            className="glass-pill tabular"
+            className={`glass-pill tabular${bridgeJobActive ? ' bridge-pill-live' : ''}`}
             onClick={() => onNavigate('bridge')}
-            title="查看 Claude 桥接与套餐额度"
+            title={bridgeJobActive ? '点击跳转至 Claude 桥接实时任务跟踪台' : '查看 Claude 桥接与套餐额度'}
           >
-            <span className={`dot ${bridgeDotTone}`} />
-            <span>{snapshot.bridge.default_model.toUpperCase()}</span>
+            <span className={bridgeJobActive ? 'dot live-breathing' : `dot ${bridgeDotTone}`} />
+            <span className="bridge-model">{(activeJob?.model || snapshot.bridge.default_model || 'opus').toUpperCase()}</span>
             <span style={{ color: 'var(--text-tertiary)' }}>·</span>
-            <span>{bridgeStatusText}</span>
+            <span>{bridgeJobActive
+              ? `${activityLabel(activeJob)}${activeJob ? ' ' + bridgeElapsed : ''}`
+              : bridgeStatusText}</span>
           </button>
         </div>
 
@@ -188,7 +212,7 @@ export function TopStatusBar({
         anchorRef={shutdownBtnRef}
         onClose={onCloseShutdown}
         onConfirm={onPowerToggle}
-        title={`安全关闭 ${snapshot.vm.name}？`}
+        title="安全关闭虚拟机？"
         description="将断开远程桌面画面并通知客机正常关机；未保存的工作请先在客机内保存。"
         confirmLabel="确认关机"
         cancelLabel="取消"

@@ -1,6 +1,6 @@
 """Live state, with slow probes isolated from snapshot and layout calls."""
 
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from random import uniform
 from threading import Event, Lock, RLock, Thread
@@ -11,16 +11,17 @@ from bridge.config_loader import config_from_overrides, installed_config
 
 from .adapters.bridge import BridgeAdapter, render_bridge, status_signature
 from .adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellation, network_snapshot, tcp_open
-from .adapters.hyperv import HyperVAdapter
+from .adapters.hyperv import HyperVAdapter, gpu_probe, quota_target
 from .adapters.services import ServiceAdapter
 from .adapters.windows import restart_task
-from .common import BackendError, as_dict, iso_utc, parse_time, read_json, read_telemetry
+from .common import BackendError, as_dict, count, iso_utc, parse_time, read_json, read_telemetry
 from .config_store import (
     VM_IDENTITY, _catalog_collisions, canonical_host, canonical_ip, canonical_mac, canonical_path, canonical_task,
 )
 from .isolation_audit import AuditBinding, AuditOperation, changed, inspect_isolation, report
 from .rdp_dock import RdpDock, disconnected_layout
 from .state import SnapshotState, connect_result, snapshot_for, validate_compute, with_rdp
+from .tray import appearance_from_config, validate_appearance_patch
 
 
 class LiveBackend:
@@ -66,6 +67,7 @@ class LiveBackend:
         self._bridge_sample = None
         self._rdp = None
         self._rdp_seq = 0
+        self._ui_appearance = appearance_from_config(self._config.get("ui"))
         self._worker = Thread(target=self._work, name="studio-refresh", daemon=True)
         self._medium_worker = Thread(target=self._work_medium, name="studio-inspect", daemon=True)
         self._worker.start()
@@ -127,13 +129,17 @@ class LiveBackend:
         with self._state_lock:
             now = time()
             updates = {}
+            # Read job flags directly from the last published snapshot. Never
+            # copy sessions, draft text or file lists onto the tray thread.
+            cached_bridge = self._snapshot["bridge"]
+            live_job = cached_bridge.get("live_job")
+            queues = as_dict(cached_bridge.get("queues"))
             if self._bridge_sample is not None:
                 config, sample, effort = self._bridge_sample
-                status, calls, breaker, _sessions = sample
+                status, calls, breaker, _sessions = sample[:4]
                 bridge_view = render_bridge(config, (status, calls, breaker, ()), now=now, effort=effort)
             else:
-                bridge_raw = self._snapshot["bridge"]
-                bridge_view = {key: deepcopy(value) for key, value in bridge_raw.items() if key != "sessions"}
+                bridge_view = cached_bridge
             network = self._snapshot["network"]
             if self._expire_trace():
                 updates["network"] = self._unverified(network)
@@ -152,6 +158,7 @@ class LiveBackend:
                     "name": vm.get("name"),
                     "state": vm.get("state"),
                     "memory_assigned_mb": vm.get("memory_assigned_mb"),
+                    "memory_startup_mb": vm.get("memory_startup_mb"),
                     "memory_max_mb": vm.get("memory_max_mb"),
                     "rdp_state": vm.get("rdp_state"),
                     "rdp_resolution": vm.get("rdp_resolution"),
@@ -163,9 +170,14 @@ class LiveBackend:
                     "exit_verified": network.get("exit_verified"),
                 },
                 "bridge": {
+                    "enabled": bridge_view.get("enabled"),
+                    "active_job_id": cached_bridge.get("active_job_id"),
+                    "queues": {key: count(queues.get(key)) for key in ("queued", "running", "completed")},
+                    "live_job": {"active": live_job.get("active") is True} if isinstance(live_job, dict) else None,
                     "default_model": bridge_view.get("default_model"),
                     "guest_claude_logged_in": bridge_view.get("guest_claude_logged_in"),
                     "daemon_healthy": bridge_view.get("daemon_healthy"),
+                    "circuit_breaker": dict(bridge_view.get("circuit_breaker") or {}),
                     "quota": {
                         "sampled_at": quota.get("sampled_at"),
                         "five_hour": dict(quota.get("five_hour") or {}),
@@ -194,6 +206,12 @@ class LiveBackend:
                 return False
             if section == "vm":
                 previous = self._snapshot["vm"]
+                gpu = as_dict(value.get("gpu_partition"))
+                old_gpu = as_dict(previous.get("gpu_partition"))
+                if (not restarted and value["state"] == previous["state"] and "probe" in gpu
+                        and gpu["probe"] is None and all(gpu.get(k) == old_gpu.get(k)
+                            for k in ("state", "gpu_name", "driver_sync"))):
+                    gpu["probe"] = old_gpu.get("probe")
                 start = parse_time(value["uptime_started_at"])
                 old_start = parse_time(previous["uptime_started_at"])
                 if (
@@ -438,6 +456,16 @@ class LiveBackend:
     def get_config(self):
         with self._state_lock:
             return deepcopy({key: value for key, value in self._config.items() if key != "sampling"})
+
+    def get_ui_appearance(self):
+        with self._state_lock:
+            return dict(self._ui_appearance)
+
+    def set_ui_appearance(self, payload):
+        patch = validate_appearance_patch(payload)
+        with self._state_lock:
+            self._ui_appearance = {**self._ui_appearance, **patch}
+            return dict(self._ui_appearance)
 
     def save_config(self, patch):
         with self._action_lock:
@@ -708,31 +736,69 @@ class LiveBackend:
             self._generations["vm"] += 1
             return self._generations["vm"]
 
-    def vm_power(self, action, *, expected_snapshot_epoch: str | None = None):
+    @contextmanager
+    def _power_action(self, action, expected_snapshot_epoch):
+        # Do not queue a second shutdown behind an in-progress VM operation.
+        if not self._action_lock.acquire(blocking=action == "start"):
+            with self._state_lock:
+                self._require_action_epoch_locked(expected_snapshot_epoch)
+            raise BackendError("ACTION_BUSY", "工作区正在执行操作，请稍后重试。")
+        try:
+            with self._blocks["vm"]:
+                yield
+        finally:
+            self._action_lock.release()
+
+    def vm_power(self, action, *, force: bool = False, expected_snapshot_epoch: str | None = None):
+        if type(force) is not bool or action not in ("start", "stop", "restart") or (force and action == "start"):
+            raise BackendError("INVALID_PAYLOAD", "电源操作参数无效。")
+        with self._power_action(action, expected_snapshot_epoch):
+            with self._state_lock:
+                self._require_action_epoch_locked(expected_snapshot_epoch)
+                bridge = self._bridge_adapter
+            config, _, _, _ = self._current(require_local=True)
+            guard = (bridge.hold_power_guard(action, force=force)
+                     if action != "start" and config["bridge"]["enabled"] else nullcontext())
+            with guard:
+                section_generation = self._begin_vm_action()
+                adapter = HyperVAdapter(config["vm"])
+                adapter.power(action)
+                if action != "start":
+                    self._publish_rdp(self.dock.disconnect())
+                vm = adapter.inspect()
+                self._publish("vm", vm, section_generation, restarted=action == "restart")
+                if action != "start" and vm["state"] != ("Off" if action == "stop" else "Running"):
+                    raise BackendError("COMMAND_FAILED", "无法确认虚拟机电源状态，请刷新后检查。")
+            return self.snapshot()["vm"]
+
+    def vm_probe_gpu(self, expected_snapshot_epoch=None):
         with self._action_lock, self._blocks["vm"]:
             with self._state_lock:
                 self._require_action_epoch_locked(expected_snapshot_epoch)
-            config, _, _, _ = self._current(require_local=True)
-            section_generation = self._begin_vm_action()
+            config, base, _, _ = self._current(require_local=True)
+            generation = self._begin_vm_action()
             adapter = HyperVAdapter(config["vm"])
-            adapter.power(action)
-            if action != "start":
-                self._publish_rdp(self.dock.disconnect())
-            self._publish("vm", adapter.inspect(), section_generation, restarted=action == "restart")
-            return self.snapshot()["vm"]
+            vm = adapter.inspect()
+            gpu = vm["gpu_partition"]
+            result = (adapter.probe_gpu(vm, base) if vm["state"] == "Running" and gpu["state"] == "attached"
+                      else gpu_probe(vm))
+            vm["gpu_partition"] = {**gpu, "probe": result}
+            self._publish("vm", vm, generation)
+            return result
 
     def vm_apply_compute_preset(self, cpu_count=None, fixed_memory_mb=None, allow_restart=False, *,
+                                gpu_vram_percent: int | None = None,
                                 expected_snapshot_epoch=None):
         with self._action_lock, self._blocks["vm"]:
             with self._state_lock:
                 self._require_action_epoch_locked(expected_snapshot_epoch)
             config, _, _, _ = self._current(require_local=True)
-            validate_compute(config["vm"], cpu_count, fixed_memory_mb)
+            validate_compute(config["vm"], cpu_count, fixed_memory_mb, gpu_vram_percent)
             memory = None
             if fixed_memory_mb is not None:
                 memory = {"dynamic_memory": False, "memory_startup_mb": fixed_memory_mb,
                           "memory_min_mb": fixed_memory_mb, "memory_max_mb": fixed_memory_mb}
-            return self._apply_compute(config, cpu_count, memory, allow_restart)
+            return self._apply_compute(config, cpu_count, memory, allow_restart, gpu_vram_percent)
 
     def vm_apply_memory_preset(self, preset_id, allow_restart, *, expected_snapshot_epoch: str | None = None):
         with self._action_lock, self._blocks["vm"]:
@@ -754,12 +820,14 @@ class LiveBackend:
         if state not in ("detached", "unavailable"):
             raise BackendError("GPU_STATE_UNKNOWN", "The GPU partition could not be verified.")
 
-    def _apply_compute(self, config, cpu_count, memory, allow_restart):
+    def _apply_compute(self, config, cpu_count, memory, allow_restart, gpu_vram_percent=None):
         adapter = HyperVAdapter(config["vm"])
         before = adapter.inspect()
         if before["state"] not in ("Running", "Off"):
             raise BackendError("VM_STATE_UNSUPPORTED", "Apply presets only to a running or stopped VM.")
         running = before["state"] == "Running"
+        if gpu_vram_percent is not None and before["gpu_partition"]["state"] != "attached":
+            raise BackendError("GPU_NOT_ATTACHED", "请先开启显卡直通。")
         if memory and memory["dynamic_memory"]:
             self._check_dynamic_gpu(before)
         if running and allow_restart is not True:
@@ -793,7 +861,7 @@ class LiveBackend:
                 if running:
                     adapter.power("stop")
                 self._write_compute(adapter, original, target, change_cpu=cpu_count is not None,
-                                    change_memory=memory is not None, running=running)
+                                    change_memory=memory is not None, running=running, gpu_pct=gpu_vram_percent)
             finally:
                 self._publish("vm", adapter.inspect(), generation, restarted=running)
         return self.snapshot()["vm"]
@@ -826,19 +894,28 @@ class LiveBackend:
                     adapter.set_cpu(original["cpu_count"])
         self._verify_compute(adapter.inspect(), original)
 
-    def _write_compute(self, adapter, original, target, *, change_cpu, change_memory, running):
+    def _write_compute(self, adapter, original, target, *, change_cpu, change_memory, running, gpu_pct=None):
+        restore_gpu = None
         attempted_cpu = attempted_memory = False
         try:
             offline = adapter.inspect()
             self._verify_compute(offline, original)
             if change_memory and target["dynamic_memory"] and not original["dynamic_memory"]:
                 self._check_dynamic_gpu(offline)
+            if gpu_pct is not None:
+                if offline["gpu_partition"]["state"] != "attached":
+                    raise BackendError("GPU_NOT_ATTACHED", "显卡直通状态已变化。")
+                totals, previous = adapter.read_gpu_quota()
+                limits = quota_target(totals, gpu_pct)
             if change_cpu:
                 attempted_cpu = True
                 adapter.set_cpu(target["cpu_count"])
             if change_memory:
                 attempted_memory = True
                 adapter.set_memory(target)
+            if gpu_pct is not None:
+                restore_gpu = (totals, previous)
+                adapter.set_gpu_quota(totals, limits, expected=previous)
             self._verify_compute(adapter.inspect(), target)
             if running:
                 self._start_compute(adapter)
@@ -846,7 +923,14 @@ class LiveBackend:
             try:
                 if running and adapter.inspect()["state"] != "Off":
                     adapter.power("stop")
+                if restore_gpu is not None:
+                    # A timeout can happen after a partial commit. Always try
+                    # the other restorations, then verify all twelve limits.
+                    with suppress(BackendError):
+                        adapter.set_gpu_quota(*restore_gpu)
                 self._restore_compute(adapter, original, attempted_cpu, attempted_memory)
+                if restore_gpu is not None and adapter.read_gpu_quota() != restore_gpu:
+                    raise BackendError("COMPUTE_ROLLBACK_REQUIRED", "显卡配额恢复失败。")
                 if running:
                     self._start_compute(adapter)
             except Exception:
@@ -1237,6 +1321,18 @@ class LiveBackend:
                 restart_task(adapter.config["daemon_task_name"])
 
         return self._bridge_action(restart_if_idle, expected_snapshot_epoch=expected_snapshot_epoch)
+
+    def bridge_cancel_job(self, job_id: str | None = None, *, expected_snapshot_epoch: str | None = None):
+        with self._blocks["bridge"]:
+            with self._state_lock:
+                _, _, section_generation, profile_gen = self._section_binding(
+                    "bridge", expected_snapshot_epoch=expected_snapshot_epoch,
+                )
+                adapter = self._bridge_adapter
+            result = adapter.cancel_job(job_id=job_id)
+            if not self._publish("bridge", result, section_generation, bridge_adapter=adapter, profile_gen=profile_gen):
+                raise BackendError("PROFILE_CHANGED", "The Bridge binding changed during the action.")
+            return result
 
     def bridge_refresh_quota(self, *, expected_snapshot_epoch: str | None = None):
         with self._blocks["bridge"]:

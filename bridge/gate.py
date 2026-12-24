@@ -833,6 +833,11 @@ def check_job_file(
     if "effort" in job and job["effort"] not in EFFORT_LEVELS:
         return ["job_file: invalid effort"]
 
+    if "reset_generation" in job:
+        generation = job["reset_generation"]
+        if type(generation) is not int or not 0 <= generation <= 2**63 - 1:
+            return ["job_file: invalid reset_generation"]
+
     prompt = job.get("prompt", "")
     project_slug = job.get("project_slug", "")
     resume_session_id = job.get("resume_session_id")

@@ -5,8 +5,10 @@ import re
 from functools import wraps
 from math import isfinite
 
+from .adapters.bridge import valid_job_id
 from .common import BackendError, iso_utc
 from .config_store import EFFORT_LEVELS, MAX_REVISION, identifier, nonempty, profile_id
+from .tray import validate_appearance_patch
 
 AUDIT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$", re.ASCII)
 
@@ -16,10 +18,10 @@ def _valid_audit_id(value):
 
 
 ACTIONS = frozenset({
-    "validate_config", "save_config", "vm_connect", "vm_disconnect", "vm_power",
-    "vm_apply_compute_preset", "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
+    "validate_config", "save_config", "ui_set_appearance", "vm_connect", "vm_disconnect", "vm_power",
+    "vm_probe_gpu", "vm_apply_compute_preset", "vm_apply_memory_preset", "vm_toggle_clipboard", "update_rdp_layout", "window_fullscreen",
     "network_verify", "network_restart_gateway", "service_action", "bridge_reset_breaker",
-    "studio_run_audit", "studio_cancel_audit",
+    "studio_run_audit", "studio_cancel_audit", "bridge_cancel_job",
     "profile_list", "profile_create", "profile_update", "profile_remove", "switch_profile",
     "bridge_reset_session", "bridge_restart_daemon", "bridge_update_plan_settings", "bridge_refresh_quota",
 })
@@ -124,6 +126,11 @@ class BackendAPI:
         return self._backend.save_config(payload)
 
     @endpoint
+    def ui_set_appearance(self, payload: dict | None = None):
+        patch = validate_appearance_patch(payload)
+        return self._backend.set_ui_appearance(patch)
+
+    @endpoint
     def vm_connect(self, payload: dict | None = None):
         epoch = _optional_epoch(payload)
         return self._backend.vm_connect() if epoch is None else self._backend.vm_connect(expected_snapshot_epoch=epoch)
@@ -137,13 +144,25 @@ class BackendAPI:
     def vm_power(self, payload: dict | None = None):
         action = _field(payload, "action", _one_of("start", "stop", "restart"))
         epoch = _optional_epoch(payload)
-        return self._backend.vm_power(action) if epoch is None else self._backend.vm_power(action, expected_snapshot_epoch=epoch)
+        force = _field(payload, "force", _bool) if "force" in payload else False
+        if force and action == "start":
+            raise BackendError("INVALID_PAYLOAD", "启动操作不支持强制选项。")
+        options = {"expected_snapshot_epoch": epoch} if epoch is not None else {}
+        if force:
+            options["force"] = True
+        return self._backend.vm_power(action, **options)
+
+    @endpoint
+    def vm_probe_gpu(self, payload: dict | None = None):
+        if payload.keys() - {"expected_snapshot_epoch"}:
+            raise BackendError("INVALID_PAYLOAD", "显卡检测仅接受当前工作区版本。")
+        return self._backend.vm_probe_gpu(expected_snapshot_epoch=_optional_epoch(payload))
 
     @endpoint
     def vm_apply_compute_preset(self, payload: dict | None = None):
-        fields = {"cpu_count", "fixed_memory_mb"}
+        fields = {"cpu_count", "fixed_memory_mb", "gpu_vram_percent"}
         if not fields.intersection(payload) or payload.keys() - fields - {"allow_restart", "expected_snapshot_epoch"}:
-            raise BackendError("INVALID_PAYLOAD", "Specify CPU count or fixed memory.")
+            raise BackendError("INVALID_PAYLOAD", "请选择处理器、固定内存或显存配额。")
         for key in fields.intersection(payload):
             _field(payload, key, lambda n: type(n) is int and n > 0)
         if "allow_restart" in payload:
@@ -301,6 +320,18 @@ class BackendAPI:
         if epoch is not None:
             options["expected_snapshot_epoch"] = epoch
         return self._backend.bridge_restart_daemon(**options)
+
+    @endpoint
+    def bridge_cancel_job(self, payload: dict | None = None):
+        if payload.keys() - {"job_id", "expected_snapshot_epoch"}:
+            raise BackendError("INVALID_PAYLOAD", "Unexpected bridge cancellation field.")
+        job_id = payload.get("job_id")
+        if job_id is not None and not valid_job_id(job_id):
+            raise BackendError("INVALID_PAYLOAD", "The job_id field has an invalid value.")
+        epoch = _optional_epoch(payload)
+        if epoch is None:
+            return self._backend.bridge_cancel_job(job_id=job_id)
+        return self._backend.bridge_cancel_job(job_id=job_id, expected_snapshot_epoch=epoch)
 
     @endpoint
     def bridge_refresh_quota(self, payload: dict | None = None):

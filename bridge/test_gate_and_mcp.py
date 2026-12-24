@@ -562,6 +562,13 @@ class TestGateScanner(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(gate.check_job_file(ok_job), [])
+            record = json.loads(ok_job.read_text(encoding="utf-8"))
+            for generation in (0, 2**63 - 1, False, -1, 1.0, "1", None, 2**63):
+                with self.subTest(generation=generation):
+                    ok_job.write_text(json.dumps(dict(record, reset_generation=generation)), encoding="utf-8")
+                    errors = gate.check_job_file(ok_job)
+                    self.assertEqual(bool(errors), type(generation) is not int or not 0 <= generation < 2**63)
+
 
     def test_cli_check_job(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -934,8 +941,14 @@ class TestMCPServer(unittest.TestCase):
         completed_dir = bridge_root / "jobs" / "completed"
         state_dir = bridge_root / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
+        counter = state_dir / "completion_seq.json"
+        head = mcp_server._read_json_safe(counter) or {
+            "schema_version": 1, "completion_seq": 0, "last_job_id": None, "pending": None,
+        }
+        mcp_server._atomic_write_json(counter, head)
         (state_dir / "status.json").write_text(
-            json.dumps({"daemon": "running", "updated_at": mcp_server._utc_iso()}),
+            json.dumps({"daemon": "running", "updated_at": mcp_server._utc_iso(),
+                        "last_completion_seq": head["completion_seq"]}),
             encoding="utf-8",
         )
 
@@ -957,6 +970,10 @@ class TestMCPServer(unittest.TestCase):
                     res = {
                         "job_id": job_id,
                         "state": result_state,
+                        "project_slug": job["project_slug"],
+                        "reset_generation": job["reset_generation"],
+                        "completion_seq": head["completion_seq"] + 1,
+                        "previous_job_id": head["last_job_id"],
                         "finished_at": mcp_server._utc_iso(),
                         "model": job["model"],
                         "session_id": session_id,
@@ -966,9 +983,9 @@ class TestMCPServer(unittest.TestCase):
                         "error": error,
                         "raw_cli_meta": {},
                     }
-                    (completed_dir / job_id / "result.json").write_text(
-                        json.dumps(res), encoding="utf-8"
-                    )
+                    mcp_server._atomic_write_json(completed_dir / job_id / "result.json", res)
+                    head.update(completion_seq=res["completion_seq"], last_job_id=job_id)
+                    mcp_server._atomic_write_json(counter, head)
                     job_file.unlink(missing_ok=True)
                     return
                 time.sleep(0.05)
@@ -1029,6 +1046,7 @@ class TestMCPServer(unittest.TestCase):
                 "prompt",
                 "model",
                 "resume_session_id",
+                "reset_generation",
                 "max_turns",
                 "allow_bash",
                 "timeout_sec",
@@ -1036,6 +1054,7 @@ class TestMCPServer(unittest.TestCase):
                 "staged_files",
             }
             self.assertEqual(set(job.keys()), expected_keys | {"effort"})
+            self.assertEqual(job["reset_generation"], 0)
             self.assertEqual(job["effort"], "auto")
             self.assertEqual(job["mode"], "code")
             self.assertEqual(job["model"], "opus")
@@ -1406,6 +1425,11 @@ class TestMCPServer(unittest.TestCase):
                 delay.assert_called_once_with(0.02)
             self.assertEqual(json.loads(path.read_text(encoding="ascii")), {"new": True})
 
+    @staticmethod
+    def _abort_wait(job_id, path, wait_sec):
+        # An aborted client withdraws its own descriptor. A normal wait expiry detaches.
+        raise mcp_server.ToolExecutionError({"error": "timeout", "job_id": job_id})
+
     def test_timeout_preserves_staging_when_daemon_wins_claim(self):
         with tempfile.TemporaryDirectory() as td:
             srv = mcp_server.ClaudeVMBridgeServer(
@@ -1418,7 +1442,9 @@ class TestMCPServer(unittest.TestCase):
                     path.rename(srv.running_dir / path.name)
                 return unlink(path, *values, **options)
 
-            with mock.patch.object(Path, "unlink", claim_at_withdrawal):
+            with mock.patch.object(Path, "unlink", claim_at_withdrawal), mock.patch.object(
+                srv, "_wait_for_result", self._abort_wait
+            ):
                 with self.assertRaises(mcp_server.ToolExecutionError) as err:
                     srv.claude_ask(prompt="Fixture prompt", timeout_sec=30,
                                    inline_files=[{"path": "a.txt", "content": "fixture"}])
@@ -1457,7 +1483,9 @@ class TestMCPServer(unittest.TestCase):
                 schtasks_enabled=False,
                 poll_grace_sec=-29.9,  # 30 + (-29.9) = 0.1s effective poll window
             )
-            with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
+            with mock.patch.object(srv_fast_to, "_wait_for_result", self._abort_wait), self.assertRaises(
+                mcp_server.ToolExecutionError
+            ) as ctx:
                 srv_fast_to.claude_ask(
                     prompt="Wait forever",
                     inline_files=[{"path": "a.txt", "content": "hi\n"}],
@@ -1506,7 +1534,7 @@ class TestMCPServer(unittest.TestCase):
                     {
                         "daemon": "running",
                         "updated_at": mcp_server._utc_iso(),
-                        "guest_claude_logged_in": True,
+                        "guest_claude_logged_in": True, "last_completion_seq": 1,
                     }
                 ),
                 encoding="utf-8",
@@ -1613,7 +1641,8 @@ class TestMCPServer(unittest.TestCase):
             # 2. tools/list
             tools_by_name = {t["name"]: t for t in lines[1]["result"]["tools"]}
             tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-            self.assertEqual(tool_names, ["claude_vm_status", "claude_ask", "claude_code"])
+            self.assertEqual(tool_names, ["claude_vm_status", "claude_ask", "claude_code",
+                                          "claude_job_status", "claude_job_wait", "claude_job_cancel"])
             self.assertEqual(tools_by_name["claude_ask"]["inputSchema"]["properties"]["model"]["default"], "opus")
             self.assertEqual(tools_by_name["claude_code"]["inputSchema"]["properties"]["model"]["default"], "opus")
 
@@ -1914,6 +1943,9 @@ class TestMCPServer(unittest.TestCase):
                                 json.dumps(
                                     {
                                         "job_id": job["job_id"],
+                                        "completion_seq": 1,
+                                        "reset_generation": job["reset_generation"],
+                                        "project_slug": job["project_slug"],
                                         "state": "completed",
                                         "model": job["model"],
                                         "session_id": TEST_UUID_1,
@@ -1925,6 +1957,9 @@ class TestMCPServer(unittest.TestCase):
                                 ),
                                 encoding="utf-8",
                             )
+                            mcp_server._atomic_write_json(srv.state_dir / "completion_seq.json", {
+                                "schema_version": 1, "completion_seq": 1, "last_job_id": job["job_id"], "pending": None,
+                            })
                             jf.unlink(missing_ok=True)
                             return
                         time.sleep(0.02)
@@ -2020,7 +2055,7 @@ class TestMCPServer(unittest.TestCase):
             self.assertEqual(res["state"], "completed")
             self.assertEqual(res["response_text"], "Finished after cold start.")
 
-            # When daemon is NOT running this job_id, base deadline still times out promptly
+            # A fresh heartbeat for a different active job prevents a second submission.
             (srv.state_dir / "status.json").write_text(
                 json.dumps(
                     {
@@ -2034,8 +2069,8 @@ class TestMCPServer(unittest.TestCase):
             )
             t0 = time.monotonic()
             with self.assertRaises(mcp_server.ToolExecutionError) as ctx:
-                srv.claude_ask("Should time out fast.", timeout_sec=30)
-            self.assertEqual(ctx.exception.payload["error"], "timeout")
+                srv.claude_ask("Other job active.", timeout_sec=30, wait_sec=0)
+            self.assertEqual(ctx.exception.payload["error"], "vm_job_in_progress")
             self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_collect_files_enforces_max_context_files_and_early_byte_budget(self) -> None:

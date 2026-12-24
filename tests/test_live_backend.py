@@ -1,3 +1,6 @@
+import multiprocessing
+import os
+import subprocess
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -6,14 +9,33 @@ from threading import Event, Lock, Thread, current_thread
 from time import perf_counter, time
 from unittest.mock import Mock, patch
 
+from bridge.mcp_server import ClaudeVMBridgeServer, _lock_transition, _read_power_guard
+
 from backend.adapters.egress import STATUS_MAX_AGE_SEC, EgressAdapter, TraceCancellation, network_snapshot
-from backend.adapters.hyperv import vm_snapshot
+from backend.adapters.hyperv import STOP, gpu_partition, gpu_probe, vm_snapshot
 from backend.adapters.services import service_snapshot
 from backend.api import BackendAPI
 from backend.common import BackendError, atomic_json, iso_utc, read_json
 from backend.config_store import ConfigStore
 from backend.live_backend import LiveBackend
 from backend.rdp_dock import RdpDock, disconnected_layout
+
+
+POWER_JOB = "job-20000101-000000-abcdef01"
+
+
+def power_lock_worker(root, ready, proceed, released):
+    server = ClaudeVMBridgeServer(bridge_root=root, config_path=root / "config.json", schtasks_enabled=False)
+    lock = server._acquire_lock(POWER_JOB)
+    with _lock_transition(server.state_dir):
+        ready.set()
+        if not proceed.wait(10):
+            return
+    if not released.wait(10):
+        return
+    server._release_lock(lock, POWER_JOB)
+    if server._unreleased_lock or lock.exists() or not _read_power_guard(server.state_dir)["active"]:
+        raise AssertionError("MCP cleanup could not finish during power maintenance")
 
 
 class LiveBackendTests(unittest.TestCase):
@@ -79,6 +101,56 @@ class LiveBackendTests(unittest.TestCase):
         adapter.set_memory.side_effect = memory
         self.backend, self.adapter, self.events, self.vm = backend, adapter, events, vm
         self.api = BackendAPI(backend)
+
+    def test_gpu_probe_publishes_checks_only_for_running_attached_vm(self):
+        self._compute_fixture()
+        self.assertEqual(self.api.vm_probe_gpu({"extra": True})["error"]["code"], "INVALID_PAYLOAD")
+        self.assertEqual(self.api.vm_probe_gpu()["data"]["summary_code"], "UNATTACHED")
+        self.vm["gpu_partition"] = gpu_partition({"state": "attached", "adapter_count": 1})
+        self.vm["state"] = "Off"
+        self.assertEqual(self.api.vm_probe_gpu()["data"]["summary_code"], "VM_OFF")
+        self.adapter.probe_gpu.assert_not_called()
+        self.vm["state"] = "Running"
+        self.adapter.probe_gpu.return_value = gpu_probe(self.vm, {"checks": {
+            "dx12": {"status": "pass"}, "cuda": {"status": "pass"}, "Vulkan": {"status": "warn"},
+        }})
+        epoch = self.backend.snapshot()["snapshot_epoch"]
+        result = self.api.vm_probe_gpu({"expected_snapshot_epoch": epoch})["data"]
+        self.assertEqual(result["summary_code"], "SESSION0_PARTIAL")
+        self.assertEqual(result["checks"]["vulkan"], "warn")
+        self.assertEqual(self.backend.snapshot()["vm"]["gpu_partition"]["probe"], result)
+        self.adapter.probe_gpu.assert_called_once()
+
+    def test_gpu_quota_combines_with_cpu_and_memory_in_one_restart(self):
+        self._compute_fixture()
+        apply = self.api.vm_apply_compute_preset
+        for invalid in (True, 12.5, 37, 101):
+            self.assertEqual(apply({"gpu_vram_percent": invalid})["error"]["code"], "INVALID_PAYLOAD")
+        request = {"gpu_vram_percent": 50, "cpu_count": 8, "fixed_memory_mb": 8192}
+        self.assertEqual(apply(request)["error"]["code"], "GPU_NOT_ATTACHED")
+        self.vm.update(dynamic_memory=False, memory_max_mb=4096,
+                       gpu_partition=gpu_partition({"state": "attached", "adapter_count": 1, "host_vram_mb": 16384}))
+        self.assertEqual(apply(request)["error"]["code"], "CONFIRM_RESTART_REQUIRED")
+        self.adapter.read_gpu_quota.assert_not_called()
+        totals = dict.fromkeys(("VRAM", "Decode", "Compute", "Encode"), "100")
+        previous = {limit + "Partition" + resource: "0" if limit == "Min" else "100"
+                    for resource in totals for limit in ("Min", "Max", "Optimal")}
+        self.adapter.read_gpu_quota.return_value = totals, previous
+
+        def write_quota(scales, limits, *, expected):
+            self.assertEqual(self.vm["state"], "Off")
+            self.assertEqual((scales, expected), (totals, previous))
+            self.assertEqual(limits, {key: "0" if key.startswith("Min") else "50" for key in previous})
+            self.vm["gpu_partition"].update(quota_mode="capped", vram_quota_pct=50, vram_quota_mb=8192)
+
+        self.adapter.set_gpu_quota.side_effect = write_quota
+        result = apply({**request, "allow_restart": True})
+        self.assertTrue(result["ok"], result["error"])
+        vm = result["data"]
+        self.assertEqual((vm["cpu_count"], vm["memory_startup_mb"], vm["gpu_partition"]["vram_quota_mb"]),
+                         (8, 8192, 8192))
+        self.adapter.set_gpu_quota.assert_called_once()
+        self.assertEqual((self.events.count("stop"), self.events.count("start")), (1, 1))
 
     def test_gpu_blocks_legacy_dynamic_preset(self):
         self._compute_fixture()
@@ -1146,6 +1218,7 @@ class LiveBackendTests(unittest.TestCase):
                 (api.bridge_reset_session, {"slug": "*"}),
                 (api.bridge_restart_daemon, {}),
                 (api.bridge_refresh_quota, {}),
+                (api.bridge_cancel_job, {}),
                 (api.bridge_update_plan_settings, {"default_effort": "high", "effort_revision": "rev"}),
             ):
                 with self.subTest(method=method.__name__):
@@ -1168,6 +1241,48 @@ class LiveBackendTests(unittest.TestCase):
         self.assertEqual(failed["error"]["code"], "CONFIG_INVALID")
         self.assertEqual(read_json(path)["policy"]["default_effort"], "low")
         self.assertEqual(studio_path.read_bytes(), before_studio)
+
+    def test_live_job_cancel_publishes_delta_and_cached_heartbeat_expires(self):
+        backend = self.backend_with_manual_sampling()
+        api = BackendAPI(backend)
+        adapter = backend._bridge_adapter
+        status = adapter.root / adapter.config["status_file"]
+        job_id = "job-20261216-020000-a1b2c3d4"
+        now = int(time())
+        atomic_json(status, {"heartbeat_at": now, "active_job_id": job_id})
+        atomic_json(status.with_name("live_job.json"), {
+            "job_id": job_id, "active": True, "phase": "writing_file", "live_preview_text": "Example",
+        })
+        with patch("backend.live_backend.time", return_value=now), patch("backend.adapters.bridge.time", return_value=now):
+            self.assertTrue(api.bridge_reset_breaker()["ok"])
+            first = api.get_snapshot()["data"]
+            cursor = {key: first[key] for key in ("snapshot_epoch", "snapshot_rev", "revisions")}
+            self.assertFalse(first["bridge"]["live_job"]["cancel_requested"])
+            tray_bridge = backend.tray_summary()["bridge"]
+            self.assertEqual(set(tray_bridge), {
+                "enabled", "default_model", "guest_claude_logged_in", "daemon_healthy",
+                "circuit_breaker", "active_job_id", "queues", "live_job", "quota",
+            })
+            self.assertEqual(tray_bridge["live_job"], {"active": True})
+            result = api.bridge_cancel_job({"job_id": job_id, "expected_snapshot_epoch": first["snapshot_epoch"]})
+            self.assertTrue(result["ok"], result)
+            job = result["data"]["live_job"]
+            self.assertTrue(job["active"])
+            self.assertTrue(job["cancel_requested"])
+            self.assertEqual(job["live_preview_text"], "Example")
+            self.assertEqual(backend.snapshot()["bridge"]["live_job"], job)
+            delta = api.get_snapshot_delta(cursor)["data"]
+            self.assertEqual(set(delta["changed"]), {"bridge"})
+            self.assertEqual(delta["changed"]["bridge"]["live_job"], job)
+            self.assertGreater(delta["revisions"]["bridge"], cursor["revisions"]["bridge"])
+        with patch("backend.adapters.bridge.read_json", side_effect=AssertionError("Unexpected probe")):
+            with patch("backend.live_backend.time", return_value=now + 90):
+                self.assertTrue(backend.snapshot()["bridge"]["live_job"]["active"])
+            with patch("backend.live_backend.time", return_value=now + 91):
+                aged = backend.snapshot()["bridge"]
+                self.assertTrue(aged["daemon_stale"])
+                self.assertFalse(aged["live_job"]["active"])
+                self.assertEqual(aged["live_job"]["terminal_state"], "error")
 
     def test_bridge_restart_daemon_rejects_busy_running_job_or_running_dir_descriptor_unless_forced(self):
         self.store.save({"bridge": {"enabled": True, "daemon_task_name": "FixtureDaemon"}})
@@ -1229,25 +1344,207 @@ class LiveBackendTests(unittest.TestCase):
                 with patch("backend.adapters.bridge.monotonic", side_effect=(0.0, 3.0)):
                     self.assertEqual(api.bridge_restart_daemon({})["error"]["code"], "ACTION_BUSY")
 
-            # Verify client.transition.lock is actively held DURING restart_task(...)!
-            transition_lock = status_path.parent / "client.transition.lock"
-            lock_observed_held = []
+            # Restart is fenced by the marker. The transition lock remains free for settlement.
+            lock_observed_free = []
 
-            def assert_transition_lock_held(_task_name):
-                with self.assertRaises(BackendError) as conflict:
-                    with patch("backend.adapters.bridge.monotonic", side_effect=(0.0, 3.0)):
-                        with backend._bridge_adapter._lock_state_transition(status_path.parent):
-                            pass
-                self.assertEqual(conflict.exception.code, "CONFIG_CONFLICT")
-                self.assertTrue(transition_lock.is_file())
-                lock_observed_held.append(True)
+            def assert_transition_lock_free(_task_name):
+                with _lock_transition(status_path.parent):
+                    self.assertTrue(_read_power_guard(status_path.parent)["active"])
+                    lock_observed_free.append(True)
 
             restart.reset_mock()
-            restart.side_effect = assert_transition_lock_held
+            restart.side_effect = assert_transition_lock_free
             idle_stale = api.bridge_restart_daemon({})
             self.assertTrue(idle_stale["ok"], idle_stale)
-            self.assertEqual(lock_observed_held, [True])
+            self.assertEqual(lock_observed_free, [True])
+            self.assertFalse(_read_power_guard(status_path.parent)["active"])
             restart.assert_called_once_with("FixtureDaemon")
+
+    def power_fixture(self):
+        self.store.save({"bridge": {"enabled": True}})
+        backend = self.backend_with_manual_sampling()
+        adapter = backend._bridge_adapter
+        status = adapter.root / adapter.config["status_file"]
+        atomic_json(status, {})
+        backend.dock.disconnect.return_value = disconnected_layout()
+        self.vm_probe.side_effect = lambda vm: {**vm_snapshot(vm.config), "state": "Off"}
+        return backend, adapter, status
+
+    def test_power_busy_evidence_precedes_lock_generation_and_desktop(self):
+        backend, adapter, status = self.power_fixture()
+        jobs = adapter.root / "jobs"
+        generation = backend._generations["vm"]
+        for path, data in (
+            (jobs / "queued" / f"{POWER_JOB}.json", {}),
+            (jobs / "running" / f"{POWER_JOB}.json", {}),
+            (jobs / "running" / f"{POWER_JOB}.progress.json", {}),
+            (status.parent / "client.lock", {"pid": os.getpid()}),
+            (status.parent / "live_job.json", {"job_id": POWER_JOB, "active": True}),
+            (status, {"heartbeat_at": iso_utc(), "queues": {"queued": 1}}),
+            (status, {"active_job_id": POWER_JOB}),
+        ):
+            atomic_json(path, data)
+            with self.subTest(signal=path.name), patch.object(adapter, "_lock_state_transition") as transition, \
+                    patch("backend.live_backend.HyperVAdapter.power") as power:
+                for action in ("stop", "restart"):
+                    error = BackendAPI(backend).vm_power({"action": action})["error"]
+                    self.assertEqual(error["code"], "ACTION_BUSY")
+                    self.assertIn("停止并保稿", error["message"])
+                transition.assert_not_called()
+                power.assert_not_called()
+                backend.dock.disconnect.assert_not_called()
+                self.assertEqual(backend._generations["vm"], generation)
+            path.unlink()
+
+    def test_power_rechecks_after_claim_and_allows_only_verified_history(self):
+        backend, adapter, status = self.power_fixture()
+        jobs = adapter.root / "jobs"
+        queued = jobs / "queued" / f"{POWER_JOB}.json"
+        running = jobs / "running" / queued.name
+        running.parent.mkdir(parents=True)
+        check = adapter._assert_idle_for_power
+
+        def submit_between_checks(path):
+            check(path)
+            atomic_json(queued, {})
+
+        with patch.object(adapter, "_assert_idle_for_power", side_effect=submit_between_checks), \
+                patch("backend.live_backend.HyperVAdapter.power") as power:
+            self.assertEqual(BackendAPI(backend).vm_power({"action": "stop"})["error"]["code"], "ACTION_BUSY")
+            power.assert_not_called()
+        queued.rename(running)
+        self.assertEqual(BackendAPI(backend).vm_power({"action": "restart"})["error"]["code"], "ACTION_BUSY")
+        running.unlink()
+        atomic_json(status, {"heartbeat_at": iso_utc(time() - 300), "queues": {"running": 1}})
+        atomic_json(status.parent / "client.lock", {"pid": os.getpid(), "process_creation_time_100ns": 1})
+        atomic_json(status.parent / "live_job.json", {"job_id": POWER_JOB, "active": True})
+        atomic_json(running.with_suffix(".progress.json"), {})
+        result = jobs / "completed" / POWER_JOB / "result.json"
+        atomic_json(result, {"job_id": POWER_JOB, "state": "running"})
+        self.assertEqual(BackendAPI(backend).vm_power({"action": "stop"})["error"]["code"], "ACTION_BUSY")
+        atomic_json(result, {"job_id": POWER_JOB, "state": "completed"})
+        with patch.object(adapter, "_process_identity", return_value=(True, 2)), \
+                patch("backend.live_backend.HyperVAdapter.power") as power:
+            self.assertEqual(backend.vm_power("stop")["state"], "Off")
+            power.assert_called_once_with("stop")
+        self.assertFalse(_read_power_guard(status.parent)["active"])
+
+    def test_forced_power_cancels_without_waiting_and_releases_only_own_marker(self):
+        backend, adapter, status = self.power_fixture()
+        marker = status.parent / "power_guard.json"
+        client = status.parent / "client.lock"
+        atomic_json(client, {"pid": os.getpid()})
+        jobs = adapter.root / "jobs"
+        for queue, suffix in (("queued", "1"), ("running", "2")):
+            atomic_json(jobs / queue / (POWER_JOB[:-1] + suffix + ".json"), {})
+
+        def failed(action):
+            with _lock_transition(status.parent):
+                self.assertEqual(_read_power_guard(status.parent)["action"], action)
+                self.assertTrue(client.exists())
+                self.assertEqual(len(list((jobs / "cancel").glob("*.json"))), 2)
+            raise BackendError("COMMAND_FAILED", "fixture")
+
+        with patch("backend.live_backend.HyperVAdapter.power", side_effect=failed):
+            result = BackendAPI(backend).vm_power({"action": "restart", "force": True})
+            self.assertEqual(result["error"]["code"], "COMMAND_FAILED")
+        self.assertFalse(read_json(marker)["active"])
+        with adapter.hold_power_guard("stop", force=True):
+            self.assertEqual(BackendAPI(backend).vm_power({"action": "stop", "force": True})["error"]["code"],
+                             "ACTION_BUSY")
+            other = {**read_json(marker), "owner_token": "other"}
+            atomic_json(marker, other)
+        self.assertEqual(read_json(marker), other)
+
+    def test_process_contention_and_mcp_release_during_slow_power(self):
+        backend, adapter, status = self.power_fixture()
+        ctx = multiprocessing.get_context("spawn")
+        ready, proceed, released = (ctx.Event() for _ in range(3))
+        child = ctx.Process(target=power_lock_worker, args=(adapter.root, ready, proceed, released))
+        child.start()
+        try:
+            self.assertTrue(ready.wait(8))
+            start = perf_counter()
+            for force in (False, True):
+                result = BackendAPI(backend).vm_power({"action": "stop", "force": force})
+                self.assertEqual(result["error"]["code"], "ACTION_BUSY")
+            self.assertLess(perf_counter() - start, 1.5)
+            proceed.set()
+            with _lock_transition(status.parent):
+                pass
+
+            def slow_stop(action):
+                released.set()
+                child.join(4)
+                self.assertEqual(child.exitcode, 0)
+                # Simulate a command longer than the MCP transition timeout.
+                Event().wait(2.05)
+                with _lock_transition(status.parent):
+                    self.assertFalse((status.parent / "client.lock").exists())
+                self.assertTrue(_read_power_guard(status.parent)["active"])
+
+            with patch("backend.live_backend.HyperVAdapter.power", side_effect=slow_stop):
+                backend.vm_power("stop", force=True)
+            self.assertFalse(_read_power_guard(status.parent)["active"])
+        finally:
+            proceed.set()
+            released.set()
+            child.join(5)
+            if child.is_alive():
+                child.terminate()
+                child.join()
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows PowerShell")
+    def test_safe_power_transitions_without_hyperv(self):
+        # Execute only the adapter fragment with stub commands and synthetic states.
+        script = r"""
+$ErrorActionPreference = 'Stop'
+function Start-Sleep {}
+function Stop-VM { $script:commands += 'S' }
+function Resume-VM { $script:commands += 'R' }
+function Get-VM {
+    if (-not $script:states.Count) { throw 'Unexpected poll' }
+    return @{ Id = 1; State = $script:states.Dequeue() }
+}
+function Test-Stop([string]$initial, [string[]]$next, [string]$expected) {
+    $script:commands = ''
+    $script:states = [Collections.Queue]::new()
+    foreach ($state in $next) { $script:states.Enqueue($state) }
+    $vm = @{ Id = 1; State = $initial }
+    try {
+""" + STOP + r"""
+    } catch {
+        if ($expected -eq 'blocked' -and -not $script:commands) { return }
+        throw
+    }
+    if ($script:commands -ne $expected -or $vm.State -ne 'Off') { throw 'Unexpected shutdown behavior' }
+}
+Test-Stop 'Paused' @('Resuming','Running','Stopping','Off') 'RS'
+Test-Stop 'Starting' @('Running','Off') 'S'
+Test-Stop 'Stopping' @('Stopping','Off') ''
+Test-Stop 'Off' @() ''
+Test-Stop 'Saved' @() 'blocked'
+Test-Stop 'Unknown' @() 'blocked'
+"""
+        self.assertNotIn("-Force", STOP)
+        self.assertNotIn("-TurnOff", STOP)
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_power_disabled_start_and_restart_verification(self):
+        backend, adapter, status = self.power_fixture()
+        self.vm_probe.side_effect = lambda vm: {**vm_snapshot(vm.config), "state": "Running"}
+        with patch("backend.live_backend.HyperVAdapter.power") as power:
+            self.assertEqual(backend.vm_power("restart")["state"], "Running")
+            self.assertFalse(_read_power_guard(status.parent)["active"])
+            with patch.object(adapter, "hold_power_guard", side_effect=AssertionError):
+                backend.vm_power("start")
+                with patch.dict(backend._config["bridge"], enabled=False):
+                    backend.vm_power("restart")
+            self.assertEqual(power.call_count, 3)
+            self.assertEqual(BackendAPI(backend).vm_power({"action": "stop"})["error"]["code"], "COMMAND_FAILED")
+            self.assertFalse(_read_power_guard(status.parent)["active"])
 
     def test_gateway_telemetry_enforces_route_vm_id_guid_match(self):
         vm_one = "00000000-0000-4000-8000-000000000001"

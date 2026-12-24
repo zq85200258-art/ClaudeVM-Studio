@@ -36,7 +36,19 @@ else:
 
 EFFORT_LEVELS = config_loader.EFFORT_LEVELS
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
-VALID_MODELS = ("opus", "sonnet")
+MODEL_DESCRIPTION = (
+    "Omit for the configured default. 'opus' selects the guest Claude Code CLI's latest Opus "
+    "(e.g. claude-opus-5-6). Use lowercase Opus or Sonnet aliases or pin a version, e.g. "
+    "'claude-opus-5-6', 'opus-5-6', 'claude-sonnet-4-6' or 'claude-opus-5-6[1m]'. "
+    "Check resolved_model for the model actually used."
+)
+_RESOLVED_MODEL_RE = re.compile(r"[A-Za-z0-9._\-\[\]:/]{1,120}", re.ASCII)
+_MODEL_USAGE_FIELDS = frozenset({
+    "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+    "webSearchRequests", "costUSD", "contextWindow", "maxOutputTokens",
+    "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+    "web_search_requests", "cost_usd",
+})
 _EFFORT_OMITTED = object()
 EFFORT_UNSUPPORTED_RE = re.compile(
     r"(?:unknown|unsupported|invalid|unrecognized|unexpected|not supported)[^\r\n]{0,120}(?:--effort|(?:thinking\s+)?effort(?:\s+level)?)\b"
@@ -81,14 +93,99 @@ def _dict_field(data: Any, key: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _extract_official_quota(status: Any) -> dict | None:
-    if isinstance(status, dict) and "official_quota" in status:
-        return _dict_field(status, "official_quota")
-    return _dict_field(status, "official_usage")
-
-
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _resolved_model(value: Any) -> str | None:
+    return value if isinstance(value, str) and _RESOLVED_MODEL_RE.fullmatch(value) else None
+
+
+def _model_usage(value: Any) -> dict:
+    """Only expose numeric CLI metrics, never arbitrary nested result metadata."""
+    usage = {}
+    if isinstance(value, dict):
+        for model, metrics in value.items():
+            if not _resolved_model(model) or not isinstance(metrics, dict):
+                continue
+            usage[model] = {
+                key: count for key, count in metrics.items()
+                if key in _MODEL_USAGE_FIELDS and type(count) in (int, float) and count >= 0
+                and (isinstance(count, int) or math.isfinite(count))
+            }
+    return usage
+
+
+def _progress_text(value: Any, limit: int) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def _progress_count(value: Any) -> int:
+    return max(0, value) if _is_strict_int(value) else 0
+
+
+def _rich_progress(source: dict, partial: str = "", *, terminal: str | None = None) -> dict:
+    """Project bounded, JSON-safe stream fields for both live and terminal inspection."""
+    phase = source.get("phase")
+    if terminal is not None:
+        phase = terminal if terminal in ("completed", "cancelled") else "error"
+    elif phase not in ("starting", "thinking", "streaming_text", "writing_file", "running_tool"):
+        phase = "starting"
+
+    preview = source.get("live_preview_text")
+    kind = source.get("live_preview_kind")
+    if terminal in ("policy_blocked", "account_restricted"):
+        preview, kind = "", "text"
+    elif not isinstance(preview, str):
+        preview = partial if isinstance(partial, str) else ""
+        if preview:
+            kind = "text"
+    if kind not in ("text", "tool_write", "thinking"):
+        kind = "text" if preview or terminal else "thinking"
+
+    files = []
+    rows = source.get("workspace_files")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            path = _progress_text(row.get("path"), 1024)
+            if not path:
+                continue
+            files.append({
+                "path": path, "size_bytes": _progress_count(row.get("size_bytes")),
+                "updated_at": _progress_text(row.get("updated_at"), 64),
+            })
+            if len(files) == 32:
+                break
+    events = []
+    rows = source.get("recent_events")
+    if isinstance(rows, list):
+        for row in reversed(rows):
+            if not isinstance(row, dict):
+                continue
+            event_kind = _progress_text(row.get("kind"), 32)
+            if not event_kind:
+                continue
+            events.append({
+                "at_ms": _progress_count(row.get("at_ms")), "kind": event_kind,
+                "summary": re.sub(r"[\r\n]+", " ", _progress_text(row.get("summary"), 160)),
+            })
+            if len(events) == 12:
+                break
+        events.reverse()
+    return {
+        "phase": phase,
+        "stream_frames_seen": _progress_count(source.get("stream_frames_seen")),
+        "last_stream_at": _progress_text(source.get("last_stream_at"), 64),
+        "thinking_blocks_seen": _progress_count(source.get("thinking_blocks_seen")),
+        "active_tool": "" if terminal else _progress_text(source.get("active_tool"), 128),
+        "active_tool_target": "" if terminal else _progress_text(source.get("active_tool_target"), 200),
+        "tool_stream_bytes": 0 if terminal else _progress_count(source.get("tool_stream_bytes")),
+        "cancel_requested": terminal == "cancelled" if terminal else source.get("cancel_requested") is True,
+        "live_preview_kind": kind, "live_preview_text": preview[-4000:],
+        "workspace_files": files, "recent_events": events,
+    }
 
 
 def _utc_now() -> dt.datetime:
@@ -112,6 +209,62 @@ def _parse_iso_utc(ts: Any) -> dt.datetime | None:
         return parsed.replace(tzinfo=parsed.tzinfo or dt.timezone.utc).astimezone(dt.timezone.utc)
     except (ValueError, OverflowError):
         return None
+
+
+def _current_quota(quota: dict, now: dt.datetime) -> dict:
+    """Expire passive readings on read, without changing the daemon or job record."""
+    current = quota.copy()
+    sampled_at = _parse_iso_utc(quota.get("sampled_at"))
+    week_expired = False
+    # Process the weekly window before Opus, which may have its own reset.
+    for key in ("five_hour", "seven_day", "weekly", "seven_day_opus"):
+        window = _dict_field(quota, key)
+        if window is None:
+            continue
+        reset = _parse_iso_utc(window.get("resets_at"))
+        sampled = _parse_iso_utc(window.get("sampled_at")) or sampled_at
+        duration = dt.timedelta(hours=5) if key == "five_hour" else dt.timedelta(days=7)
+        expired = (
+            window.get("window_expired") is True
+            or (reset is not None and now >= reset)
+            or (sampled is not None and now - sampled > duration)
+            or (key == "seven_day_opus" and week_expired and reset is None)
+        )
+        if not expired:
+            continue
+        if key in ("seven_day", "weekly"):
+            week_expired = True
+        cleared = {**window, "used_percent": None, "resets_at": None, "window_expired": True}
+        if reset is not None:
+            cleared["previous_resets_at"] = window["resets_at"]
+        for field in ("used_percentage", "utilization", "opus_used_percent"):
+            if field in cleared:
+                cleared[field] = None
+        current[key] = cleared
+    return current
+
+
+def _quota_views(status: Any) -> tuple[Any, dict | None]:
+    """Keep embedded daemon readings and the selected MCP quota consistent."""
+    if not isinstance(status, dict):
+        return status, None
+    now = _utc_now()
+    view = status.copy()
+    for key in ("official_quota", "official_usage"):
+        quota = _dict_field(status, key)
+        if quota is not None:
+            view[key] = _current_quota(quota, now)
+    legacy = _dict_field(view, "official_usage")
+    synced = _dict_field(status, "quota")
+    if synced and synced.get("source") == "official_sync":
+        view["quota"] = _current_quota(synced, now)
+        legacy = legacy or view["quota"]
+    # An explicit null official_quota takes precedence over legacy readings.
+    return view, _dict_field(view, "official_quota") if "official_quota" in view else legacy
+
+
+def _extract_official_quota(status: Any) -> dict | None:
+    return _quota_views(status)[1]
 
 
 def _call_age(value: Any, now: float) -> float | None:
@@ -252,6 +405,40 @@ def _process_identity(pid: int) -> tuple[bool | None, int | None]:
         return True, (created.dwHighDateTime << 32) | created.dwLowDateTime
     finally:
         kernel.CloseHandle(handle)
+
+
+POWER_GUARD_TTL = 300
+
+
+def _read_power_guard(state_dir: Path) -> dict:
+    """Read Studio's lease. Retain the generation even after release or a crash."""
+    path = state_dir / "power_guard.json"
+    config_loader.reject_reparse_chain(path)
+    try:
+        info = _plain_stat(path)
+    except FileNotFoundError:
+        return {"generation": 0, "active": False}
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+        raise ValueError
+    with path.open("rb") as stream:
+        if _file_identity(os.fstat(stream.fileno())) != _file_identity(info):
+            raise ValueError
+        record = json.loads(stream.read(4097).decode("utf-8-sig"))
+    if (not isinstance(record, dict) or type(record.get("schema_version")) is not int
+            or record["schema_version"] != 1 or type(record.get("active")) is not bool or type(record.get("generation")) is not int
+            or not 0 <= record["generation"] < 2**63):
+        raise ValueError
+    if record["active"]:
+        pid, expires = record.get("owner_pid"), record.get("expires_at")
+        if (type(pid) is not int or not 0 < pid <= 2**31 - 1 or type(expires) is not int
+                or not isinstance(record.get("owner_token"), str) or not record["owner_token"]):
+            raise ValueError
+        live, created = _process_identity(pid)
+        ticks = record.get("process_creation_time_100ns")
+        reused = created is not None and type(ticks) is int and created != ticks
+        record["active"] = (live is not False and not reused
+                            and time.time() < min(expires, info.st_mtime + POWER_GUARD_TTL))
+    return record
 
 
 def _lock_owner_liveness(record: Any) -> bool | None:
@@ -428,8 +615,8 @@ TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
                 },
                 "model": {
                     "type": "string",
-                    "enum": list(VALID_MODELS),
-                    "description": "Claude model. Omit to use the configured default.",
+                    "pattern": config_loader.VALID_MODEL_PATTERN,
+                    "description": MODEL_DESCRIPTION,
                 },
                 "effort": {
                     "type": "string",
@@ -484,8 +671,8 @@ TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
                 },
                 "model": {
                     "type": "string",
-                    "enum": list(VALID_MODELS),
-                    "description": "Claude model. Omit to use the configured default.",
+                    "pattern": config_loader.VALID_MODEL_PATTERN,
+                    "description": MODEL_DESCRIPTION,
                 },
                 "effort": {
                     "type": "string",
@@ -534,6 +721,131 @@ class ToolExecutionError(Exception):
         super().__init__(payload.get("message", "Tool execution failed"))
 
 
+SETTLEMENT_LIMIT = 256
+
+
+def _state_error():
+    return ToolExecutionError({"error": "settlement_conflict", "retryable": False,
+                               "message": "Check Bridge completion and settlement state before submitting."})
+
+
+def _counter(value, *, positive=False) -> int:
+    if type(value) is not int or not int(positive) <= value <= 2**63 - 1:
+        raise _state_error()
+    return value
+
+
+def _strict_json(path: Path, *, allow_list=False):
+    """Only a missing file is absent. Never replace damaged state with defaults."""
+    try:
+        config_loader.reject_reparse_chain(path)
+        raw = json.loads(_retry_sharing(path.read_text, "utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _state_error() from exc
+    if not isinstance(raw, dict) and not (allow_list and isinstance(raw, list)):
+        raise _state_error()
+    return raw
+
+
+def _valid_slug(slug):
+    return isinstance(slug, str) and ".." not in slug and bool(gate.PROJECT_SLUG_RE.fullmatch(slug))
+
+
+def _reset_metadata(envelope):
+    seq = _counter(envelope.get("reset_seq", 0))
+    generations = envelope.get("reset_generations", {})
+    if ("reset_generations" in envelope) != ("reset_seq" in envelope):
+        raise _state_error()
+    if not isinstance(generations, dict) or any(
+        (key != "*" and not _valid_slug(key)) or _counter(value) > seq
+        for key, value in generations.items()
+    ):
+        raise _state_error()
+    return seq, generations
+
+
+def _completion_id(value):
+    if not isinstance(value, str) or not PRODUCED_JOB_ID.fullmatch(value):
+        raise _state_error()
+    return value
+
+
+def _read_completion_state(state_dir: Path):
+    head = _strict_json(state_dir / "completion_seq.json")
+    if head is None:
+        return None
+    if _counter(head.get("schema_version")) != 1 or "pending" not in head or "last_job_id" not in head:
+        raise _state_error()
+    seq = _counter(head.get("completion_seq"))
+    job_id = head.get("last_job_id")
+    if seq:
+        _completion_id(job_id)
+    elif job_id is not None:
+        raise _state_error()
+    pending = head.get("pending")
+    if pending is not None:
+        if not isinstance(pending, dict) or _counter(pending.get("completion_seq")) != seq + 1:
+            raise _state_error()
+        reserved = _completion_id(pending.get("job_id"))
+        if reserved == job_id:
+            raise _state_error()
+        result = _strict_json(state_dir.parent / "jobs" / "completed" / reserved / "result.json")
+        if result is not None:
+            if (result.get("job_id") != reserved or _counter(result.get("completion_seq")) != seq + 1
+                    or result.get("previous_job_id") != job_id or not result.get("state")):
+                raise _state_error()
+            return seq + 1, reserved
+    return seq, job_id
+
+
+def _published_head(state_dir, *, preflight=False):
+    # Read the heartbeat first. A newer protected head may already have been
+    # committed by the time we look, even if the daemon has not ticked yet.
+    status = _strict_json(state_dir / "status.json") or {}
+    heartbeat = status.get("last_completion_seq", status.get("completion_seq"))
+    head = _read_completion_state(state_dir)
+    if head is None:
+        if heartbeat is not None or (state_dir / "settled_jobs.json").exists():
+            raise _state_error()
+    elif heartbeat is not None:
+        if _counter(heartbeat) > head[0]:
+            raise _state_error()
+    elif preflight and status.get("daemon") == "running":
+        raise _state_error()
+    return head
+
+
+def _breaker_boundary(cb):
+    return max(_counter(cb.get(key, 0)) for key in ("completion_seq", "cleared_at_seq", "cleared_through_seq"))
+
+
+def _cleared_breaker(seq, reason):
+    return {"tripped": False, "reason": "", "until": None, "blocked_until": None,
+            "completion_seq": seq, "cleared_through_seq": seq, "cleared_at_seq": seq,
+            "cleared_at": _utc_iso(), "cleared_reason": reason}
+
+
+def _normalize_terminal_state(result, effort=None):
+    state = str(result.get("state") or "unknown")
+    error = result.get("error")
+    meta = _dict_field(result, "raw_cli_meta") or {}
+    unsupported = False
+    if state != "completed" or error:
+        diagnostic = "\n".join(
+            value[:16384] for value in (error, meta.get("stderr"), meta.get("diagnostic"))
+            if isinstance(value, str)
+        )
+        if ACCOUNT_RESTRICTED_RE.search(diagnostic):
+            state = "account_restricted"
+        elif state != "account_restricted" and POLICY_BLOCK_RE.search(diagnostic):
+            state = "policy_blocked"
+        elif state == "error" and effort != "auto" and EFFORT_UNSUPPORTED_RE.search(diagnostic):
+            unsupported = True
+    return state, unsupported
+
+
 class ClaudeVMBridgeServer:
     def __init__(
         self,
@@ -564,8 +876,8 @@ class ClaudeVMBridgeServer:
             raise ValueError("gateway.enabled must be a boolean")
         policy = self.config["policy"]
         self.default_model = policy["default_model"]
-        if self.default_model not in VALID_MODELS:
-            raise ValueError(f"policy.default_model must be one of {VALID_MODELS}")
+        if not config_loader.is_valid_model(self.default_model):
+            raise ValueError("Invalid policy.default_model. " + MODEL_DESCRIPTION)
         self.state_dir = self.root / "state"
         self.jobs_dir = self.root / "jobs"
         self.queued_dir = self.jobs_dir / "queued"
@@ -587,6 +899,7 @@ class ClaudeVMBridgeServer:
         self.max_calls_5h = policy["budget_5h_max"] if max_calls_5h is None else max_calls_5h
         self._owner_token = secrets.token_hex(16)
         self._owned_lock = None
+        self._owned_power_generation = None
         self._unreleased_lock: tuple[str, Any] | None = None
         self._next_staged_sweep = 0.0
 
@@ -655,6 +968,7 @@ class ClaudeVMBridgeServer:
         return c_1h, c_5h
 
     def claude_vm_status(self) -> dict[str, Any]:
+        self._reconcile_completions()
         status_json = _read_json_safe(self.state_dir / "status.json")
         daemon_healthy, daemon_stale, heartbeat_age_sec = self._evaluate_daemon_status(status_json)
         last_call = _read_json_safe(self.state_dir / "last_call.json")
@@ -707,6 +1021,16 @@ class ClaudeVMBridgeServer:
                 endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
                 gateway_ports[endpoint] = _tcp_listening(host, port, timeout=self.tcp_timeout)
 
+        daemon_status, official_quota = _quota_views(status_json)
+        active_progress = _dict_field(daemon_status, "active_job_progress")
+        last_resolved = None
+        if isinstance(daemon_status, dict):
+            if "last_resolved_model" in daemon_status:
+                last_resolved = _resolved_model(daemon_status["last_resolved_model"])
+                daemon_status["last_resolved_model"] = last_resolved
+            if active_progress and "resolved_model" in active_progress:
+                active_progress = dict(active_progress, resolved_model=_resolved_model(active_progress["resolved_model"]))
+                daemon_status["active_job_progress"] = active_progress
         return {
             "bridge_root": str(self.root),
             "checked_at": _utc_iso(),
@@ -716,9 +1040,11 @@ class ClaudeVMBridgeServer:
             "daemon_healthy": daemon_healthy,
             "daemon_stale": daemon_stale,
             "heartbeat_age_sec": heartbeat_age_sec,
-            "daemon_status": status_json,
-            "official_quota": _extract_official_quota(status_json),
-            "active_job_progress": _dict_field(status_json, "active_job_progress"),
+            "daemon_status": daemon_status,
+            "official_quota": official_quota,
+            "default_model": self.default_model,
+            "last_resolved_model": last_resolved,
+            "active_job_progress": active_progress,
             "queues": {
                 "queued": self._count_json_files(self.queued_dir),
                 "running": self._count_json_files(self.running_dir),
@@ -1012,7 +1338,18 @@ class ClaudeVMBridgeServer:
 
         return collected
 
+    def _check_power_guard(self, expected_generation: int | None = None) -> int:
+        try:
+            guard = _read_power_guard(self.state_dir)
+            if not guard["active"] and expected_generation in (None, guard["generation"]):
+                return guard["generation"]
+        except (OSError, ValueError, RecursionError):
+            pass
+        raise ToolExecutionError({"error": "vm_job_in_progress",
+                                  "message": "Bridge power maintenance in progress. Retry later."})
+
     def _check_active_vm_jobs(self) -> None:
+        self._check_power_guard()
         if os.path.lexists(self.root / ".bridge-installing"):
             raise ToolExecutionError({"error": "bridge_installing", "message": "Bridge submission is paused for installation."})
         queued_cnt = self._count_json_files(self.queued_dir)
@@ -1100,6 +1437,7 @@ class ClaudeVMBridgeServer:
         }).encode("ascii")
 
         with _lock_transition(self.state_dir):
+            power_generation = self._check_power_guard()
             if self._unreleased_lock is not None:
                 self._clear_unreleased_lock_locked(lock_path)
             for attempt in range(2):
@@ -1137,6 +1475,7 @@ class ClaudeVMBridgeServer:
                 if observation[1] != payload:
                     raise OSError("The newly created Bridge client lock changed.")
                 self._owned_lock = job_id, observation
+                self._owned_power_generation = power_generation
                 break
 
         try:
@@ -1307,9 +1646,15 @@ class ClaudeVMBridgeServer:
         return parsed.timestamp() if parsed is not None else None
 
     def _check_circuit_breaker(self) -> None:
+        with _lock_transition(self.state_dir):
+            self._check_circuit_breaker_locked()
+
+    def _check_circuit_breaker_locked(self):
         cb_path = self.state_dir / "circuit_breaker.json"
-        cb = _read_json_safe(cb_path)
-        if not isinstance(cb, dict) or not cb.get("tripped"):
+        cb = _strict_json(cb_path)
+        if cb is not None:
+            _breaker_boundary(cb)
+        if not cb or not cb.get("tripped"):
             return
 
         reason = str(cb.get("reason") or "unknown")
@@ -1324,16 +1669,7 @@ class ClaudeVMBridgeServer:
                 and status_json.get("guest_claude_logged_in") is True
                 and self._status_strictly_newer_than_breaker(status_ts, tripped_ts)
             ):
-                _atomic_write_json(
-                    cb_path,
-                    {
-                        "tripped": False,
-                        "until": None,
-                        "blocked_until": None,
-                        "cleared_at": _utc_iso(),
-                        "cleared_reason": "status_confirmed_logged_in",
-                    },
-                )
+                _atomic_write_json(cb_path, _cleared_breaker(_breaker_boundary(cb), "status_confirmed_logged_in"))
                 return
             raise ToolExecutionError(
                 {
@@ -1357,7 +1693,7 @@ class ClaudeVMBridgeServer:
                         "retryable": False,
                         "message": (
                             "Circuit breaker is open due to rate_limited (expiry timestamp missing or invalid). "
-                            "Clear state/circuit_breaker.json to resume."
+                            "Use Studio to reset the breaker after review."
                         ),
                     }
                 )
@@ -1376,16 +1712,7 @@ class ClaudeVMBridgeServer:
                         ),
                     }
                 )
-            _atomic_write_json(
-                cb_path,
-                {
-                    "tripped": False,
-                    "until": None,
-                    "blocked_until": None,
-                    "cleared_at": _utc_iso(),
-                    "cleared_reason": "cooldown_expired",
-                },
-            )
+            _atomic_write_json(cb_path, _cleared_breaker(_breaker_boundary(cb), "cooldown_expired"))
             return
 
         raise ToolExecutionError(
@@ -1393,32 +1720,32 @@ class ClaudeVMBridgeServer:
                 "error": "circuit_breaker_open",
                 "reason": reason,
                 "retryable": False,
-                "message": f"Circuit breaker is open (reason={reason}). Clear state/circuit_breaker.json to resume.",
+                "message": f"Circuit breaker is open (reason={reason}). Use Studio to reset the breaker after review.",
             }
         )
 
-    def _trip_circuit_breaker(self, reason: str, job_id: str) -> None:
-        now_dt = dt.datetime.now(dt.timezone.utc)
-        now = now_dt.timestamp()
-        blocked_dt = (now_dt + dt.timedelta(seconds=self.rate_limit_cooldown_sec)) if reason == "rate_limited" else None
-        blocked_until = blocked_dt.timestamp() if blocked_dt is not None else None
-        until_iso = (
-            blocked_dt.isoformat().replace("+00:00", "Z")
-            if blocked_dt is not None
-            else None
-        )
-        _atomic_write_json(
-            self.state_dir / "circuit_breaker.json",
-            {
-                "tripped": True,
-                "reason": reason,
-                "job_id": job_id,
-                "tripped_at": now_dt.isoformat().replace("+00:00", "Z"),
-                "tripped_ts": now,
-                "blocked_until": blocked_until,
-                "until": until_iso,
-            },
-        )
+    def _trip_circuit_breaker(self, reason: str, job_id: str, *, seq=None, finished=None) -> None:
+        path = self.state_dir / "circuit_breaker.json"
+        cb = _strict_json(path) or {}
+        boundary = _breaker_boundary(cb)
+        if seq is not None and (seq <= boundary or (
+                cb.get("tripped") and cb.get("reason") in ("policy_blocked", "account_restricted"))):
+            return
+        when = finished or _utc_now()
+        blocked = None
+        if reason == "rate_limited":
+            blocked = when + dt.timedelta(seconds=self.rate_limit_cooldown_sec)
+            if blocked.timestamp() <= time.time():
+                return
+        cleared = max(cb.get("cleared_through_seq", 0), cb.get("cleared_at_seq", 0))
+        _atomic_write_json(path, {
+            "tripped": True, "reason": reason, "job_id": job_id,
+            "completion_seq": seq if seq is not None else boundary,
+            "cleared_through_seq": cleared, "cleared_at_seq": cleared,
+            "tripped_at": when.isoformat().replace("+00:00", "Z"), "tripped_ts": when.timestamp(),
+            "blocked_until": blocked.timestamp() if blocked else None,
+            "until": blocked.isoformat().replace("+00:00", "Z") if blocked else None,
+        })
 
     def _check_call_budget(self) -> None:
         calls_1h, calls_5h = self._get_call_budget_counts()
@@ -1487,7 +1814,7 @@ class ClaudeVMBridgeServer:
         target = random.uniform(min_cd, max_cd)
         elapsed = time.time() - float(last_ts)
         if elapsed < target:
-            time.sleep(target - elapsed)
+            time.sleep(min(max_cd, target - elapsed))
 
     @staticmethod
     def _is_sessions_wrapper(raw: Any) -> bool:
@@ -1514,27 +1841,13 @@ class ClaudeVMBridgeServer:
             return True
         return False
 
-    def _read_sessions_locked(self) -> tuple[Any | None, str | None]:
-        """Read sessions.json while holding _lock_transition.
-
-        Returns (parsed_json_or_None_on_unreadable_existing_file, wrapper_key_or_None).
-        """
-        sessions_path = self.state_dir / "sessions.json"
-        try:
-            raw_text = _retry_sharing(sessions_path.read_text, "utf-8")
-        except FileNotFoundError:
-            return {}, None
-        except OSError:
-            return None, None
-        try:
-            parsed = json.loads(raw_text)
-        except (ValueError, RecursionError):
-            return None, None
-        if not isinstance(parsed, (dict, list)):
-            return None, None
-        if self._is_sessions_wrapper(parsed):
-            return parsed, "sessions"
-        return parsed, None
+    def _session_data_locked(self):
+        raw = _strict_json(self.state_dir / "sessions.json", allow_list=True)
+        if self._is_sessions_wrapper(raw):
+            return raw, raw["sessions"]
+        if isinstance(raw, dict) and (type(raw.get("schema_version")) is int or type(raw.get("version")) is int):
+            raise _state_error()
+        return {}, raw if raw is not None else {}
 
     @staticmethod
     def _lookup_session_in_collection(collection: Any, project_slug: str) -> tuple[bool, str | None]:
@@ -1565,28 +1878,21 @@ class ClaudeVMBridgeServer:
 
     def _resolve_session_id_with_origin(
         self, project_slug: str, resume_session_id: str | None
-    ) -> tuple[str | None, str | None, bool]:
-        """Return (resolved_session_id, resumed_from_id, explicit_reset)."""
-        if resume_session_id is None:
-            return None, None, False
-        if not isinstance(resume_session_id, str):
+    ) -> tuple[str | None, str | None, int]:
+        """Snapshot the resume target and its reset generation in one transition."""
+        if resume_session_id is not None and not isinstance(resume_session_id, str):
             raise ToolExecutionError({"error": "invalid_argument", "message": "resume_session_id must be a string"})
-        cleaned = resume_session_id.strip()
+        cleaned = (resume_session_id or "").strip()
+        self._ensure_dirs()
+        with _lock_transition(self.state_dir):
+            envelope, collection = self._session_data_locked()
+            _, generations = _reset_metadata(envelope)
+            generation = max(generations.get("*", 0), generations.get(project_slug, 0))
+            if cleaned.lower() == "auto":
+                _, candidate = self._lookup_session_in_collection(collection, project_slug)
+                return candidate, candidate, generation
         if not cleaned or cleaned.lower() in SESSION_RESET_TOKENS:
-            return None, None, bool(cleaned and cleaned.lower() in SESSION_RESET_TOKENS)
-        if cleaned.lower() == "auto":
-            self._ensure_dirs()
-            with _lock_transition(self.state_dir):
-                raw_sessions, wrapper = self._read_sessions_locked()
-            collection = (
-                raw_sessions[wrapper]
-                if (isinstance(raw_sessions, dict) and wrapper is not None)
-                else raw_sessions
-            )
-            _, candidate_id = self._lookup_session_in_collection(collection, project_slug)
-            if candidate_id:
-                return candidate_id, candidate_id, False
-            return None, None, False
+            return None, None, generation
         if not gate.UUID_RE.fullmatch(cleaned):
             raise ToolExecutionError(
                 {
@@ -1594,7 +1900,7 @@ class ClaudeVMBridgeServer:
                     "message": "resume_session_id must be 'auto', 'new'/'none'/'fresh'/'reset', or a valid UUID",
                 }
             )
-        return cleaned, None, False
+        return cleaned, None, generation
 
     def _resolve_session_id(self, project_slug: str, resume_session_id: str | None) -> str | None:
         resolved, _, _ = self._resolve_session_id_with_origin(project_slug, resume_session_id)
@@ -1658,25 +1964,33 @@ class ClaudeVMBridgeServer:
         if not gate.UUID_RE.fullmatch(session_id):
             return
         self._ensure_dirs()
-        sessions_path = self.state_dir / "sessions.json"
         explicit_new = isinstance(resume_mode, str) and resume_mode.strip().lower() in SESSION_RESET_TOKENS
-        with _lock_transition(self.state_dir):
-            raw_sessions, wrapper = self._read_sessions_locked()
-            if raw_sessions is None:
-                # Existing sessions.json could not be safely read or parsed; refuse to overwrite and wipe other projects.
-                if sessions_path.exists():
-                    return
-                raw_sessions, wrapper = {}, None
-            target = raw_sessions[wrapper] if (isinstance(raw_sessions, dict) and wrapper is not None) else raw_sessions
-            slug_present, _ = self._lookup_session_in_collection(target, project_slug)
-            if resumed_from_id is not None and not explicit_new and not slug_present:
-                # Project entry was deleted/reset externally (e.g. Studio reset_session) while this job ran.
-                return
-            now_iso = _utc_iso()
-            wrapped_or_list = wrapper is not None or isinstance(target, list)
-            sessions_map = self._normalize_sessions_map(target, wrapped_or_list=wrapped_or_list)
-            sessions_map[project_slug] = {"session_id": session_id, "updated_at": now_iso}
-            _atomic_write_json(sessions_path, {"schema_version": 1, "sessions": sessions_map})
+        try:
+            with _lock_transition(self.state_dir):
+                self._save_session_id_locked(project_slug, session_id, require_existing=(
+                    resumed_from_id is not None and not explicit_new))
+        except ToolExecutionError:
+            return  # Compatibility helper leaves unreadable session stores untouched.
+
+    def _save_session_id_locked(self, slug, session_id, *, seq=None, generation=0, require_existing=False):
+        envelope, collection = self._session_data_locked()
+        reset_seq, generations = _reset_metadata(envelope)
+        if seq is not None and generation != max(generations.get("*", 0), generations.get(slug, 0)):
+            return "reset"
+        sessions = self._normalize_sessions_map(
+            collection, wrapped_or_list="sessions" in envelope or isinstance(collection, list))
+        if require_existing and slug not in sessions:
+            return "reset"
+        previous = _counter(sessions.get(slug, {}).get("completion_seq", 0))
+        if seq is not None and previous >= seq:
+            return "saved" if previous == seq else "skipped"
+        record = {"session_id": session_id, "updated_at": _utc_iso()}
+        if seq is not None:
+            record["completion_seq"] = seq
+        sessions[slug] = record
+        envelope.update(schema_version=1, sessions=sessions, reset_seq=reset_seq, reset_generations=generations)
+        _atomic_write_json(self.state_dir / "sessions.json", envelope)
+        return "saved"
 
     @staticmethod
     def _validate_wait(wait_sec: int, minimum: int, maximum: int) -> None:
@@ -1697,14 +2011,20 @@ class ClaudeVMBridgeServer:
             return
         status = _read_json_safe(self.state_dir / "status.json")
         window = _dict_field(_extract_official_quota(status), "five_hour")
-        used = window.get("used_percent") if window else None
-        if type(used) in (int, float) and used >= watermark:
-            raise ToolExecutionError({
-                "error": "quota_high_watermark", "retryable": False,
-                "five_hour_used_percent": used, "threshold_percent": watermark,
-                "message": (f"Five-hour quota usage is {used}% (threshold {watermark}%). "
-                            "Choose high or lower effort, wait for reset, or set allow_high_quota=true."),
-            })
+        if not window:
+            return
+        used = window.get("used_percent", window.get("used_percentage", window.get("utilization")))
+        if type(used) not in (int, float) or not watermark <= used <= 100:
+            return
+        payload = {
+            "error": "quota_high_watermark", "retryable": False,
+            "five_hour_used_percent": used, "threshold_percent": watermark,
+            "message": (f"Five-hour quota usage is {used}% (threshold {watermark}%). "
+                        "Choose high or lower effort, wait for reset, or set allow_high_quota=true."),
+        }
+        if _parse_iso_utc(window.get("resets_at")) is not None:
+            payload["five_hour_resets_at"] = window["resets_at"]
+        raise ToolExecutionError(payload)
 
     def _wait_for_result(self, job_id: str, result_path: Path, wait_sec: int) -> tuple[dict | None, float]:
         deadline = time.monotonic() + wait_sec
@@ -1726,18 +2046,51 @@ class ClaudeVMBridgeServer:
         status = _read_json_safe(self.state_dir / "status.json")
         owned = isinstance(status, dict) and status.get("active_job_id") == job_id
         progress = _read_json_safe(self.running_dir / f"{job_id}.progress.json")
-        if not isinstance(progress, dict):
-            progress = _dict_field(status, "active_job_progress") if owned else None
-        if not (is_queued or is_running or owned or submitted or progress is not None):
+        live_tracker = _read_json_safe(self.state_dir / "live_job.json")
+        matching = (isinstance(live_tracker, dict) and live_tracker.get("job_id") == job_id
+                    and (live_tracker.get("active") is True or is_running or owned))
+        tracker = live_tracker if matching else {}
+        heartbeat = _dict_field(status, "active_job_progress") if owned else None
+        has_progress = isinstance(progress, dict) or heartbeat is not None or matching
+        if not (is_queued or is_running or owned or submitted or has_progress):
             return None
         metadata = submitted or _read_json_safe(running if is_running else queued)
         if not isinstance(metadata, dict):
             metadata = {}
-        session_id = (progress or {}).get("session_id")
-        partial = (progress or {}).get("partial_response_text") or ""
+        guest = progress if isinstance(progress, dict) else {}
+        merged = {**(heartbeat or {}), **tracker, **guest}
+        partial = merged.get("partial_response_text")
+        if not isinstance(partial, str):
+            partial = ""
+        session_id = merged.get("session_id")
+        cancel_file_exists = (self.cancel_dir / f"{job_id}.json").is_file()
+        merged["cancel_requested"] = cancel_file_exists or any(
+            src.get("cancel_requested") is True for src in (tracker, heartbeat or {}, guest)
+        )
+        rich = _rich_progress(merged, partial)
+        sources = (tracker, heartbeat or {}, metadata, guest)
+        host = {"resolved_model": next((name for src in sources
+                                       if (name := _resolved_model(src.get("resolved_model")))), None)}
+        for key in ("mode", "project_slug", "model", "effort"):
+            host[key] = next((src[key] for src in sources
+                              if isinstance(src.get(key), str) and src[key]), None)
+        running_now = is_running or owned or matching or not is_queued
+        host["stage"] = (_progress_text(tracker.get("stage"), 32)
+                         or _progress_text(status.get("active_job_stage") if owned else None, 32)
+                         or _progress_text(merged.get("stage"), 32)
+                         or ("running" if running_now else "queued"))
+        # Keep legacy progress fields, but never echo the descriptor or remoting metadata.
+        progress = None
+        if has_progress:
+            progress = {key: merged[key] for key in (
+                "job_id", "pid", "state", "updated_at", "elapsed_ms", "elapsed_sec", "session_id",
+                "turns_seen", "turn", "last_event_type", "last_tool", "partial_chars", "api_retry_count",
+                "rate_limits", "partial_response_text", "workspace_file_count", "started_at",
+            ) if key in merged}
+            progress.update(host, **rich)
         return {
-            "job_id": job_id, "state": "running" if is_running or owned or not is_queued else "queued",
-            "project_slug": metadata.get("project_slug"), "model": metadata.get("model"),
+            "job_id": job_id, "state": "running" if running_now else "queued",
+            **host, **rich,
             "progress": progress, "partial_response_text": partial, "response_text": "",
             "changed_files": [], "outputs_dir": str(self.completed_dir / job_id / "outputs"),
             "session_id": session_id,
@@ -1781,18 +2134,15 @@ class ClaudeVMBridgeServer:
         self, job_id: str, project_slug: str | None = None, wait_sec: int = 600
     ) -> dict[str, Any]:
         self._validate_wait(wait_sec, 1, 3600)
-        if project_slug is not None and (
-            not isinstance(project_slug, str) or not gate.PROJECT_SLUG_RE.fullmatch(project_slug)
-            or ".." in project_slug
-        ):
+        if project_slug is not None and not _valid_slug(project_slug):
             raise ToolExecutionError({"error": "invalid_argument", "message": "Invalid project_slug."})
         result, live = self._job_snapshot(job_id)
         if result is None:
-            payload = self._follow_job(job_id, wait_sec, project_slug=project_slug or live.get("project_slug"))
+            payload = self._follow_job(job_id, wait_sec, project_slug=live.get("project_slug"))
             if payload.get("detached"):
                 payload["state"] = "running"
             return payload
-        return self._terminal_result(job_id, result, project_slug=project_slug)
+        return self._terminal_result(job_id, result)
 
     def claude_job_cancel(self, job_id: str, wait_sec: int = 30) -> dict[str, Any]:
         self._validate_wait(wait_sec, 0, 120)
@@ -1834,7 +2184,9 @@ class ClaudeVMBridgeServer:
         if result is None:
             result, live = self._job_snapshot(job_id)
             if live is not None:
-                live["project_slug"] = project_slug or live["project_slug"]
+                # Only the submitter knows the slug when the descriptor has already disappeared.
+                if not live["project_slug"]:
+                    live["project_slug"] = project_slug
                 live["model"] = model or live["model"]
                 return self._detach(live)
         return self._terminal_result(
@@ -1847,52 +2199,45 @@ class ClaudeVMBridgeServer:
         model: str | None = None, effort: str | None = None, resumed_from_id: str | None = None,
         resume_mode: str | None = None, cancelling: bool = False, inspect_only: bool = False,
     ) -> dict:
-        project_slug = project_slug or result_data.get("project_slug")
-        if not project_slug:
-            # Older result files may overlap with the original claim descriptor.
-            for directory in (self.queued_dir, self.running_dir):
-                record = _read_json_safe(directory / f"{job_id}.json")
-                if isinstance(record, dict) and record.get("project_slug"):
-                    project_slug = record["project_slug"]
-                    break
+        if (result_data.get("job_id", job_id) != job_id
+                or ("completion_seq" in result_data and "job_id" not in result_data)):
+            raise _state_error()
+        project_slug = result_data.get("project_slug")
+        if not _valid_slug(project_slug):
+            project_slug = None
         effort = effort or result_data.get("effort") or "auto"
         session_id = result_data.get("session_id")
-        state = str(result_data.get("state") or "unknown")
+        state, unsupported_effort = _normalize_terminal_state(result_data, effort)
         error_msg = result_data.get("error")
+        meta = _dict_field(result_data, "raw_cli_meta") or {}
+        usage = _model_usage(meta.get("modelUsage"))
+        resolved_model = _resolved_model(result_data.get("resolved_model"))
+        # Auxiliary calls can add other models. Never guess by JSON key order.
+        if not resolved_model and len(usage) == 1:
+            resolved_model = next(iter(usage))
         response_payload = {
             "job_id": job_id, "project_slug": project_slug, "progress": None,
             "state": state,
             "model": result_data.get("model", model),
+            "resolved_model": resolved_model,
+            "model_usage": usage,
             "session_id": session_id,
             "response_text": result_data.get("response_text", ""),
             "changed_files": result_data.get("changed_files") or [],
             "outputs_dir": str(self.completed_dir / job_id / "outputs"),
             "duration_ms": result_data.get("duration_ms"),
             "error": error_msg,
-            "official_quota": (_dict_field(result_data, "official_quota")
+            "official_quota": (_extract_official_quota(result_data)
                                or _extract_official_quota(_read_json_safe(self.state_dir / "status.json"))),
             "rate_limits": result_data.get("rate_limits"),
             "partial_response_text": "",
             "resumable_session_id": None,
         }
 
-        unsupported_effort = False
-        # Escalate structured error diagnostics into fail-closed enforcement states (never scan clean replies).
-        if state != "completed" or error_msg:
-            raw_meta = result_data.get("raw_cli_meta")
-            meta = raw_meta if isinstance(raw_meta, dict) else {}
-            err_diag = "\n".join(
-                value[:16384] for value in (error_msg, meta.get("stderr"), meta.get("diagnostic"))
-                if isinstance(value, str)
-            )
-            if state != "account_restricted" and ACCOUNT_RESTRICTED_RE.search(err_diag):
-                state = "account_restricted"
-                response_payload["state"] = state
-            elif state not in ("account_restricted", "policy_blocked") and POLICY_BLOCK_RE.search(err_diag):
-                state = "policy_blocked"
-                response_payload["state"] = state
-            elif state == "error" and effort != "auto" and EFFORT_UNSUPPORTED_RE.search(err_diag):
-                unsupported_effort = True
+        if "completion_seq" in result_data:
+            seq = _counter(result_data["completion_seq"], positive=True)
+            if not inspect_only or state in NON_RETRYABLE_STATES:
+                self._reconcile_completions((seq, job_id), require_existing=resumed_from_id is not None)
 
         if state in ("policy_blocked", "account_restricted"):
             response_payload["response_text"] = ""
@@ -1901,9 +2246,13 @@ class ClaudeVMBridgeServer:
             if isinstance(session_id, str) and gate.UUID_RE.fullmatch(session_id):
                 response_payload["resumable_session_id"] = session_id
         if inspect_only:
+            live_tracker = _read_json_safe(self.state_dir / "live_job.json")
+            if not isinstance(live_tracker, dict) or live_tracker.get("job_id") != job_id:
+                live_tracker = {}
+            response_payload.update(_rich_progress(live_tracker, response_payload["response_text"], terminal=state))
+            response_payload["stage"] = "finished"
             return response_payload
 
-        self._record_last_call(job_id)
         if unsupported_effort:
             message = "The guest Claude CLI or selected model does not support this thinking effort."
             response_payload.update(error=message, message=message, retryable=False)
@@ -1911,29 +2260,28 @@ class ClaudeVMBridgeServer:
         if cancelling and state == "cancelled":
             return response_payload
 
-        # Never retry on non-retryable states; trip circuit breaker & surface as isError=true.
+        # Historical responses describe the job, independent of the current breaker.
         if state in NON_RETRYABLE_STATES:
-            self._trip_circuit_breaker(state, job_id)
             response_payload["retryable"] = False
             if state == "rate_limited":
                 response_payload["message"] = (
-                    "Claude Pro rate limit reached inside the isolated guest VM. Circuit breaker tripped for 1800s; "
-                    "do NOT retry automatically."
+                    "Claude Pro rate limit reached inside the isolated guest VM. "
+                    "Do NOT retry automatically."
                 )
             elif state == "account_restricted":
                 response_payload["message"] = (
                     "Anthropic account appears restricted/suspended (e.g. claude.ai/restricted). "
-                    "Hard circuit breaker tripped (manual review required). Do NOT retry or create alt accounts."
+                    "Manual review required. Do NOT retry or create alt accounts."
                 )
             elif state == "policy_blocked":
                 response_payload["message"] = (
                     "Request triggered an Anthropic Usage Policy / safeguard block (e.g. cryptanalysis). "
-                    "Hard circuit breaker tripped (manual clear required). Do NOT reword or retry this prompt."
+                    "Manual review required. Do NOT reword or retry this prompt."
                 )
             else:
                 response_payload["message"] = (
-                    "Claude Code inside the isolated guest VM requires login (auth_required). Circuit breaker tripped; "
-                    "open the VM desktop and run 'Claude Code Login' shortcut once. Do NOT retry automatically."
+                    "Claude Code inside the isolated guest VM requires login (auth_required). "
+                    "Open the VM desktop and run 'Claude Code Login' shortcut once. Do NOT retry automatically."
                 )
             response_payload["error"] = response_payload["message"]
             raise ToolExecutionError(response_payload)
@@ -1942,27 +2290,164 @@ class ClaudeVMBridgeServer:
             response_payload["message"] = str(error_msg or f"Job finished with state={state}")
             raise ToolExecutionError(response_payload)
 
-        # Save session ONLY after verifying clean completion and valid UUID.
-        if (isinstance(project_slug, str) and gate.PROJECT_SLUG_RE.fullmatch(project_slug)
-                and ".." not in project_slug and isinstance(session_id, str) and session_id.strip()):
-            self._save_session_id(
-                project_slug,
-                session_id.strip(),
-                resumed_from_id=resumed_from_id,
-                resume_mode=resume_mode,
-            )
-
         return response_payload
 
-    def _record_last_call(self, job_id: str) -> None:
-        _atomic_write_json(
-            self.state_dir / "last_call.json",
-            {
-                "last_completed_at": time.time(),
-                "last_job_id": job_id,
-                "updated_at": _utc_iso(),
-            },
-        )
+    def _read_ledger(self):
+        ledger = _strict_json(self.state_dir / "settled_jobs.json")
+        if ledger is None:
+            # last_call is the first effect. If the ledger was lost, verify and
+            # resume that result only, never replay the entire retained history.
+            last = _strict_json(self.state_dir / "last_call.json") or {}
+            seq = _counter(last.get("completion_seq", 0))
+            pending = None
+            if seq:
+                pending = {"completion_seq": seq, "job_id": _completion_id(last.get("last_job_id"))}
+            return {"schema_version": 1, "settled_through_seq": max(0, seq - 1), "entries": [], "pending": pending}
+        through = _counter(ledger.get("settled_through_seq"))
+        entries = ledger.get("entries")
+        if (_counter(ledger.get("schema_version")) != 1 or not isinstance(entries, list)
+                or len(entries) > SETTLEMENT_LIMIT or "pending" not in ledger):
+            raise _state_error()
+        seen = set()
+        for n, row in enumerate(entries, through - len(entries) + 1):
+            if not isinstance(row, dict) or _counter(row.get("completion_seq"), positive=True) != n:
+                raise _state_error()
+            job = _completion_id(row.get("job_id"))
+            if job in seen:
+                raise _state_error()
+            seen.add(job)
+        pending = ledger["pending"]
+        if pending is not None and (not isinstance(pending, dict)
+                or _counter(pending.get("completion_seq")) != through + 1
+                or _completion_id(pending.get("job_id")) in seen):
+            raise _state_error()
+        return ledger
+
+    @staticmethod
+    def _already_settled(ledger, seq, job_id):
+        for row in ledger["entries"]:
+            if (row["job_id"] == job_id) != (row["completion_seq"] == seq):
+                raise _state_error()
+        return seq <= ledger["settled_through_seq"]
+
+    def _settle_terminal_locked(self, result, state, require_existing):
+        job_id, seq = result["job_id"], result["completion_seq"]
+        ledger = self._read_ledger()
+        if self._already_settled(ledger, seq, job_id):
+            return
+        entries, pending = ledger["entries"], ledger["pending"]
+        if (seq != ledger["settled_through_seq"] + 1
+                or (entries and result.get("previous_job_id") != entries[-1]["job_id"])
+                or (pending and (pending["job_id"] != job_id or pending.get("state", state) != state))):
+            raise _state_error()
+
+        path = self.state_dir / "settled_jobs.json"
+        last = _strict_json(self.state_dir / "last_call.json") or {}
+        last_seq = _counter(last.get("completion_seq", 0))
+        if last_seq > seq or (last_seq == seq and last.get("last_job_id") != job_id):
+            raise _state_error()
+        slug, sid = result.get("project_slug"), result.get("session_id")
+        clean = state == "completed" and not result.get("error")
+        save = bool(clean and _valid_slug(slug) and isinstance(sid, str) and gate.UUID_RE.fullmatch(sid.strip()))
+        trip = state in NON_RETRYABLE_STATES
+        row = {"job_id": job_id, "completion_seq": seq, "state": state}
+        if pending is None:
+            ledger["pending"] = {**row, "update_last_call": True, "update_session": save,
+                                 "update_breaker": trip, "require_existing": require_existing}
+            _atomic_write_json(path, ledger)
+        else:
+            require_existing = pending.get("require_existing", require_existing)
+
+        finished = _parse_iso_utc(result.get("finished_at"))
+        now = _utc_now()
+        if finished is None or finished > now:
+            finished = now
+        if last_seq < seq:
+            _atomic_write_json(self.state_dir / "last_call.json", {
+                "last_completed_at": finished.timestamp(), "last_job_id": job_id,
+                "completion_seq": seq, "updated_at": _utc_iso(),
+            })
+        else:
+            stamp = last.get("last_completed_at")
+            if type(stamp) not in (int, float):
+                raise _state_error()
+            try:
+                finished = dt.datetime.fromtimestamp(stamp, dt.timezone.utc)
+            except (OSError, ValueError, OverflowError) as exc:
+                raise _state_error() from exc
+        if trip:
+            self._trip_circuit_breaker(state, job_id, seq=seq, finished=finished)
+        effect = "invalid" if clean else "skipped"
+        if save:
+            effect = self._save_session_id_locked(
+                slug, sid.strip(), seq=seq,
+                generation=0 if result.get("reset_generation") is None else result["reset_generation"],
+                require_existing=require_existing)
+        entries.append({**row, "session_effect": effect})
+        ledger.update(entries=entries[-SETTLEMENT_LIMIT:], settled_through_seq=seq, pending=None)
+        _atomic_write_json(path, ledger)
+
+    def _reconcile_completions(self, target=None, *, require_existing=False, preflight=False):
+        """Follow the protected predecessor chain outside the short transition lock."""
+        safety_only = target is None and not preflight
+        if target is None:
+            target = _published_head(self.state_dir, preflight=preflight)
+            if target is None:
+                return
+        seq, job_id = target
+        ledger = self._read_ledger()
+        pending = ledger["pending"]
+        if preflight and seq < (pending["completion_seq"] if pending else ledger["settled_through_seq"]):
+            raise _state_error()
+        if pending and pending["completion_seq"] > seq:
+            seq, job_id = pending["completion_seq"], pending["job_id"]
+        if not seq or self._already_settled(ledger, seq, job_id):
+            return
+        chain = []
+        seen = set()
+        while seq > ledger["settled_through_seq"]:
+            if len(chain) >= SETTLEMENT_LIMIT or _completion_id(job_id) in seen:
+                raise _state_error()
+            seen.add(job_id)
+            path = self.completed_dir / job_id / "result.json"
+            result = _strict_json(path)
+            if (not result or result.get("job_id") != job_id
+                    or _counter(result.get("completion_seq"), positive=True) != seq
+                    or not isinstance(result.get("state"), str) or not result["state"]):
+                raise _state_error()
+            if result.get("reset_generation") is not None:
+                _counter(result["reset_generation"])
+            state, _ = _normalize_terminal_state(result)
+            # Retain only settlement fields when catching up a chain of large results.
+            record = {key: result[key] for key in (
+                "job_id", "completion_seq", "previous_job_id", "project_slug", "session_id",
+                "reset_generation", "finished_at",
+            ) if key in result}
+            record["error"] = bool(result.get("error"))
+            chain.append((path, _file_identity(_plain_stat(path)), record, state))
+            seq, job_id = seq - 1, result.get("previous_job_id")
+        if not seq and job_id is not None:
+            raise _state_error()
+        # Inspection only settles through the latest safety failure or interrupted write.
+        if safety_only:
+            while chain and chain[0][3] not in NON_RETRYABLE_STATES and (
+                not pending or chain[0][2]["job_id"] != pending["job_id"]
+            ):
+                chain.pop(0)
+        for path, identity, result, state in reversed(chain):
+            with _lock_transition(self.state_dir):
+                started = time.monotonic()
+                if _file_identity(_plain_stat(path)) != identity:
+                    raise _state_error()
+                self._settle_terminal_locked(result, state, require_existing and result["job_id"] == target[1])
+            elapsed = time.monotonic() - started
+            if elapsed >= 0.1:
+                print(f"Bridge settlement took {elapsed:.3f}s", file=sys.stderr)
+
+    def _check_preflight(self):
+        self._reconcile_completions(preflight=True)
+        self._check_circuit_breaker()
+        self._check_call_budget()
 
     def _kick_daemon(self) -> tuple[bool, str]:
         """Try to trigger the configured bridge daemon scheduled task.
@@ -2043,9 +2528,9 @@ class ClaudeVMBridgeServer:
     ) -> dict[str, Any]:
         if model is None:
             model = self.default_model
-        if model not in VALID_MODELS:
+        if not config_loader.is_valid_model(model):
             raise ToolExecutionError(
-                {"error": "invalid_argument", "message": f"model must be one of {VALID_MODELS}, got {model!r}"}
+                {"error": "invalid_argument", "message": "Invalid model. " + MODEL_DESCRIPTION}
             )
         if not _is_strict_int(max_turns) or not 1 <= max_turns <= 500:
             raise ToolExecutionError({"error": "invalid_argument", "message": "max_turns must be an integer in 1..500"})
@@ -2098,8 +2583,8 @@ class ClaudeVMBridgeServer:
             )
 
         # 2. Check circuit breaker & rolling call budgets BEFORE touching lock/queue.
-        self._check_circuit_breaker()
-        self._check_call_budget()
+        self._ensure_dirs()
+        self._check_preflight()
 
         # Normalize staged relative paths (already verified clean by scan_payload).
         normalized_files: dict[str, bytes] = {}
@@ -2119,14 +2604,13 @@ class ClaudeVMBridgeServer:
         try:
             # 3. Single-flight lock, post-lock circuit breaker / budget re-verification, and configured pacing.
             lock_path = self._acquire_lock(job_id)
-            self._check_circuit_breaker()
+            self._check_preflight()
             self._sweep_staging(job_id)
-            self._check_call_budget()
             self._enforce_cooldown()
             self._check_quota(effort, allow_high_quota)
 
             # 4. Resolve session_id ('auto', 'new'/'none'/'fresh'/'reset', or strict UUID).
-            resolved_session, resumed_from_id, _ = self._resolve_session_id_with_origin(
+            resolved_session, resumed_from_id, generation = self._resolve_session_id_with_origin(
                 project_slug, resume_session_id
             )
 
@@ -2150,6 +2634,7 @@ class ClaudeVMBridgeServer:
                 "model": model,
                 "effort": effort,
                 "resume_session_id": resolved_session,
+                "reset_generation": generation,
                 "max_turns": max_turns,
                 "allow_bash": bool(allow_bash) if mode == "code" else False,
                 "timeout_sec": timeout_sec,
@@ -2157,8 +2642,11 @@ class ClaudeVMBridgeServer:
                 "staged_files": staged_rel_list,
             }
             self._check_active_vm_jobs()
-            _atomic_write_json(queued_path, job_record)
-            queued_record = job_record
+            # A forced stop may have both begun and ended during staging.
+            with _lock_transition(self.state_dir):
+                self._check_power_guard(self._owned_power_generation)
+                _atomic_write_json(queued_path, job_record)
+                queued_record = job_record
 
             # 7. Kick Scheduled Task (require healthy non-stale status if schtasks fails).
             daemon_ok, kick_detail = self._kick_daemon()

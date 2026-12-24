@@ -20,7 +20,8 @@
       "dpi_scale_percent": 100
     },
     "cpu_presets": [4, 8, 12],
-    "fixed_memory_presets_mb": [8192, 12288, 16384],
+    "fixed_memory_presets_mb": [8192, 12288, 16384, 24576],
+    "gpu_vram_presets_pct": [25, 50, 75, 100],
     "memory_presets_mb": [
       { "id": "light", "label": "轻量 (4–8 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 8192 },
       { "id": "balanced", "label": "均衡 (4–12 GB)", "min_mb": 4096, "startup_mb": 4096, "max_mb": 12288 },

@@ -1,23 +1,28 @@
-import { useEffect, useRef, useState } from 'react';
-import { elapsedSeconds, remainingSeconds } from '../services/bridge';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { exitAddress, trackerModel } from '../utils/compute';
+import { elapsedSeconds, formatJobTime, pendingBridgeJob, remainingSeconds } from '../services/bridge';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
   CheckCircle2,
   ChevronRight,
+  Clock3,
   Copy,
+  FileText,
   Infinity as InfinityIcon,
   RefreshCw,
   RotateCcw,
   Shield,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { ConfirmPopover, GlassPopover } from '../components/GlassPopover';
-import { THINKING_EFFORTS, type CockpitSnapshot, type PlanSettingsPayload, type ThinkingEffort } from '../types/api';
+import { THINKING_EFFORTS, type BridgeLiveJob, type CockpitSnapshot, type PlanSettingsPayload, type ThinkingEffort } from '../types/api';
 import {
   formatElapsedCompact,
   formatQuotaSourceKind,
@@ -30,6 +35,8 @@ import { SPRING_SURFACE } from '../utils/springs';
 
 interface BridgeViewProps {
   snapshot: CockpitSnapshot;
+  bridgeElapsed: string;
+  onCancelJob: (jobId?: string | null) => void;
   now: number;
   pendingAction: string | null;
   onResetBreaker: () => void;
@@ -47,8 +54,381 @@ const PLAN_PRESETS: Array<{ label: string; has5h: boolean; hasWeekly: boolean; h
   { label: '无 5 小时限制账号', has5h: false, hasWeekly: true, hasOpus: false },
 ];
 
+type TrackerProps = Pick<BridgeViewProps, 'now' | 'bridgeElapsed' | 'pendingAction' | 'onCancelJob' | 'onCopyText'> & {
+  job: BridgeLiveJob;
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function basename(path: string): string {
+  return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
+}
+
+function phaseLabel(job: BridgeLiveJob): string {
+  if (job.cancel_requested) return '正在安全停止并保稿…';
+  if (job.stage === 'exporting') return '正在校验并回传产物';
+  if (job.phase === 'starting' || job.stage === 'preparing') return '正在准备客机工作区';
+  switch (job.phase) {
+    case 'thinking': return '云端深度思考中';
+    case 'streaming_text': return '正在流式生成回复';
+    case 'writing_file': return '正在流式写入文件';
+    case 'running_tool': return '正在执行工具';
+    default: return '正在执行任务';
+  }
+}
+
+function packetStatus(job: BridgeLiveJob, now: number): string {
+  const stamp = job.last_stream_at ? Date.parse(job.last_stream_at) : NaN;
+  if (!Number.isFinite(stamp)) {
+    return job.stage === 'preparing' || job.phase === 'starting'
+      ? '客机工作区就绪中 · VMBus 链路正常'
+      : '等待云端首帧推流 · TCP 保活正常';
+  }
+  const ageSec = Math.max(0, Math.floor((now - stamp) / 1000));
+  if (ageSec > 20 && (job.phase === 'thinking' || job.live_preview_kind === 'thinking')) {
+    return '云端静默深度推理中 · TCP 保活正常';
+  }
+  return `云端推流活跃 · ${ageSec === 0 ? '刚刚' : `${ageSec}秒前`}收包`;
+}
+
+function LiveHeader({ job, now, bridgeElapsed, pendingAction, onCancelJob }: TrackerProps) {
+  const [confirmStop, setConfirmStop] = useState(false);
+  const stopRef = useRef<HTMLButtonElement>(null);
+  const stopping = job.cancel_requested || pendingAction === 'bridge_cancel_job';
+  const disabled = stopping || pendingAction === 'switch_profile';
+  const target = job.phase === 'writing_file'
+    ? [basename(job.active_tool_target), formatBytes(job.tool_stream_bytes)]
+    : job.phase === 'running_tool' ? [job.active_tool, job.active_tool_target] : [];
+  const chars = job.partial_chars.toLocaleString('en-US');
+  const output = job.tool_stream_bytes > 0
+    ? `工具流 ${formatBytes(job.tool_stream_bytes)}${job.partial_chars > 0 ? ` · 回复 ${chars} 字` : ''}`
+    : `已吐出 ${chars} 字`;
+
+  useEffect(() => {
+    if (disabled) setConfirmStop(false);
+  }, [disabled]);
+
+  return (
+    <>
+      <div className="live-header-row">
+        <div className="live-heading">
+          <div className="card-title">
+            <Activity size={17} color="var(--accent)" />
+            实时任务跟踪台
+          </div>
+          <span className={`badge ${job.cancel_requested ? 'warn' : 'ok'}`} role="status">
+            <span className="dot live-breathing" />
+            {phaseLabel(job)}
+          </span>
+          {target.some(Boolean) && (
+            <span className="live-chip mono" title={job.active_tool_target}>{target.filter(Boolean).join(' · ')}</span>
+          )}
+        </div>
+        <button
+          type="button"
+          ref={stopRef}
+          className="btn btn-sm btn-danger"
+          aria-haspopup="dialog"
+          aria-expanded={confirmStop && !disabled}
+          onClick={() => setConfirmStop((open) => !open)}
+          disabled={disabled}
+        >
+          {disabled ? <RefreshCw size={13} className="spin" /> : <Square size={12} />}
+          {stopping ? '正在停止并保稿…' : '停止并保稿'}
+        </button>
+        <ConfirmPopover
+          open={confirmStop && !disabled}
+          anchorRef={stopRef}
+          onClose={() => setConfirmStop(false)}
+          onConfirm={() => onCancelJob(job.job_id || undefined)}
+          title="平滑停止当前任务？"
+          description="客机将安全终止当前推理，并把已写入工作区的文件与已流式吐出的草稿完整回传到宿主机。"
+          confirmLabel="停止并保留产物"
+          cancelLabel="取消"
+          tone="danger"
+          align="end"
+          width={312}
+          disabled={disabled}
+        />
+      </div>
+      <div className="live-meta-chips tabular">
+        {job.project_slug && <span className="live-chip" title={job.project_slug}>{job.project_slug}</span>}
+        <span className="live-chip" title={job.resolved_model ? `实际模型：${job.resolved_model}` : undefined}>
+          {trackerModel(job.model, job.resolved_model) || '等待模型信息'}
+        </span>
+        {job.effort && <span className="live-chip">{job.effort.toUpperCase()}</span>}
+        <span className="live-chip">第 {Math.max(1, job.turns_seen)} 轮</span>
+        <span className="live-clock" role="timer"><Clock3 size={13} />{bridgeElapsed}</span>
+      </div>
+      <div className="live-liveness-strip tabular">
+        <span><Activity size={14} />{packetStatus(job, now)}</span>
+        <span>已收 {job.stream_frames_seen.toLocaleString('en-US')} 帧</span>
+        <span>{output}</span>
+        <span className={`badge ${job.api_retry_count > 0 ? 'warn' : 'ok'}`}>{job.api_retry_count} 次断流重试</span>
+      </div>
+    </>
+  );
+}
+
+function LiveConsole({ job, onCopyText }: Pick<TrackerProps, 'job' | 'onCopyText'>) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const returningRef = useRef(false);
+  const returnTimerRef = useRef<number | null>(null);
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
+  const preview = job.live_preview_text;
+  const writing = job.live_preview_kind === 'tool_write';
+  const channel = writing ? '实时写文件草稿流 (Write)'
+    : job.live_preview_kind === 'text' || preview ? '实时回复流' : '云端加密思考通道';
+
+  const finishReturn = useCallback(() => {
+    returningRef.current = false;
+    if (returnTimerRef.current !== null) {
+      window.clearTimeout(returnTimerRef.current);
+      returnTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => finishReturn, [finishReturn]);
+
+  const updateScroll = (el: HTMLDivElement) => {
+    const scrolledUp = el.scrollHeight - el.scrollTop - el.clientHeight > 32;
+    stickToBottomRef.current = !scrolledUp;
+    setIsScrolledUp(scrolledUp);
+  };
+
+  // LiveTracker is keyed by job ID, so each task starts with its own scroll position.
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [preview, job.job_id]);
+
+  return (
+    <div className="live-console-wrap">
+      <div className="live-console-head">
+        <span className="live-channel">{job.active ? channel : '任务草稿'}</span>
+        {writing && job.active_tool_target && (
+          <span className="live-chip mono" title={job.active_tool_target}>{basename(job.active_tool_target)}</span>
+        )}
+        <button
+          type="button"
+          className="btn btn-xs"
+          disabled={!preview}
+          onClick={() => onCopyText(preview, '实时草稿')}
+        >
+          <Copy size={12} />复制草稿
+        </button>
+      </div>
+      <div className="live-console-body">
+        <div
+          ref={viewportRef}
+          className={`live-console-viewport${writing ? ' mono' : ''}`}
+          onScroll={({ currentTarget: el }) => {
+            if (returningRef.current) {
+              if (el.scrollHeight - el.scrollTop - el.clientHeight <= 8) finishReturn();
+              return;
+            }
+            updateScroll(el);
+          }}
+          onScrollEnd={({ currentTarget: el }) => {
+            finishReturn();
+            updateScroll(el);
+          }}
+        >
+          {preview || (
+            <div className="live-console-empty">
+              {job.active ? (
+                <>
+                  <span className="live-wave" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+                  <span>Opus 自适应深度推理以加密签名块在云端传输。开始生成回复或写入文件后，草稿将在这里自动逐行滚动。</span>
+                </>
+              ) : '本次任务没有可预览的草稿'}
+            </div>
+          )}
+        </div>
+        {isScrolledUp && preview && (
+          <button
+            type="button"
+            className="btn btn-xs live-scroll-bottom-pill"
+            onClick={() => {
+              const el = viewportRef.current;
+              if (!el) return;
+              const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+              finishReturn();
+              if (reducedMotion || el.scrollHeight - el.scrollTop - el.clientHeight <= 0) {
+                el.scrollTop = el.scrollHeight;
+              } else {
+                returningRef.current = true;
+                returnTimerRef.current = window.setTimeout(finishReturn, 450);
+                el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+              }
+              stickToBottomRef.current = true;
+              setIsScrolledUp(false);
+            }}
+          >
+            <ArrowDown size={13} />回到底部
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function JobRecords({ job }: { job: BridgeLiveJob }) {
+  const files = job.workspace_files;
+  const events = job.recent_events;
+  return (
+    <div className="live-tracker-split">
+      <div className="inner-tile">
+        <div className="live-list-title"><FileText size={14} />已落盘工作区文件 ({files.length})</div>
+        <div className="live-list">
+          {files.length === 0 && <div className="card-sub">暂未写入新文件</div>}
+          {files.map((file) => {
+            const name = basename(file.path);
+            return (
+              <div key={file.path} className="live-file-row" title={file.path}>
+                <span><small>{file.path.slice(0, file.path.length - name.length)}</small>{name}</span>
+                <span className="tabular mono">{formatBytes(file.size_bytes)}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      <div className="inner-tile">
+        <div className="live-list-title">
+          <Activity size={14} />实时执行轨迹
+          {events.length > 0 && <span className="badge idle tabular">{events.length}</span>}
+        </div>
+        <div className="live-list">
+          {events.length === 0 && <div className="card-sub">等待记录首个执行节点…</div>}
+          {events.slice().reverse().map((event, index) => (
+            <div key={`${event.at_ms}-${index}`} className="live-event-row">
+              <span className="tabular mono">[{formatJobTime(Math.floor(event.at_ms / 1000))}]</span>
+              <span className="dot" data-kind={event.kind} title={event.kind} />
+              <span>{event.summary}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function IdleTrackerTitle() {
+  return (
+    <div className="card-title">
+      <Activity size={17} color="var(--accent)" />
+      <span>实时任务跟踪台</span>
+      <span className="badge info">空闲待命</span>
+    </div>
+  );
+}
+
+const RESUMABLE_SESSION_UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function LiveTracker(props: TrackerProps) {
+  const { job, bridgeElapsed, onCopyText } = props;
+  const [expanded, setExpanded] = useState(false);
+  const rawSessionId = job.session_id?.trim() || '';
+  const sessionId = RESUMABLE_SESSION_UUID_RE.test(rawSessionId) ? rawSessionId : '';
+  const projectSlug = job.project_slug?.trim() || 'default';
+  const stopped = job.terminal_state === 'cancelled';
+  const failed = ['error', 'timeout', 'network_interrupted'].includes(job.terminal_state);
+  const result = stopped ? '最近任务已停止保稿' : failed ? '最近任务异常结束' : '最近任务已完成';
+  const project = job.project_slug || (job.mode === 'code' ? '代码任务' : '单次提问');
+  const preservedTurns = (stopped || failed) && sessionId && job.turns_seen > 0
+    ? ` · 已保留 ${job.turns_seen} 轮会话可续跑` : '';
+  const summary = `${result} · ${project} · 耗时 ${bridgeElapsed} · 产出 ${job.workspace_files.length} 个文件` + preservedTurns;
+  const details = (
+    <div className="live-details">
+      {job.error && (
+        <div className={`bridge-diagnostic-banner ${stopped ? 'warn' : 'danger'}`} role="status">
+          <AlertTriangle size={14} className="bridge-diagnostic-icon" />
+          <span>{translateBridgeError(job.error) || job.error}</span>
+        </div>
+      )}
+      {!job.active && sessionId && (
+        <div className="live-resume-strip mono tabular">
+          <span>项目: {projectSlug}</span>
+          <span aria-hidden="true">·</span>
+          <span>会话 UUID: {sessionId}</span>
+          <span aria-hidden="true">·</span>
+          <span>已完成轮次: {job.turns_seen}</span>
+        </div>
+      )}
+      <LiveConsole job={job} onCopyText={onCopyText} />
+      <JobRecords job={job} />
+    </div>
+  );
+
+  if (job.active) {
+    return (
+      <section className="glass-surface glass-card live-tracker-card">
+        <LiveHeader {...props} />
+        {details}
+      </section>
+    );
+  }
+
+  return (
+    <section className="glass-surface glass-card live-tracker-card live-history">
+      <div className="card-head" style={{ marginBottom: 10 }}>
+        <IdleTrackerTitle />
+        <div className="live-history-head-actions">
+          {job.resolved_model && <span className="live-chip">{trackerModel(job.model, job.resolved_model)}</span>}
+          <span className="card-sub">点击下方最近任务条可展开草稿与产出文件</span>
+          {sessionId && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => onCopyText(
+                `project_slug="${projectSlug}", resume_session_id="${sessionId}"`,
+                '续跑参数（可粘给 AI 直接接原会话继续）'
+              )}
+            >
+              <Copy size={12} />复制续跑参数
+            </button>
+          )}
+        </div>
+      </div>
+      <button
+        type="button"
+        className="live-summary-bar tabular"
+        aria-expanded={expanded}
+        title={summary}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        {failed ? <AlertTriangle size={16} color="var(--danger)" />
+          : <CheckCircle2 size={16} color={stopped ? 'var(--warn)' : 'var(--ok)'} />}
+        <span className={preservedTurns ? 'live-summary-resumable' : undefined}>{summary}</span>
+        <span className="card-sub">{expanded ? '收起详情' : '查看产出'}</span>
+        <ChevronRight size={15} />
+      </button>
+      <AnimatePresence initial={false}>
+        {expanded && (
+          <motion.div
+            className="live-history-panel"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={SPRING_SURFACE}
+          >
+            {details}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </section>
+  );
+}
+
 export function BridgeView({
   snapshot,
+  bridgeElapsed,
+  onCancelJob,
   now,
   pendingAction,
   onResetBreaker,
@@ -59,6 +439,9 @@ export function BridgeView({
   onCopyText,
 }: BridgeViewProps) {
   const { bridge } = snapshot;
+  const liveJob = bridge.live_job ?? (
+    bridge.active_job_id || (bridge.queues?.running ?? 0) > 0 ? pendingBridgeJob(bridge) : null
+  );
   const { quota } = bridge;
   const guard = quota.local_guard;
   const cooldown = remainingSeconds(guard.cooldown_until, guard.cooldown_remaining_sec, now);
@@ -66,7 +449,7 @@ export function BridgeView({
   const daemonOnline = bridge.daemon_healthy && !bridge.daemon_stale;
   const daemonBusy =
     !bridge.daemon_stale &&
-    ((bridge.queues?.running ?? 0) > 0 || Boolean(bridge.active_job_id));
+    (Boolean(liveJob?.active) || (bridge.queues?.running ?? 0) > 0 || Boolean(bridge.active_job_id));
   const isSwitchingProfile = pendingAction === 'switch_profile';
   const bridgeErrorText = translateBridgeError(bridge.last_error);
 
@@ -134,6 +517,24 @@ export function BridgeView({
 
   return (
     <div className="view-scroll">
+      {liveJob ? (
+        <LiveTracker
+          key={liveJob.job_id}
+          job={liveJob}
+          bridgeElapsed={bridgeElapsed}
+          now={now}
+          pendingAction={pendingAction}
+          onCancelJob={onCancelJob}
+          onCopyText={onCopyText}
+        />
+      ) : (
+        <section className="glass-surface glass-card live-tracker-card live-idle">
+          <div className="card-head">
+            <IdleTrackerTitle />
+          </div>
+          <div className="card-sub">当前暂无在跑任务。通过 Claude Code 或 MCP 发起任务后，此处将自动展开思考轮次、流式写稿草稿与工作区落盘文件实时监控，并支持一键平滑停止保稿。</div>
+        </section>
+      )}
       {/* 1. Official Claude Subscription Quota (5-hour optional + Weekly) */}
       <section className="glass-surface glass-card">
         <div className="card-head">
@@ -485,7 +886,7 @@ export function BridgeView({
             </div>
             <div className="kv-row">
               <span className="kv-key">客机核验出口</span>
-              <span className="kv-val mono">{bridge.guest_exit_ip || '--'}</span>
+              <span className="kv-val mono">{exitAddress(bridge.guest_exit_ip)}</span>
             </div>
             <div className="kv-row">
               <span className="kv-key">任务队列（排队 / 执行 / 已完）</span>

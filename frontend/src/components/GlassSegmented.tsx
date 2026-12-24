@@ -5,6 +5,7 @@ import { SPRING_PILL } from '../utils/springs';
 export interface SegmentedOption<T extends string> {
   value: T;
   label: ReactNode;
+  disabled?: boolean;
 }
 
 interface GlassSegmentedProps<T extends string> {
@@ -31,6 +32,7 @@ export function GlassSegmented<T extends string>({
         return (
           <button
             key={opt.value}
+            disabled={opt.disabled}
             type="button"
             role={role === 'tablist' ? 'tab' : undefined}
             aria-selected={role === 'tablist' ? active : undefined}
